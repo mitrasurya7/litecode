@@ -16,11 +16,15 @@ export interface Workspace {
 export interface Session {
   id: string;
   workspace_id: string;
+  parent_session_id?: string;
+  role?: string;
   title: string;
   branch_name: string;
   worktree_path: string;
   agent_command: string;
   status: SessionStatus;
+  pending_approval?: string;
+  pending_approval_count?: number;
   created_at: string;
 }
 
@@ -32,6 +36,8 @@ export interface CreateWorkspaceRequest {
 
 export interface CreateSessionRequest {
   workspace_id: string;
+  parent_session_id?: string;
+  role?: string;
   title: string;
   agent_command: string;
   prompt?: string;
@@ -39,6 +45,29 @@ export interface CreateSessionRequest {
   mode_id?: string;
   permission_mode?: PermissionMode;
   use_worktree?: boolean;
+}
+
+export interface CreateSubagentRequest {
+  title?: string;
+  role?: string;
+  agent_command?: string;
+  prompt?: string;
+  model_id?: string;
+  mode_id?: string;
+  permission_mode?: PermissionMode;
+  use_worktree?: boolean;
+  inherit_context?: boolean;
+}
+
+export interface ReportToParentResponse {
+  status: string;
+  parent_session_id: string;
+  summary: string;
+}
+
+export interface BtwMessage {
+  role: 'user' | 'assistant';
+  text: string;
 }
 
 export interface IDEInfo {
@@ -152,6 +181,7 @@ export interface ACPEvent {
     | 'thought_chunk'
     | 'tool_call'
     | 'permission_request'
+    | 'usage'
     | 'turn_done'
     | 'error'
     | 'log';
@@ -166,4 +196,10 @@ export interface ACPEvent {
   modes?: ACPOption[];
   current_mode?: string;
   current_permission_mode?: PermissionMode;
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  total_tokens?: number;
+  context_used?: number;
+  context_limit?: number;
 }

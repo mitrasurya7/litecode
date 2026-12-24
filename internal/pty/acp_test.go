@@ -321,3 +321,56 @@ func TestPickAllowOption(t *testing.T) {
 		t.Fatal("expected no allow option when only reject is present")
 	}
 }
+
+func TestParsePromptUsage(t *testing.T) {
+	ev := parsePromptUsage([]byte(`{"stopReason":"end_turn","usage":{"inputTokens":1200,"outputTokens":350,"thoughtTokens":50,"cachedReadTokens":400}}`))
+	if ev == nil {
+		t.Fatal("expected non-nil usage event")
+	}
+	if ev.Type != "usage" || ev.Status != "turn" {
+		t.Fatalf("unexpected type/status: %+v", ev)
+	}
+	if ev.InputTokens != 1200 || ev.OutputTokens != 400 || ev.CachedTokens != 400 || ev.TotalTokens != 1600 {
+		t.Fatalf("unexpected token counts: %+v", ev)
+	}
+
+	ev2 := parsePromptUsage([]byte(`{"_meta":{"usage":{"input_tokens":500,"output_tokens":125,"total_tokens":625}}}`))
+	if ev2 == nil || ev2.InputTokens != 500 || ev2.OutputTokens != 125 || ev2.TotalTokens != 625 {
+		t.Fatalf("expected _meta.usage parsing to succeed, got %+v", ev2)
+	}
+
+	if got := parsePromptUsage([]byte(`{"stopReason":"end_turn"}`)); got != nil {
+		t.Fatalf("expected nil for response without usage, got %+v", got)
+	}
+}
+
+type discardWriteCloser struct{}
+
+func (discardWriteCloser) Write(p []byte) (int, error) { return len(p), nil }
+func (discardWriteCloser) Close() error                { return nil }
+
+func TestPendingApprovalTrackingAndResolve(t *testing.T) {
+	p := &ACPProcess{
+		id:             "sess-approval",
+		stdin:          discardWriteCloser{},
+		permissionMode: PermissionApprovalRequired,
+		subscribers:    make(map[chan ACPEvent]struct{}),
+	}
+
+	rawID := []byte(`42`)
+	params := []byte(`{"toolCall":{"title":"Run rm -rf build","kind":"execute"},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"}]}`)
+	p.handlePermissionRequest(rawID, params)
+
+	title, count := p.PendingApproval()
+	if count != 1 || title != "Run rm -rf build" {
+		t.Fatalf("expected pending approval (1, Run rm -rf build), got (%d, %q)", count, title)
+	}
+
+	if err := p.RespondPermission(rawID, "once"); err != nil {
+		t.Fatalf("RespondPermission: %v", err)
+	}
+	title, count = p.PendingApproval()
+	if count != 0 || title != "" {
+		t.Fatalf("expected pending approval cleared after response, got (%d, %q)", count, title)
+	}
+}

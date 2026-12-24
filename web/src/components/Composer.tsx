@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Keyboar
 import {
   ArrowUp,
   AtSign,
+  Clock,
   FileCode2,
   ListChecks,
   Loader2,
@@ -10,6 +11,7 @@ import {
   Square,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import { fileIconColor } from '../lib/highlight';
@@ -34,6 +36,7 @@ interface Suggestion {
 }
 
 const SLASH_COMMANDS: Suggestion[] = [
+  { key: '/btw', label: '/btw', hint: 'Ephemeral sidechat — ask without interrupting or polluting context', insert: '/btw ', kind: 'command' },
   { key: '/plan', label: '/plan', hint: 'Propose a step-by-step plan before editing', insert: '/plan ', kind: 'command' },
   { key: '/goal', label: '/goal', hint: 'Run thoroughly until the goal is fully achieved', insert: '/goal ', kind: 'command' },
   { key: '/compact', label: '/compact', hint: 'Compact or summarize conversation context', insert: '/compact ', kind: 'command' },
@@ -89,9 +92,11 @@ interface ComposerProps {
   attachments?: UploadedAttachment[];
   onAttachmentsChange?: (next: UploadedAttachment[]) => void;
   disabled?: boolean;
-  /** Agent is working: show the stop button instead of send. */
+  /** Agent is working: show stop plus queue/immediate controls. */
   busy?: boolean;
   onStop?: () => void;
+  /** Interrupt the running task and send immediately while busy. */
+  onSubmitImmediate?: () => void;
   submitting?: boolean;
   canSubmit?: boolean;
   rows?: number;
@@ -114,6 +119,7 @@ export function Composer({
   disabled,
   busy,
   onStop,
+  onSubmitImmediate,
   submitting,
   canSubmit = true,
   rows = 2,
@@ -347,7 +353,12 @@ export function Composer({
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      if (effectiveCanSubmit && !submitting) onSubmit();
+      if (!effectiveCanSubmit || submitting) return;
+      if (busy && (e.ctrlKey || e.metaKey) && onSubmitImmediate) {
+        onSubmitImmediate();
+      } else {
+        onSubmit();
+      }
     }
   }
 
@@ -356,6 +367,8 @@ export function Composer({
     setCursor(pos);
     setDismissedAt(null);
   };
+
+  const isBtwDraft = /^\s*\/btw(?:\s|$)/i.test(value);
 
   return (
     <div className={cn('relative', className)}>
@@ -514,16 +527,47 @@ export function Composer({
           </Button>
 
           <div className="ml-auto flex items-center gap-1">
+            {isBtwDraft && (
+              <span className="hidden rounded-md border border-info/35 bg-info/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-info sm:inline-flex">
+                /btw sidechat
+              </span>
+            )}
             {toolbarRight}
-            {busy ? (
-              <Button variant="secondary" size="icon-sm" title="Stop" onClick={onStop} className="rounded-full">
-                <Square className="size-3 fill-current" />
-              </Button>
+            {busy && !isBtwDraft ? (
+              <>
+                {effectiveCanSubmit && onSubmitImmediate && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={disabled || submitting}
+                    title="Interrupt current task and run immediately (Ctrl/⌘+Enter)"
+                    onClick={onSubmitImmediate}
+                    className="h-7 px-2 text-[11px]"
+                  >
+                    <Zap className="size-3 text-warning" />
+                    Immediately
+                  </Button>
+                )}
+                {effectiveCanSubmit && (
+                  <Button
+                    type="submit"
+                    size="icon-sm"
+                    title="Add to waiting queue (Enter)"
+                    disabled={disabled || submitting}
+                    className="rounded-full"
+                  >
+                    <Clock className="size-3.5" />
+                  </Button>
+                )}
+                <Button variant="secondary" size="icon-sm" title="Stop" onClick={onStop} className="rounded-full">
+                  <Square className="size-3 fill-current" />
+                </Button>
+              </>
             ) : (
               <Button
                 type="submit"
                 size="icon-sm"
-                title="Send (Enter)"
+                title={isBtwDraft ? 'Ask in /btw sidechat (Enter)' : 'Send (Enter)'}
                 disabled={disabled || submitting || !effectiveCanSubmit}
                 className="rounded-full"
               >

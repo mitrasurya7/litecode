@@ -5,10 +5,13 @@ import {
   Folder,
   FolderOpen,
   FolderPlus,
+  GitFork,
+  Loader2,
   PanelLeftClose,
   Pin,
   Search,
   Settings,
+  ShieldAlert,
   SquarePen,
   Trash2,
   UserRound,
@@ -33,6 +36,7 @@ interface ThreadSidebarProps {
   onToggleArchive: (id: string) => void;
   onSelectSession: (session: Session) => void;
   onNewThread: (workspaceId?: string) => void;
+  onSpawnSubagent: (parentSession: Session) => void;
   onDeleteSession: (id: string) => Promise<void>;
   onOpenAddRepo: () => void;
   onOpenAccount: () => void;
@@ -68,6 +72,7 @@ export function ThreadSidebar({
   onToggleArchive,
   onSelectSession,
   onNewThread,
+  onSpawnSubagent,
   onDeleteSession,
   onOpenAddRepo,
   onOpenAccount,
@@ -97,31 +102,61 @@ export function ThreadSidebar({
     [workspaces],
   );
 
-  const { groups, pinnedThreads, archivedThreads } = useMemo(() => {
+  const { groups, pinnedThreads, archivedThreads, childrenByParent } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const match = (s: Session) =>
       !q ||
       s.title.toLowerCase().includes(q) ||
+      (s.role ?? '').toLowerCase().includes(q) ||
       s.branch_name.toLowerCase().includes(q) ||
       s.agent_command.toLowerCase().includes(q);
 
+    const sessionById = new Map(sessions.map((s) => [s.id, s]));
+    const childMap = new Map<string, Session[]>();
+    for (const s of sessions) {
+      if (s.parent_session_id && sessionById.has(s.parent_session_id) && !archivedSet.has(s.id)) {
+        const list = childMap.get(s.parent_session_id);
+        if (list) list.push(s);
+        else childMap.set(s.parent_session_id, [s]);
+      }
+    }
+    for (const list of childMap.values()) {
+      list.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    }
+
+    const subtreeMatches = (s: Session): boolean => {
+      if (match(s)) return true;
+      const kids = childMap.get(s.id);
+      return kids ? kids.some((k) => subtreeMatches(k)) : false;
+    };
+
     const pinned = sessions.filter((s) => pinnedSet.has(s.id) && !archivedSet.has(s.id) && match(s));
     const archived = sessions.filter((s) => archivedSet.has(s.id) && match(s));
+
+    const isTopLevel = (s: Session) =>
+      !s.parent_session_id || !sessionById.has(s.parent_session_id);
 
     const known = new Set(workspaces.map((w) => w.id));
     const list: Group[] = workspaces.map((w) => ({
       id: w.id,
       name: w.name,
       threads: sessions.filter(
-        (s) => s.workspace_id === w.id && !archivedSet.has(s.id) && (match(s) || w.name.toLowerCase().includes(q)),
+        (s) =>
+          s.workspace_id === w.id &&
+          isTopLevel(s) &&
+          !archivedSet.has(s.id) &&
+          (subtreeMatches(s) || w.name.toLowerCase().includes(q)),
       ),
     }));
-    const orphans = sessions.filter((s) => !known.has(s.workspace_id) && !archivedSet.has(s.id) && match(s));
+    const orphans = sessions.filter(
+      (s) => !known.has(s.workspace_id) && isTopLevel(s) && !archivedSet.has(s.id) && subtreeMatches(s),
+    );
     if (orphans.length > 0) list.push({ id: '__orphans', name: 'Unknown repository', threads: orphans });
     return {
       groups: q ? list.filter((g) => g.threads.length > 0) : list,
       pinnedThreads: pinned,
       archivedThreads: archived,
+      childrenByParent: childMap,
     };
   }, [workspaces, sessions, query, pinnedSet, archivedSet]);
 
@@ -193,6 +228,7 @@ export function ThreadSidebar({
                   onTogglePin={() => onTogglePin(s.id)}
                   onToggleArchive={() => onToggleArchive(s.id)}
                   onSelect={() => onSelectSession(s)}
+                  onSpawnSubagent={() => onSpawnSubagent(s)}
                   onDelete={() => void onDeleteSession(s.id)}
                 />
               ))}
@@ -264,18 +300,20 @@ export function ThreadSidebar({
                         <li className="px-2 py-1 text-[11px] text-muted-foreground/70">No threads</li>
                       )}
                       {g.threads.map((s) => (
-                        <ThreadRow
+                        <ThreadTree
                           key={s.id}
                           session={s}
                           workspaceName={g.name}
-                          working={workingSessionIds[s.id]}
-                          active={s.id === selectedSessionId}
-                          pinned={pinnedSet.has(s.id)}
-                          archived={false}
-                          onTogglePin={() => onTogglePin(s.id)}
-                          onToggleArchive={() => onToggleArchive(s.id)}
-                          onSelect={() => onSelectSession(s)}
-                          onDelete={() => void onDeleteSession(s.id)}
+                          childrenByParent={childrenByParent}
+                          workingSessionIds={workingSessionIds}
+                          selectedSessionId={selectedSessionId}
+                          pinnedSet={pinnedSet}
+                          onTogglePin={onTogglePin}
+                          onToggleArchive={onToggleArchive}
+                          onSelectSession={onSelectSession}
+                          onSpawnSubagent={onSpawnSubagent}
+                          onDeleteSession={onDeleteSession}
+                          depth={0}
                         />
                       ))}
                     </ul>
@@ -312,6 +350,7 @@ export function ThreadSidebar({
                     onTogglePin={() => onTogglePin(s.id)}
                     onToggleArchive={() => onToggleArchive(s.id)}
                     onSelect={() => onSelectSession(s)}
+                    onSpawnSubagent={() => onSpawnSubagent(s)}
                     onDelete={() => void onDeleteSession(s.id)}
                   />
                 ))}
@@ -361,6 +400,81 @@ function renderAgentIcon(command: string) {
   return <ProviderMark provider="terminal" />;
 }
 
+function ThreadTree({
+  session,
+  workspaceName,
+  childrenByParent,
+  workingSessionIds,
+  selectedSessionId,
+  pinnedSet,
+  onTogglePin,
+  onToggleArchive,
+  onSelectSession,
+  onSpawnSubagent,
+  onDeleteSession,
+  depth,
+}: {
+  session: Session;
+  workspaceName?: string;
+  childrenByParent: Map<string, Session[]>;
+  workingSessionIds: Record<string, boolean>;
+  selectedSessionId: string | null;
+  pinnedSet: Set<string>;
+  onTogglePin: (id: string) => void;
+  onToggleArchive: (id: string) => void;
+  onSelectSession: (s: Session) => void;
+  onSpawnSubagent: (s: Session) => void;
+  onDeleteSession: (id: string) => Promise<void>;
+  depth: number;
+}) {
+  const children = childrenByParent.get(session.id) ?? [];
+  const [expanded, setExpanded] = useState(true);
+
+  return (
+    <li>
+      <ThreadRow
+        session={session}
+        workspaceName={workspaceName}
+        working={workingSessionIds[session.id]}
+        active={session.id === selectedSessionId}
+        pinned={pinnedSet.has(session.id)}
+        archived={false}
+        isSubagent={depth > 0}
+        subagentCount={children.length}
+        subagentsExpanded={expanded}
+        onToggleSubagents={children.length > 0 ? () => setExpanded((v) => !v) : undefined}
+        onTogglePin={() => onTogglePin(session.id)}
+        onToggleArchive={() => onToggleArchive(session.id)}
+        onSelect={() => onSelectSession(session)}
+        onSpawnSubagent={() => onSpawnSubagent(session)}
+        onDelete={() => void onDeleteSession(session.id)}
+        asDiv
+      />
+      {children.length > 0 && expanded && (
+        <ul className="mt-0.5 ml-2.5 space-y-px border-l border-sidebar-border/80 pl-1.5">
+          {children.map((child) => (
+            <ThreadTree
+              key={child.id}
+              session={child}
+              workspaceName={workspaceName}
+              childrenByParent={childrenByParent}
+              workingSessionIds={workingSessionIds}
+              selectedSessionId={selectedSessionId}
+              pinnedSet={pinnedSet}
+              onTogglePin={onTogglePin}
+              onToggleArchive={onToggleArchive}
+              onSelectSession={onSelectSession}
+              onSpawnSubagent={onSpawnSubagent}
+              onDeleteSession={onDeleteSession}
+              depth={depth + 1}
+            />
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
+
 function ThreadRow({
   session,
   workspaceName,
@@ -368,10 +482,16 @@ function ThreadRow({
   active,
   pinned,
   archived,
+  isSubagent = false,
+  subagentCount = 0,
+  subagentsExpanded = true,
+  onToggleSubagents,
   onTogglePin,
   onToggleArchive,
   onSelect,
+  onSpawnSubagent,
   onDelete,
+  asDiv = false,
 }: {
   session: Session;
   workspaceName?: string;
@@ -379,61 +499,130 @@ function ThreadRow({
   active: boolean;
   pinned: boolean;
   archived: boolean;
+  isSubagent?: boolean;
+  subagentCount?: number;
+  subagentsExpanded?: boolean;
+  onToggleSubagents?: () => void;
   onTogglePin: () => void;
   onToggleArchive: () => void;
   onSelect: () => void;
+  onSpawnSubagent: () => void;
   onDelete: () => void;
+  asDiv?: boolean;
 }) {
+  const needsApproval = Boolean(session.pending_approval);
   const isWorking = working !== undefined ? working : session.status === 'running';
-  const statusLabel = isWorking
-    ? 'Working'
-    : session.status === 'error'
-      ? 'Error'
-      : 'Idle';
-  const statusDot = isWorking
-    ? dotClass.running
-    : session.status === 'error'
-      ? dotClass.error
-      : dotClass.idle;
+  const statusLabel = needsApproval
+    ? 'Approval needed'
+    : isWorking
+      ? 'Working'
+      : session.status === 'error'
+        ? 'Error'
+        : 'Idle';
+  const statusDot = needsApproval
+    ? 'bg-warning animate-pulse'
+    : isWorking
+      ? dotClass.running
+      : session.status === 'error'
+        ? dotClass.error
+        : dotClass.idle;
+
+  const Container = asDiv ? 'div' : 'li';
 
   return (
-    <li
+    <Container
       className={cn(
         'group/thread relative rounded-lg transition-colors',
-        active
-          ? 'bg-sidebar-accent text-foreground'
-          : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
+        needsApproval
+          ? active
+            ? 'bg-warning/18 text-foreground ring-1 ring-inset ring-warning/50'
+            : 'bg-warning/10 text-foreground ring-1 ring-inset ring-warning/35 hover:bg-warning/16'
+          : isWorking
+            ? active
+              ? 'bg-info/15 text-foreground ring-1 ring-inset ring-info/35'
+              : 'bg-info/8 text-foreground ring-1 ring-inset ring-info/20 hover:bg-info/14'
+            : active
+              ? 'bg-sidebar-accent text-foreground'
+              : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
       )}
     >
       <button
         type="button"
         onClick={onSelect}
         title={`${session.branch_name} · ${session.agent_command}`}
-        className="flex w-full min-w-0 cursor-pointer flex-col gap-0.5 px-2.5 py-2 text-left"
+        className={cn(
+          'flex w-full min-w-0 cursor-pointer flex-col gap-0.5 text-left',
+          isSubagent ? 'px-2 py-1.5' : 'px-2.5 py-2',
+        )}
       >
         <div className="flex w-full items-center gap-1.5 text-[11px] text-muted-foreground">
           <span className={cn('size-1.5 shrink-0 rounded-full', statusDot)} />
-          <span className="truncate">{workspaceName || session.branch_name}</span>
+          {isSubagent && session.role ? (
+            <span className="inline-flex items-center gap-1 truncate rounded bg-primary/10 px-1 py-px text-[10px] font-medium text-foreground/90">
+              <GitFork className="size-2.5 shrink-0 text-muted-foreground" />
+              {session.role}
+            </span>
+          ) : (
+            <span className="truncate">{workspaceName || session.branch_name}</span>
+          )}
           <span className="ml-auto shrink-0 tabular-nums text-[10.5px] text-muted-foreground/75 group-hover/thread:invisible">
             {relativeTime(session.created_at)}
           </span>
         </div>
         <span
           className={cn(
-            'truncate text-[13px] leading-snug',
+            'truncate leading-snug',
+            isSubagent ? 'text-[12px]' : 'text-[13px]',
             active ? 'font-semibold text-foreground' : 'font-normal text-foreground/90',
           )}
         >
           {session.title || session.branch_name}
         </span>
         <div className="flex w-full items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground/80">
-          <span className="truncate">{statusLabel}</span>
+          <span
+            className={cn(
+              'inline-flex min-w-0 items-center gap-1.5 truncate',
+              needsApproval && 'font-medium text-warning',
+              !needsApproval && isWorking && 'font-medium text-info',
+              !needsApproval && !isWorking && session.status === 'error' && 'text-destructive',
+            )}
+          >
+            {needsApproval ? (
+              <ShieldAlert className="size-3 shrink-0" />
+            ) : (
+              isWorking && <Loader2 className="size-3 shrink-0 animate-spin" />
+            )}
+            <span className="truncate">{statusLabel}</span>
+            {subagentCount > 0 && onToggleSubagents && (
+              <span
+                role="button"
+                tabIndex={-1}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleSubagents();
+                }}
+                title={subagentsExpanded ? 'Collapse sub-agents' : 'Expand sub-agents'}
+                className="inline-flex items-center gap-0.5 rounded bg-muted/70 px-1 py-px text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+              >
+                <GitFork className="size-2.5" />
+                {subagentCount}
+              </span>
+            )}
+          </span>
           <span className="shrink-0" title={session.agent_command}>
             {renderAgentIcon(session.agent_command)}
           </span>
         </div>
       </button>
       <div className="absolute right-1.5 top-1.5 hidden items-center rounded bg-sidebar-accent/90 group-hover/thread:flex">
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          title="Spawn sub-agent"
+          onClick={onSpawnSubagent}
+        >
+          <GitFork className="size-3" />
+        </Button>
         <Button
           variant="ghost"
           size="icon-xs"
@@ -461,6 +650,6 @@ function ThreadRow({
           <Trash2 className="size-3" />
         </Button>
       </div>
-    </li>
+    </Container>
   );
 }

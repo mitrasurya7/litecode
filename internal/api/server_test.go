@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"litecode/internal/db"
+	"litecode/internal/git"
 	"litecode/internal/pty"
 )
 
@@ -428,8 +429,12 @@ func TestLocalSessionSkipsWorktreeAndPreservesRepo(t *testing.T) {
 	if filepath.Clean(sess.WorktreePath) != filepath.Clean(repoDir) {
 		t.Fatalf("expected WorktreePath=%q, got %q", repoDir, sess.WorktreePath)
 	}
-	if sess.BranchName != "local" {
-		t.Fatalf("expected BranchName=local, got %q", sess.BranchName)
+	expectedBranch, err := git.CurrentBranch(t.Context(), repoDir)
+	if err != nil || expectedBranch == "" {
+		t.Fatalf("git.CurrentBranch: %q err=%v", expectedBranch, err)
+	}
+	if sess.BranchName != expectedBranch {
+		t.Fatalf("expected BranchName=%q, got %q", expectedBranch, sess.BranchName)
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, ".litecode", "worktrees", sess.ID)); !os.IsNotExist(err) {
 		t.Fatalf("expected no isolated worktree dir, got err=%v", err)

@@ -22,14 +22,18 @@ type Workspace struct {
 }
 
 type Session struct {
-	ID           string    `json:"id"`
-	WorkspaceID  string    `json:"workspace_id"`
-	Title        string    `json:"title"`
-	BranchName   string    `json:"branch_name"`
-	WorktreePath string    `json:"worktree_path"`
-	AgentCommand string    `json:"agent_command"`
-	Status       string    `json:"status"`
-	CreatedAt    time.Time `json:"created_at"`
+	ID                   string    `json:"id"`
+	WorkspaceID          string    `json:"workspace_id"`
+	ParentSessionID      string    `json:"parent_session_id,omitempty"`
+	Role                 string    `json:"role,omitempty"`
+	Title                string    `json:"title"`
+	BranchName           string    `json:"branch_name"`
+	WorktreePath         string    `json:"worktree_path"`
+	AgentCommand         string    `json:"agent_command"`
+	Status               string    `json:"status"`
+	PendingApproval      string    `json:"pending_approval,omitempty"`
+	PendingApprovalCount int       `json:"pending_approval_count,omitempty"`
+	CreatedAt            time.Time `json:"created_at"`
 }
 
 type CustomProvider struct {
@@ -88,13 +92,16 @@ CREATE TABLE IF NOT EXISTS workspaces (
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
     workspace_id TEXT NOT NULL,
+    parent_session_id TEXT,
+    role TEXT NOT NULL DEFAULT '',
     title TEXT,
     branch_name TEXT NOT NULL,
     worktree_path TEXT NOT NULL,
     agent_command TEXT NOT NULL,
     status TEXT CHECK(status IN ('running', 'idle', 'completed', 'error')),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
+    FOREIGN KEY(parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS session_events (
@@ -117,6 +124,46 @@ CREATE TABLE IF NOT EXISTS custom_providers (
 `
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
+	}
+	if err := s.migrateSessionColumns(); err != nil {
+		return fmt.Errorf("migrate session columns: %w", err)
+	}
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_session_id)`); err != nil {
+		return fmt.Errorf("create parent index: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) migrateSessionColumns() error {
+	rows, err := s.db.Query(`PRAGMA table_info(sessions)`)
+	if err != nil {
+		return err
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if !cols["parent_session_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE`); err != nil {
+			return err
+		}
+	}
+	if !cols["role"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -182,10 +229,14 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if sess.Status == "" {
 		sess.Status = "idle"
 	}
+	var parentID sql.NullString
+	if sess.ParentSessionID != "" {
+		parentID = sql.NullString{String: sess.ParentSessionID, Valid: true}
+	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, workspace_id, title, branch_name, worktree_path, agent_command, status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.WorkspaceID, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
+		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
 	)
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
@@ -193,23 +244,33 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	return s.GetSession(ctx, sess.ID)
 }
 
-func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
+func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
 	var sess Session
-	var title sql.NullString
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
-		 FROM sessions WHERE id = ?`, id,
-	).Scan(
-		&sess.ID, &sess.WorkspaceID, &title, &sess.BranchName,
+	var parentID, role, title sql.NullString
+	if err := scanner.Scan(
+		&sess.ID, &sess.WorkspaceID, &parentID, &role, &title, &sess.BranchName,
 		&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
+	); err != nil {
+		return Session{}, err
+	}
+	sess.ParentSessionID = parentID.String
+	sess.Role = role.String
+	sess.Title = title.String
+	return sess, nil
+}
+
+func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+		 FROM sessions WHERE id = ?`, id,
 	)
+	sess, err := scanSession(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrNotFound
 	}
 	if err != nil {
 		return Session{}, fmt.Errorf("get session: %w", err)
 	}
-	sess.Title = title.String
 	return sess, nil
 }
 
@@ -220,12 +281,12 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 	)
 	if workspaceID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
 			 FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC`, workspaceID,
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
 			 FROM sessions ORDER BY created_at DESC`,
 		)
 	}
@@ -236,24 +297,82 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 
 	sessions := make([]Session, 0)
 	for rows.Next() {
-		var sess Session
-		var title sql.NullString
-		if err := rows.Scan(
-			&sess.ID, &sess.WorkspaceID, &title, &sess.BranchName,
-			&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
-		); err != nil {
+		sess, err := scanSession(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan session: %w", err)
 		}
-		sess.Title = title.String
 		sessions = append(sessions, sess)
 	}
 	return sessions, rows.Err()
+}
+
+func (s *Store) ListChildSessions(ctx context.Context, parentID string) ([]Session, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+		 FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC`, parentID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list child sessions: %w", err)
+	}
+	defer rows.Close()
+
+	children := make([]Session, 0)
+	for rows.Next() {
+		sess, err := scanSession(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan child session: %w", err)
+		}
+		children = append(children, sess)
+	}
+	return children, rows.Err()
+}
+
+// ListDescendantSessions returns all descendants of parentID in bottom-up order
+// (deepest children first) so callers can stop processes and clean worktrees safely.
+func (s *Store) ListDescendantSessions(ctx context.Context, parentID string) ([]Session, error) {
+	var result []Session
+	queue := []string{parentID}
+	visited := map[string]bool{parentID: true}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		children, err := s.ListChildSessions(ctx, cur)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range children {
+			if visited[c.ID] {
+				continue
+			}
+			visited[c.ID] = true
+			result = append(result, c)
+			queue = append(queue, c.ID)
+		}
+	}
+	// Reverse so deepest descendants come first.
+	for i, j := 0, len(result)-1; i < j; i, j = i+1, j-1 {
+		result[i], result[j] = result[j], result[i]
+	}
+	return result, nil
 }
 
 func (s *Store) UpdateSessionStatus(ctx context.Context, id, status string) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ? WHERE id = ?`, status, id)
 	if err != nil {
 		return fmt.Errorf("update session status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateSessionTitle(ctx context.Context, id, title string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET title = ? WHERE id = ?`, title, id)
+	if err != nil {
+		return fmt.Errorf("update session title: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {

@@ -256,7 +256,8 @@ func (p *Process) Close() error {
 	}
 
 	if pid > 0 {
-		// Kill the entire process group created by Setsid.
+		// Signal the session process group with SIGHUP + SIGTERM so interactive shells exit promptly.
+		_ = syscall.Kill(-pid, syscall.SIGHUP)
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
 	}
 	if ptmx != nil {
@@ -265,11 +266,15 @@ func (p *Process) Close() error {
 
 	select {
 	case <-p.done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(1500 * time.Millisecond):
 		if pid > 0 {
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			_ = syscall.Kill(pid, syscall.SIGKILL)
 		}
-		<-p.done
+		select {
+		case <-p.done:
+		case <-time.After(500 * time.Millisecond):
+		}
 	}
 	return nil
 }

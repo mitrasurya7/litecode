@@ -78,10 +78,15 @@ litecode
 *(Make sure `~/.local/bin` is on your `PATH`.)*
 
 ### Run as a lightweight desktop app (optional)
-Since LiteCode is a local single binary without Electron, you can launch it in a standalone window using Chromium/Chrome's `--app` mode:
+Since LiteCode is a local single binary without Electron, you can launch it directly in a maximized or fullscreen standalone window using the `-open` / `-fullscreen` flags:
+```bash
+litecode -open              # maximized standalone window
+litecode -open -fullscreen  # true fullscreen window
+```
+Or manually with Chromium/Chrome's `--app` mode:
 ```bash
 litecode &
-google-chrome --app=http://localhost:27480
+google-chrome --app=http://localhost:27480 --start-maximized
 ```
 
 ## CLI Flags
@@ -90,6 +95,8 @@ google-chrome --app=http://localhost:27480
 | :--- | :--- | :--- |
 | `-addr` | `:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
 | `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
+| `-open` | `false` | Automatically open LiteCode in a maximized standalone browser window. |
+| `-fullscreen` | `false` | Launch in fullscreen mode (`--start-fullscreen`), implies `-open`. |
 
 Example:
 ```bash

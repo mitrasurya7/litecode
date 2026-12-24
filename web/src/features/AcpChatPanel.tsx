@@ -5,16 +5,21 @@ import {
   ChevronDown,
   ChevronRight,
   CircleAlert,
+  Clock,
   Copy,
   Eye,
   FilePenLine,
   Hammer,
   Loader2,
+  MessageSquareDashed,
+  Pencil,
+  Play,
   ShieldAlert,
   ShieldCheck,
   Terminal,
   Wrench,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -26,7 +31,15 @@ import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { QuestionCard, parseQuestions } from '../components/QuestionCard';
 import { Button } from '../components/ui/button';
 import { cn } from '../lib/utils';
-import type { ACPEvent, ACPOption, ACPPermissionOption, PermissionMode, Session, UploadedAttachment } from '../types/api';
+import { BtwSidechat, type BtwTurn } from './BtwSidechat';
+import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, PermissionMode, Session, UploadedAttachment } from '../types/api';
+
+interface QueuedMessage {
+  id: string;
+  text: string;
+  rawPrompt: string;
+  attachments: UploadedAttachment[];
+}
 
 interface AcpChatPanelProps {
   session: Session;
@@ -37,6 +50,8 @@ interface AcpChatPanelProps {
   onOpenFile?: (path: string) => void;
   onWorkingChange?: (working: boolean) => void;
   onTurnDone?: (durationSec: number | null) => void;
+  onApprovalRequired?: (title: string, requestKey: string) => void;
+  onApprovalResolved?: () => void;
   onStreamClosed: () => void;
 }
 
@@ -115,7 +130,9 @@ function applyEvent(items: ChatItem[], ev: ACPEvent, seq: number): ChatItem[] {
           resolved:
             ev.status === 'auto_approved'
               ? `${ev.text || 'Allowed'} (auto)`
-              : undefined,
+              : ev.status === 'resolved'
+                ? ev.text || 'Resolved'
+                : undefined,
         },
       ];
       case 'error':
@@ -208,6 +225,8 @@ export function AcpChatPanel({
   onOpenFile,
   onWorkingChange,
   onTurnDone,
+  onApprovalRequired,
+  onApprovalResolved,
   onStreamClosed,
 }: AcpChatPanelProps) {
   const [items, setItems] = useState<ChatItem[]>([]);
@@ -224,11 +243,18 @@ export function AcpChatPanel({
   const [resumeTick, setResumeTick] = useState(0);
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [interrupting, setInterrupting] = useState(false);
+  const [queuePaused, setQueuePaused] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [hoveredTurn, setHoveredTurn] = useState<{ idx: number; top: number } | null>(null);
   const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ name: string; url: string } | null>(null);
   const [lightboxZoomed, setLightboxZoomed] = useState(false);
+  const [btwOpen, setBtwOpen] = useState(false);
+  const [btwMessages, setBtwMessages] = useState<BtwTurn[]>([]);
+  const [btwLoading, setBtwLoading] = useState(false);
+  const btwAbortRef = useRef<AbortController | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const railWrapRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -238,20 +264,49 @@ export function AcpChatPanel({
   const turnStartRef = useRef<number | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const forceConnectRef = useRef(false);
+  const queuedMessagesRef = useRef<QueuedMessage[]>([]);
+  queuedMessagesRef.current = queuedMessages;
+  const agentStatusRef = useRef(agentStatus);
+  agentStatusRef.current = agentStatus;
+  const manualStopRef = useRef(false);
+  const interruptTimerRef = useRef<number | null>(null);
+  const readyDispatchTimerRef = useRef<number | null>(null);
   const onStreamClosedRef = useRef(onStreamClosed);
   onStreamClosedRef.current = onStreamClosed;
   const onWorkingChangeRef = useRef(onWorkingChange);
   onWorkingChangeRef.current = onWorkingChange;
   const onTurnDoneRef = useRef(onTurnDone);
   onTurnDoneRef.current = onTurnDone;
+  const onApprovalRequiredRef = useRef(onApprovalRequired);
+  onApprovalRequiredRef.current = onApprovalRequired;
+  const onApprovalResolvedRef = useRef(onApprovalResolved);
+  onApprovalResolvedRef.current = onApprovalResolved;
 
   useEffect(() => {
     const sessionChanged = lastSessionIdRef.current !== session.id;
     if (sessionChanged) {
       lastSessionIdRef.current = session.id;
       forceConnectRef.current = false;
+      manualStopRef.current = false;
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+        interruptTimerRef.current = null;
+      }
+      if (readyDispatchTimerRef.current !== null) {
+        window.clearTimeout(readyDispatchTimerRef.current);
+        readyDispatchTimerRef.current = null;
+      }
+      queuedMessagesRef.current = [];
+      setQueuedMessages([]);
+      setInterrupting(false);
+      setQueuePaused(false);
       setItems([]);
       seqRef.current = 0;
+      btwAbortRef.current?.abort();
+      btwAbortRef.current = null;
+      setBtwOpen(false);
+      setBtwMessages([]);
+      setBtwLoading(false);
     }
 
     let cancelled = false;
@@ -301,11 +356,42 @@ export function AcpChatPanel({
         return;
       }
       if (ev.type === 'status' && ev.status) {
-        if (ev.status === 'thinking' && turnStartRef.current === null) {
-          turnStartRef.current = Date.now();
-          setElapsedSec(0);
+        if (ev.status === 'thinking') {
+          if (readyDispatchTimerRef.current !== null) {
+            window.clearTimeout(readyDispatchTimerRef.current);
+            readyDispatchTimerRef.current = null;
+          }
+          if (turnStartRef.current === null) {
+            turnStartRef.current = Date.now();
+            setElapsedSec(0);
+          }
         }
+        agentStatusRef.current = ev.status;
         setAgentStatus(ev.status);
+        if (
+          ev.status === 'ready' &&
+          !manualStopRef.current &&
+          queuedMessagesRef.current.length > 0
+        ) {
+          if (readyDispatchTimerRef.current !== null) {
+            window.clearTimeout(readyDispatchTimerRef.current);
+          }
+          readyDispatchTimerRef.current = window.setTimeout(() => {
+            readyDispatchTimerRef.current = null;
+            if (
+              agentStatusRef.current === 'ready' &&
+              !manualStopRef.current &&
+              queuedMessagesRef.current.length > 0 &&
+              wsRef.current?.readyState === WebSocket.OPEN
+            ) {
+              const [next, ...rest] = queuedMessagesRef.current;
+              queuedMessagesRef.current = rest;
+              setQueuedMessages(rest);
+              setQueuePaused(false);
+              wsRef.current.send(JSON.stringify({ type: 'prompt', text: next.text }));
+            }
+          }, 150);
+        }
         return;
       }
       if (ev.type === 'meta') {
@@ -317,11 +403,17 @@ export function AcpChatPanel({
         return;
       }
       if (ev.type === 'turn_done') {
+        if (interruptTimerRef.current !== null) {
+          window.clearTimeout(interruptTimerRef.current);
+          interruptTimerRef.current = null;
+        }
+        setInterrupting(false);
         const finalSec =
           turnStartRef.current !== null
             ? Math.max(1, Math.round((Date.now() - turnStartRef.current) / 1000))
             : null;
         turnStartRef.current = null;
+        agentStatusRef.current = 'ready';
         setAgentStatus('ready');
         const wtKey = `worktime-${++seqRef.current}`;
         setItems((prev) => {
@@ -329,13 +421,43 @@ export function AcpChatPanel({
           return finalSec !== null ? insertWorktimeAfterLastUser(settled, wtKey, finalSec) : settled;
         });
         onTurnDoneRef.current?.(finalSec);
+
+        if (manualStopRef.current) {
+          manualStopRef.current = false;
+          if (queuedMessagesRef.current.length > 0) {
+            setQueuePaused(true);
+          }
+        } else if (queuedMessagesRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
+          const [next, ...rest] = queuedMessagesRef.current;
+          queuedMessagesRef.current = rest;
+          setQueuedMessages(rest);
+          setQueuePaused(false);
+          ws.send(JSON.stringify({ type: 'prompt', text: next.text }));
+        }
         return;
       }
       const seq = ++seqRef.current;
+      if (
+        ev.type === 'permission_request' &&
+        ev.status !== 'auto_approved' &&
+        ev.status !== 'resolved'
+      ) {
+        const reqKey = JSON.stringify(ev.raw_id ?? `${ev.title ?? ''}-${seq}`);
+        onApprovalRequiredRef.current?.(ev.title || 'Approval required', reqKey);
+      }
       setItems((prev) => applyEvent(prev, ev, seq));
     };
     ws.onclose = () => {
       if (wsRef.current === ws) wsRef.current = null;
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+        interruptTimerRef.current = null;
+      }
+      if (readyDispatchTimerRef.current !== null) {
+        window.clearTimeout(readyDispatchTimerRef.current);
+        readyDispatchTimerRef.current = null;
+      }
+      setInterrupting(false);
       setConnState('closed');
       if (!opened && sessionChanged) {
         // Live stream not available (e.g. server restarted) — show persisted history.
@@ -346,6 +468,14 @@ export function AcpChatPanel({
 
     return () => {
       cancelled = true;
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+        interruptTimerRef.current = null;
+      }
+      if (readyDispatchTimerRef.current !== null) {
+        window.clearTimeout(readyDispatchTimerRef.current);
+        readyDispatchTimerRef.current = null;
+      }
       wsRef.current = null;
       ws.close();
     };
@@ -392,11 +522,206 @@ export function AcpChatPanel({
     }
   }
 
+  async function askBtw(question: string) {
+    const clean = question.trim();
+    if (!clean) {
+      setBtwOpen(true);
+      return;
+    }
+    btwAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    btwAbortRef.current = ctrl;
+
+    const history: BtwMessage[] = btwMessages
+      .filter((m) => !m.error && m.text.trim() !== '')
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    const userId = `btw-u-${Date.now().toString(36)}`;
+    const assistantId = `btw-a-${Date.now().toString(36)}`;
+    setBtwOpen(true);
+    setBtwLoading(true);
+    setBtwMessages((prev) => [
+      ...prev,
+      { id: userId, role: 'user', text: clean },
+      { id: assistantId, role: 'assistant', text: '', streaming: true },
+    ]);
+
+    try {
+      const answer = await api.askBtwStream(
+        session.id,
+        clean,
+        history,
+        currentModel || undefined,
+        (chunk) => {
+          setBtwMessages((prev) =>
+            prev.map((m) => (m.id === assistantId ? { ...m, text: m.text + chunk } : m)),
+          );
+        },
+        ctrl.signal,
+      );
+      setBtwMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? { ...m, text: m.text || answer || '(No response)', streaming: false }
+            : m,
+        ),
+      );
+    } catch (err) {
+      if (ctrl.signal.aborted) {
+        setBtwMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId
+              ? { ...m, text: m.text || 'Cancelled.', streaming: false }
+              : m,
+          ),
+        );
+      } else {
+        const msg = err instanceof Error ? err.message : 'Sidechat request failed';
+        setBtwMessages((prev) =>
+          prev.map((m) =>
+            m.id === assistantId ? { ...m, text: msg, streaming: false, error: true } : m,
+          ),
+        );
+      }
+    } finally {
+      if (btwAbortRef.current === ctrl) btwAbortRef.current = null;
+      setBtwLoading(false);
+    }
+  }
+
+  function tryHandleBtwCommand(raw: string): boolean {
+    const match = /^\s*\/btw(?:\s+([\s\S]*))?$/i.exec(raw);
+    if (!match) return false;
+    const question = (match[1] ?? '').trim();
+    setPrompt('');
+    setAttachments([]);
+    void askBtw(question);
+    return true;
+  }
+
   async function sendPrompt() {
     const rawPrompt = prompt;
+    if (tryHandleBtwCommand(rawPrompt)) return;
     const prevAttachments = attachments;
     const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
+    if (!text || resuming) return;
+
+    if (isBusy && connState === 'open') {
+      const nextItem: QueuedMessage = {
+        id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        text,
+        rawPrompt,
+        attachments: prevAttachments,
+      };
+      const updated = [...queuedMessagesRef.current, nextItem];
+      queuedMessagesRef.current = updated;
+      setQueuedMessages(updated);
+      setQueuePaused(false);
+      manualStopRef.current = false;
+      setPrompt('');
+      setAttachments([]);
+      return;
+    }
+
     await sendText(text, rawPrompt, prevAttachments);
+  }
+
+  function runQueuedImmediately(id: string) {
+    const list = queuedMessagesRef.current;
+    const target = list.find((q) => q.id === id);
+    if (!target) return;
+
+    const reordered = [target, ...list.filter((q) => q.id !== id)];
+    queuedMessagesRef.current = reordered;
+    setQueuedMessages(reordered);
+    setQueuePaused(false);
+    manualStopRef.current = false;
+
+    if (isBusy && wsRef.current?.readyState === WebSocket.OPEN) {
+      setInterrupting(true);
+      wsRef.current.send(JSON.stringify({ type: 'cancel' }));
+      if (interruptTimerRef.current !== null) {
+        window.clearTimeout(interruptTimerRef.current);
+      }
+      interruptTimerRef.current = window.setTimeout(() => {
+        interruptTimerRef.current = null;
+        if (
+          queuedMessagesRef.current[0]?.id === id &&
+          wsRef.current?.readyState === WebSocket.OPEN
+        ) {
+          const [next, ...rest] = queuedMessagesRef.current;
+          queuedMessagesRef.current = rest;
+          setQueuedMessages(rest);
+          setInterrupting(false);
+          wsRef.current.send(JSON.stringify({ type: 'prompt', text: next.text }));
+        } else {
+          setInterrupting(false);
+        }
+      }, 3000);
+      return;
+    }
+
+    const rest = reordered.slice(1);
+    queuedMessagesRef.current = rest;
+    setQueuedMessages(rest);
+    void sendText(target.text, target.rawPrompt, target.attachments);
+  }
+
+  function sendPromptImmediate() {
+    const rawPrompt = prompt;
+    if (tryHandleBtwCommand(rawPrompt)) return;
+    const prevAttachments = attachments;
+    const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
+    if (!text || resuming) return;
+
+    if (isBusy && connState === 'open') {
+      const nextItem: QueuedMessage = {
+        id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        text,
+        rawPrompt,
+        attachments: prevAttachments,
+      };
+      const updated = [nextItem, ...queuedMessagesRef.current];
+      queuedMessagesRef.current = updated;
+      setQueuedMessages(updated);
+      setPrompt('');
+      setAttachments([]);
+      runQueuedImmediately(nextItem.id);
+      return;
+    }
+
+    void sendText(text, rawPrompt, prevAttachments);
+  }
+
+  function editQueuedMessage(id: string) {
+    const target = queuedMessagesRef.current.find((q) => q.id === id);
+    if (!target) return;
+    const rest = queuedMessagesRef.current.filter((q) => q.id !== id);
+    queuedMessagesRef.current = rest;
+    setQueuedMessages(rest);
+    if (rest.length === 0) {
+      setInterrupting(false);
+      setQueuePaused(false);
+    }
+    setPrompt(target.rawPrompt);
+    setAttachments(target.attachments);
+  }
+
+  function removeQueuedMessage(id: string) {
+    const rest = queuedMessagesRef.current.filter((q) => q.id !== id);
+    queuedMessagesRef.current = rest;
+    setQueuedMessages(rest);
+    if (rest.length === 0) {
+      setInterrupting(false);
+      setQueuePaused(false);
+    }
+  }
+
+  function clearQueuedMessages() {
+    queuedMessagesRef.current = [];
+    setQueuedMessages([]);
+    setInterrupting(false);
+    setQueuePaused(false);
   }
 
   function handlePermission(itemKey: string, rawId: unknown, optionId: string, label: string) {
@@ -416,10 +741,17 @@ export function AcpChatPanel({
         return it;
       });
     });
+    onApprovalResolvedRef.current?.();
   }
 
   function handleCancel() {
     if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    manualStopRef.current = true;
+    setInterrupting(false);
+    if (interruptTimerRef.current !== null) {
+      window.clearTimeout(interruptTimerRef.current);
+      interruptTimerRef.current = null;
+    }
     wsRef.current.send(JSON.stringify({ type: 'cancel' }));
   }
 
@@ -743,10 +1075,136 @@ export function AcpChatPanel({
 
       <div className="px-4 pb-3">
         <div className="mx-auto max-w-[768px]">
+          {queuedMessages.length > 0 && (
+            <div className="mb-2 overflow-hidden rounded-xl border border-info/25 bg-card/95 shadow-xs">
+              <div className="flex items-center justify-between gap-2 border-b border-border/70 bg-info/8 px-3 py-1.5 text-[11px]">
+                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-foreground">
+                  {interrupting ? (
+                    <>
+                      <Loader2 className="size-3 shrink-0 animate-spin text-warning" />
+                      <span className="truncate text-warning">
+                        Interrupting current task to run immediately…
+                      </span>
+                    </>
+                  ) : queuePaused ? (
+                    <>
+                      <Clock className="size-3 shrink-0 text-muted-foreground" />
+                      <span className="truncate text-muted-foreground">
+                        Waiting queue paused ({queuedMessages.length})
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Clock className="size-3 shrink-0 animate-pulse text-info" />
+                      <span className="truncate text-info">
+                        Waiting for current process ({queuedMessages.length})
+                      </span>
+                    </>
+                  )}
+                </span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {queuePaused && !isBusy && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => runQueuedImmediately(queuedMessages[0].id)}
+                      className="h-5 px-2 text-[10.5px]"
+                    >
+                      <Play className="size-2.5 fill-current" />
+                      Run next
+                    </Button>
+                  )}
+                  {queuedMessages.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={clearQueuedMessages}
+                      className="cursor-pointer text-[10.5px] text-muted-foreground hover:text-destructive"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+              </div>
+              <ul className="max-h-36 divide-y divide-border/50 overflow-y-auto">
+                {queuedMessages.map((q, idx) => (
+                  <li key={q.id} className="flex items-center gap-2 px-3 py-2 text-xs">
+                    <span className="shrink-0 rounded bg-info/12 px-1.5 py-px font-mono text-[10px] font-medium text-info">
+                      #{idx + 1}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="line-clamp-2 whitespace-pre-wrap text-foreground">
+                        {q.rawPrompt || (q.attachments.length > 0 ? `${q.attachments.length} image attachment(s)` : q.text)}
+                      </p>
+                      {q.rawPrompt && q.attachments.length > 0 && (
+                        <span className="text-[10.5px] text-muted-foreground">
+                          +{q.attachments.length} {q.attachments.length === 1 ? 'image' : 'images'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        disabled={interrupting}
+                        onClick={() => runQueuedImmediately(q.id)}
+                        title={
+                          isBusy
+                            ? 'Interrupt current task and run this immediately'
+                            : 'Send this message now'
+                        }
+                        className="h-6 px-2 text-[11px]"
+                      >
+                        <Zap className="size-3 text-warning" />
+                        {isBusy ? 'Immediately' : 'Send now'}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        title="Edit in input"
+                        onClick={() => editQueuedMessage(q.id)}
+                      >
+                        <Pencil className="size-3" />
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        title="Remove from waiting queue"
+                        onClick={() => removeQueuedMessage(q.id)}
+                        className="hover:text-destructive"
+                      >
+                        <X className="size-3" />
+                      </Button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          {btwOpen && (
+            <BtwSidechat
+              messages={btwMessages}
+              loading={btwLoading}
+              workspacePath={workspacePath}
+              onAsk={(q) => void askBtw(q)}
+              onStop={() => {
+                btwAbortRef.current?.abort();
+                setBtwLoading(false);
+              }}
+              onClear={() => setBtwMessages([])}
+              onClose={() => {
+                btwAbortRef.current?.abort();
+                setBtwLoading(false);
+                setBtwOpen(false);
+                setBtwMessages([]);
+              }}
+              onOpenFile={onOpenFile}
+            />
+          )}
           <Composer
             value={prompt}
             onChange={setPrompt}
             onSubmit={() => void sendPrompt()}
+            onSubmitImmediate={sendPromptImmediate}
             sessionId={session.id}
             attachments={attachments}
             onAttachmentsChange={setAttachments}
@@ -756,9 +1214,11 @@ export function AcpChatPanel({
             busy={isBusy && connState === 'open'}
             onStop={handleCancel}
             placeholder={
-              connState === 'open'
-                ? 'Send a follow-up…'
-                : 'Send a follow-up to continue this thread…'
+              isBusy && connState === 'open'
+                ? 'Type next message (queued while waiting, or Ctrl/⌘+Enter to run immediately)…'
+                : connState === 'open'
+                  ? 'Send a follow-up…'
+                  : 'Send a follow-up to continue this thread…'
             }
             toolbar={(() => {
               const isOMP = /^\s*omp(\s|$)/.test(session.agent_command);
@@ -784,10 +1244,26 @@ export function AcpChatPanel({
               );
             })()}
             toolbarRight={
-              <PermissionPickerPopover
-                value={permissionMode}
-                onChange={handlePermissionModeChange}
-              />
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="Toggle ephemeral /btw sidechat"
+                  aria-pressed={btwOpen}
+                  onClick={() => setBtwOpen((v) => !v)}
+                  className={cn(
+                    'font-mono text-[11px]',
+                    btwOpen ? 'bg-info/15 text-info' : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  <MessageSquareDashed className="size-3.5" />
+                  /btw
+                </Button>
+                <PermissionPickerPopover
+                  value={permissionMode}
+                  onChange={handlePermissionModeChange}
+                />
+              </div>
             }
           />
           <div className="mt-1.5 flex items-center justify-between gap-3 px-1 text-[11px] text-muted-foreground">
@@ -795,14 +1271,32 @@ export function AcpChatPanel({
               <span
                 className={cn(
                   'size-1.5 shrink-0 rounded-full',
-                  isBusy ? 'animate-pulse bg-info' : connState === 'open' ? 'bg-success' : 'bg-muted-foreground/50',
+                  interrupting
+                    ? 'animate-pulse bg-warning'
+                    : isBusy
+                      ? 'animate-pulse bg-info'
+                      : connState === 'open'
+                        ? 'bg-success'
+                        : 'bg-muted-foreground/50',
                 )}
               />
-              <span className="capitalize">{agentStatus}</span>
+              <span className={cn('capitalize', isBusy && 'font-medium text-info', interrupting && 'text-warning')}>
+                {interrupting ? 'Interrupting…' : agentStatus}
+              </span>
+              {queuedMessages.length > 0 && (
+                <>
+                  <span className="text-muted-foreground/50">·</span>
+                  <span className="text-info">{queuedMessages.length} waiting</span>
+                </>
+              )}
               <span className="text-muted-foreground/50">·</span>
               <span className="truncate font-mono">{session.agent_command}</span>
             </span>
-            <span className="hidden shrink-0 sm:inline">Enter to send · Shift+Enter for newline</span>
+            <span className="hidden shrink-0 sm:inline">
+              {isBusy && connState === 'open'
+                ? 'Enter to queue · Ctrl/⌘+Enter immediately'
+                : 'Enter to send · Shift+Enter for newline'}
+            </span>
           </div>
         </div>
       </div>

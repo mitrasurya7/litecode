@@ -45,12 +45,21 @@ func ValidateRepo(ctx context.Context, repoPath string) error {
 	return nil
 }
 
-// WorktreeAdd creates a new git worktree on a new branch.
+// WorktreeAdd creates a new git worktree on a new branch from HEAD.
 func WorktreeAdd(ctx context.Context, repoPath, worktreePath, branchName string) error {
+	return WorktreeAddFrom(ctx, repoPath, worktreePath, branchName, "")
+}
+
+// WorktreeAddFrom creates a new git worktree on a new branch branched from baseRef (or HEAD if empty).
+func WorktreeAddFrom(ctx context.Context, repoPath, worktreePath, branchName, baseRef string) error {
 	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
 		return fmt.Errorf("create worktree parent dir: %w", err)
 	}
-	_, err := run(ctx, repoPath, "worktree", "add", "-b", branchName, worktreePath)
+	args := []string{"worktree", "add", "-b", branchName, worktreePath}
+	if ref := strings.TrimSpace(baseRef); ref != "" {
+		args = append(args, ref)
+	}
+	_, err := run(ctx, repoPath, args...)
 	return err
 }
 
@@ -80,6 +89,28 @@ func WorktreeRemove(ctx context.Context, repoPath, worktreePath, branchName stri
 // Status returns the short porcelain status for the given worktree.
 func Status(ctx context.Context, worktreePath string) (string, error) {
 	return run(ctx, worktreePath, "status", "--porcelain")
+}
+
+// CurrentBranch returns the active checked-out branch name for dir (or short HEAD SHA if detached).
+func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	if out, err := run(ctx, dir, "symbolic-ref", "--short", "HEAD"); err == nil {
+		if b := strings.TrimSpace(out); b != "" {
+			return b, nil
+		}
+	}
+	out, err := run(ctx, dir, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	b := strings.TrimSpace(out)
+	if b == "HEAD" {
+		if sha, shaErr := run(ctx, dir, "rev-parse", "--short", "HEAD"); shaErr == nil {
+			if s := strings.TrimSpace(sha); s != "" {
+				return s, nil
+			}
+		}
+	}
+	return b, nil
 }
 
 // Diff returns the unified diff against HEAD in the given worktree.

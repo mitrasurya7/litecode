@@ -289,6 +289,8 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	s.resolveSessionBranch(r.Context(), &sess)
+
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = sess.Title
@@ -330,6 +332,142 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 		"status": "created",
 		"url":    strings.TrimSpace(string(out)),
 	})
+}
+
+func (s *Server) handleSessionGeneratePRTitle(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	statusOut, _ := runGitIn(ctx, sess.WorktreePath, "status", "--short")
+	diffOut, _ := runGitIn(ctx, sess.WorktreePath, "diff", "HEAD")
+	if strings.TrimSpace(string(diffOut)) == "" {
+		diffOut, _ = runGitIn(ctx, sess.WorktreePath, "diff")
+	}
+	logOut, _ := runGitIn(ctx, sess.WorktreePath, "log", "-n", "5", "--oneline")
+
+	statusStr := strings.TrimSpace(string(statusOut))
+	diffStr := strings.TrimSpace(string(diffOut))
+	logStr := strings.TrimSpace(string(logOut))
+
+	if statusStr == "" && diffStr == "" && logStr == "" {
+		writeError(w, http.StatusBadRequest, "no changes found to summarize")
+		return
+	}
+
+	const maxDiffBytes = 12000
+	if len(diffStr) > maxDiffBytes {
+		diffStr = diffStr[:maxDiffBytes] + "\n... (truncated)"
+	}
+
+	var b strings.Builder
+	b.WriteString("Generate a single concise, clean Conventional Commit / Pull Request title ")
+	b.WriteString("(e.g. \"feat: ...\", \"fix: ...\", \"refactor: ...\", \"chore: ...\") summarizing the changes below.\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Output ONLY the single-line title text.\n")
+	b.WriteString("- Maximum 72 characters.\n")
+	b.WriteString("- No quotes, no backticks, no markdown, no explanation, no trailing period.\n")
+	b.WriteString("- Write in English.\n\n")
+	if sess.Title != "" {
+		b.WriteString("Session context: " + sess.Title + "\n")
+	}
+	if statusStr != "" {
+		b.WriteString("\nGit status:\n" + statusStr + "\n")
+	}
+	if diffStr != "" {
+		b.WriteString("\nGit diff:\n" + diffStr + "\n")
+	} else if logStr != "" {
+		b.WriteString("\nRecent commits:\n" + logStr + "\n")
+	}
+
+	cmd := sess.AgentCommand
+	if !pty.IsACPCommand(cmd) {
+		cmd = "agy acp"
+	}
+
+	raw, err := s.acpMgr.GenerateText(ctx, sess.WorktreePath, cmd, b.String())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to generate title: "+err.Error())
+		return
+	}
+
+	title := cleanGeneratedTitle(raw, 72)
+	if title == "" {
+		writeError(w, http.StatusBadGateway, "AI returned an empty title")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"title": title,
+	})
+}
+
+func (s *Server) autoGenerateSessionTitle(sessionID, workDir, agentCommand, prompt string) {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return
+	}
+	const maxPromptBytes = 2000
+	if len(prompt) > maxPromptBytes {
+		prompt = prompt[:maxPromptBytes] + "..."
+	}
+
+	var b strings.Builder
+	b.WriteString("Generate a very short, clean, descriptive thread title summarizing the user's request below.\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Output ONLY the title text on a single line.\n")
+	b.WriteString("- 3 to 6 words, maximum 48 characters.\n")
+	b.WriteString("- Use Title Case, matching the language of the request.\n")
+	b.WriteString("- No quotes, no backticks, no markdown, no trailing period, no explanation.\n\n")
+	b.WriteString("Request:\n" + prompt + "\n")
+
+	cmd := agentCommand
+	if !pty.IsACPCommand(cmd) {
+		cmd = "agy acp"
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	raw, err := s.acpMgr.GenerateText(ctx, workDir, cmd, b.String())
+	if err != nil {
+		return
+	}
+	title := cleanGeneratedTitle(raw, 50)
+	if title == "" {
+		return
+	}
+
+	saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer saveCancel()
+	_ = s.store.UpdateSessionTitle(saveCtx, sessionID, title)
+}
+
+func cleanGeneratedTitle(raw string, maxLen int) string {
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.Trim(line, "`\"'")
+		line = strings.TrimPrefix(line, "- ")
+		line = strings.TrimSuffix(line, ".")
+		line = strings.TrimSpace(line)
+		if line != "" {
+			if maxLen > 0 && len(line) > maxLen {
+				line = strings.TrimSpace(line[:maxLen])
+			}
+			return line
+		}
+	}
+	return ""
 }
 
 func runGitIn(ctx context.Context, dir string, args ...string) ([]byte, error) {

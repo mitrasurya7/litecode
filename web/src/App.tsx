@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpLeft,
   CheckCircle2,
   CircleAlert,
   FileDiff,
   Folder,
   GitBranch,
+  GitFork,
   GitPullRequestArrow,
   Globe,
+  Loader2,
+  Maximize2,
+  Minimize2,
   PanelLeftOpen,
   PanelRight,
+  Send,
+  ShieldAlert,
+  Sparkles,
   SquareTerminal,
   X,
 } from 'lucide-react';
 import { api } from './api';
 import { OpenInIDEMenu } from './components/OpenInIDEMenu';
+import { SplashScreen } from './components/SplashScreen';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { Dialog } from './components/ui/dialog';
@@ -28,9 +37,17 @@ import { FileViewer } from './features/FileViewer';
 import { InspectorPanel } from './features/InspectorPanel';
 import { NewThreadComposer } from './features/NewThreadComposer';
 import { SettingsDialog } from './features/SettingsDialog';
+import { SubagentModal } from './features/SubagentModal';
 import { TerminalPanel } from './features/TerminalPanel';
 import { ThreadSidebar } from './features/ThreadSidebar';
-import type { ACPOption, ACPStatus, Session, SessionStatus, Workspace } from './types/api';
+import type {
+  ACPOption,
+  ACPStatus,
+  CreateSubagentRequest,
+  Session,
+  SessionStatus,
+  Workspace,
+} from './types/api';
 
 type ActiveTab = 'main' | 'diff' | 'file';
 
@@ -48,13 +65,21 @@ export function App() {
     id: number;
     title: string;
     body: string;
-    variant: 'success' | 'error';
+    variant: 'success' | 'error' | 'warning';
+    sessionId?: string;
   } | null>(null);
   const notifyAudioRef = useRef<HTMLAudioElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const notifiedApprovalsRef = useRef<Map<string, string>>(new Map());
+  const prevApprovalsRef = useRef<Map<string, string>>(new Map());
 
   const notifyDone = useCallback(
-    (title: string, body: string, variant: 'success' | 'error' = 'success') => {
+    (
+      title: string,
+      body: string,
+      variant: 'success' | 'error' | 'warning' = 'success',
+      sessionId?: string,
+    ) => {
       try {
         if (!notifyAudioRef.current) {
           notifyAudioRef.current = new Audio('/notify.mp3');
@@ -65,19 +90,73 @@ export function App() {
         // ignore audio playback errors
       }
 
-      setToast({ id: Date.now(), title, body, variant });
+      setToast({ id: Date.now(), title, body, variant, sessionId });
       if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = window.setTimeout(() => {
-        setToast(null);
-        toastTimerRef.current = null;
-      }, 6000);
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToast(null);
+          toastTimerRef.current = null;
+        },
+        variant === 'warning' ? 9000 : 6000,
+      );
 
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification(title, { body });
+      if (
+        document.hidden &&
+        typeof Notification !== 'undefined' &&
+        Notification.permission === 'granted'
+      ) {
+        const cleanBody = body.length > 80 ? `${body.slice(0, 77).trimEnd()}…` : body;
+        const notif = new Notification(title, {
+          body: cleanBody,
+          icon: '/favicon.png',
+          tag: variant === 'warning' ? `litecode-approval-${sessionId ?? 'active'}` : 'litecode-agent-status',
+        });
+        notif.onclick = () => {
+          window.focus();
+          if (sessionId) {
+            setSelectedSessionId(sessionId);
+            setActiveTab('main');
+          }
+          notif.close();
+        };
       }
     },
     [],
   );
+
+  const notifyApprovalForSession = useCallback(
+    (session: Session, approvalTitle: string) => {
+      const normalized = approvalTitle.trim() || 'Approval required';
+      if (notifiedApprovalsRef.current.get(session.id) === normalized) return;
+      notifiedApprovalsRef.current.set(session.id, normalized);
+      prevApprovalsRef.current.set(session.id, normalized);
+      const label = session.role
+        ? `${session.role} · ${session.title || session.branch_name}`
+        : session.title || session.branch_name;
+      notifyDone('Approval required', `${label} — ${normalized}`, 'warning', session.id);
+    },
+    [notifyDone],
+  );
+
+  useEffect(() => {
+    const onFullscreenChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', onFullscreenChange);
+  }, []);
+
+  async function handleToggleFullscreen() {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      // ignore if browser blocks or does not support Fullscreen API
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -93,14 +172,19 @@ export function App() {
   const [browserExpanded, setBrowserExpanded] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerShellId, setDrawerShellId] = useState<string | null>(null);
   const [creatingPR, setCreatingPR] = useState(false);
   const [initGitPrompt, setInitGitPrompt] = useState<{ name: string; repoPath: string } | null>(null);
   const [initGitBusy, setInitGitBusy] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [subagentParent, setSubagentParent] = useState<Session | null>(null);
+  const [reportingToParent, setReportingToParent] = useState(false);
   const [prDialogOpen, setPrDialogOpen] = useState(false);
   const [prTitle, setPrTitle] = useState('');
+  const [generatingPRTitle, setGeneratingPRTitle] = useState(false);
+  const [prError, setPrError] = useState<string | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [repoError, setRepoError] = useState<string | null>(null);
@@ -109,6 +193,7 @@ export function App() {
   const [acpModes, setAcpModes] = useState<ACPOption[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [bootReady, setBootReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
 
@@ -151,18 +236,41 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    void loadWorkspaces();
-    void loadAllSessions();
+    void Promise.allSettled([loadWorkspaces(), loadAllSessions()]).finally(() => {
+      setBootReady(true);
+    });
     void loadACPStatus();
   }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
 
-  // Update browser tab title and notify on session completion/error transitions.
+  // Poll session states lightly while any session is running so background
+  // threads & sub-agents trigger approval/completion notifications promptly.
+  const hasRunningSession = sessions.some((s) => s.status === 'running');
   useEffect(() => {
+    if (!hasRunningSession) return;
+    const timer = window.setInterval(() => {
+      void loadAllSessions();
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningSession, loadAllSessions]);
+
+  // Update browser tab title and notify on session completion/error/approval transitions.
+  useEffect(() => {
+    const approvalCount = sessions.reduce(
+      (sum, s) => sum + (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)),
+      0,
+    );
     const runningCount = sessions.filter((s) => s.status === 'running').length;
-    document.title = runningCount > 0 ? `(${runningCount} running) LiteCode` : 'LiteCode';
+    document.title =
+      approvalCount > 0
+        ? `(!${approvalCount} approval) LiteCode`
+        : runningCount > 0
+          ? `(${runningCount} running) LiteCode`
+          : 'LiteCode';
 
     const prev = prevStatusesRef.current;
     const next = new Map<string, SessionStatus>();
+    const prevApprovals = prevApprovalsRef.current;
+    const nextApprovals = new Map<string, string>();
     for (const s of sessions) {
       next.set(s.id, s.status);
       const oldStatus = prev.get(s.id);
@@ -171,11 +279,22 @@ export function App() {
           s.status === 'error' ? 'Agent stopped with error' : 'Agent finished',
           `${s.title || s.branch_name} (${s.agent_command})`,
           s.status === 'error' ? 'error' : 'success',
+          s.id,
         );
+      }
+      if (s.pending_approval) {
+        const normalized = s.pending_approval.trim() || 'Approval required';
+        nextApprovals.set(s.id, normalized);
+        if (prevApprovals.get(s.id) !== normalized) {
+          notifyApprovalForSession(s, normalized);
+        }
+      } else {
+        notifiedApprovalsRef.current.delete(s.id);
       }
     }
     prevStatusesRef.current = next;
-  }, [sessions, notifyDone]);
+    prevApprovalsRef.current = nextApprovals;
+  }, [sessions, notifyDone, notifyApprovalForSession]);
 
   useEffect(() => {
     if (
@@ -188,6 +307,12 @@ export function App() {
   }, [sessions]);
 
   const selectedSession = sessions.find((s) => s.id === selectedSessionId) ?? null;
+  const parentOfSelected = selectedSession?.parent_session_id
+    ? (sessions.find((s) => s.id === selectedSession.parent_session_id) ?? null)
+    : null;
+  const subagentsOfSelected = selectedSession
+    ? sessions.filter((s) => s.parent_session_id === selectedSession.id)
+    : [];
   const activeWorkspaceId = selectedSession?.workspace_id ?? selectedWorkspaceId;
   const selectedWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
 
@@ -270,11 +395,79 @@ export function App() {
     setActiveTab('main');
   }
 
+  async function handleSpawnSubagent(
+    parentId: string,
+    req: CreateSubagentRequest,
+    switchToSubagent: boolean,
+  ) {
+    const sub = await api.createSubagent(parentId, req);
+    setSessions((prev) => [sub, ...prev]);
+    setSelectedWorkspaceId(sub.workspace_id);
+    if (switchToSubagent) {
+      setSelectedSessionId(sub.id);
+      setSelectedFilePath(null);
+      setDrawerOpen(false);
+      setDrawerShellId(null);
+      setActiveTab('main');
+    }
+    notifyDone(
+      'Sub-agent launched',
+      `${sub.role ? `${sub.role} · ` : ''}${sub.title || sub.branch_name}`,
+      'success',
+    );
+  }
+
+  async function handleReportToParent() {
+    if (!selectedSession?.parent_session_id || reportingToParent) return;
+    setReportingToParent(true);
+    setError(null);
+    try {
+      const res = await api.reportToParent(selectedSession.id);
+      await loadAllSessions();
+      const parent = sessions.find((s) => s.id === res.parent_session_id);
+      notifyDone(
+        'Reported to parent thread',
+        parent ? `Delivered to ${parent.title || parent.branch_name}` : 'Result sent to parent thread',
+        'success',
+      );
+      if (parent) {
+        setSelectedSessionId(parent.id);
+        setSelectedFilePath(null);
+        setActiveTab('main');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send result to parent');
+    } finally {
+      setReportingToParent(false);
+    }
+  }
+
+  function collectDescendantIds(rootId: string, list: Session[]): Set<string> {
+    const removed = new Set<string>([rootId]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const s of list) {
+        if (s.parent_session_id && removed.has(s.parent_session_id) && !removed.has(s.id)) {
+          removed.add(s.id);
+          changed = true;
+        }
+      }
+    }
+    return removed;
+  }
+
   async function executeDeleteSession(id: string) {
+    const target = sessions.find((s) => s.id === id);
+    const removed = collectDescendantIds(id, sessions);
     await api.deleteSession(id);
-    setSessions((prev) => prev.filter((s) => s.id !== id));
-    if (selectedSessionId === id) {
-      setSelectedSessionId(null);
+    setSessions((prev) => prev.filter((s) => !removed.has(s.id)));
+    if (selectedSessionId && removed.has(selectedSessionId)) {
+      const fallbackParent =
+        target?.parent_session_id && !removed.has(target.parent_session_id)
+          ? target.parent_session_id
+          : null;
+      setSelectedSessionId(fallbackParent);
       setDrawerOpen(false);
       setDrawerShellId(null);
       setActiveTab('main');
@@ -307,7 +500,22 @@ export function App() {
   function handleCreatePR() {
     if (!selectedSession || creatingPR) return;
     setPrTitle(selectedSession.title || selectedSession.branch_name);
+    setPrError(null);
     setPrDialogOpen(true);
+  }
+
+  async function generatePRTitle() {
+    if (!selectedSession || generatingPRTitle || creatingPR) return;
+    setGeneratingPRTitle(true);
+    setPrError(null);
+    try {
+      const res = await api.generateSessionPRTitle(selectedSession.id);
+      if (res.title) setPrTitle(res.title);
+    } catch (err) {
+      setPrError(err instanceof Error ? err.message : 'Failed to generate title');
+    } finally {
+      setGeneratingPRTitle(false);
+    }
   }
 
   async function confirmCreatePR() {
@@ -388,6 +596,7 @@ export function App() {
             setDrawerShellId(null);
             setActiveTab('main');
           }}
+          onSpawnSubagent={(parent) => setSubagentParent(parent)}
           onDeleteSession={handleDeleteSession}
           onOpenAddRepo={handleOpenAddRepo}
           onOpenAccount={() => setShowAccountModal(true)}
@@ -403,6 +612,30 @@ export function App() {
               <Button variant="ghost" size="icon-sm" title="Show sidebar" onClick={() => setSidebarOpen(true)}>
                 <PanelLeftOpen className="size-4" />
               </Button>
+            )}
+            {parentOfSelected && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedSessionId(parentOfSelected.id);
+                    setSelectedFilePath(null);
+                    setActiveTab('main');
+                  }}
+                  title={`Back to parent: ${parentOfSelected.title || parentOfSelected.branch_name}`}
+                  className="inline-flex max-w-[160px] shrink-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <ArrowUpLeft className="size-3.5 shrink-0" />
+                  <span className="truncate">{parentOfSelected.title || parentOfSelected.branch_name}</span>
+                </button>
+                <span className="text-muted-foreground/50">/</span>
+              </>
+            )}
+            {selectedSession?.role && (
+              <Badge variant="outline" className="shrink-0">
+                <GitFork />
+                {selectedSession.role}
+              </Badge>
             )}
             <h1 className="truncate text-[13px] font-medium">
               {selectedSession ? selectedSession.title || selectedSession.branch_name : 'New thread'}
@@ -430,6 +663,38 @@ export function App() {
             )}
             {selectedSession && (
               <>
+                {parentOfSelected && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={reportingToParent}
+                    onClick={() => void handleReportToParent()}
+                    title="Send this sub-agent's output and file summary to the parent thread"
+                    className="hidden lg:inline-flex"
+                  >
+                    {reportingToParent ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Send className="size-3.5" />
+                    )}
+                    {reportingToParent ? 'Sending…' : 'Report to parent'}
+                  </Button>
+                )}
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setSubagentParent(selectedSession)}
+                  title="Spawn a parallel sub-agent from this thread"
+                  className="hidden md:inline-flex"
+                >
+                  <GitFork className="size-3.5" />
+                  <span>Sub-agent</span>
+                  {subagentsOfSelected.length > 0 && (
+                    <span className="rounded-full bg-primary/15 px-1.5 py-px font-mono text-[10px]">
+                      {subagentsOfSelected.length}
+                    </span>
+                  )}
+                </Button>
                 <Button
                   variant="outline"
                   size="sm"
@@ -490,6 +755,16 @@ export function App() {
             <Button
               variant="ghost"
               size="icon-sm"
+              title={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+              aria-pressed={isFullscreen}
+              onClick={() => void handleToggleFullscreen()}
+              className={cn(isFullscreen && 'bg-accent text-foreground')}
+            >
+              {isFullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
               title="Toggle context panel"
               aria-pressed={inspectorOpen}
               onClick={() => setInspectorOpen((v) => !v)}
@@ -521,11 +796,45 @@ export function App() {
               {activeTab === 'diff' ? (
                 <DiffViewer
                   session={selectedSession}
+                  parentSession={parentOfSelected}
+                  workspacePath={selectedWorkspace?.repo_path}
                   defaultCleanup={prefs.autoPrune}
+                  defaultPermissionMode={prefs.defaultPermissionMode}
+                  onWorkingChange={(working) =>
+                    setWorkingSessionIds((prev) =>
+                      prev[selectedSession.id] === working
+                        ? prev
+                        : { ...prev, [selectedSession.id]: working },
+                    )
+                  }
+                  onTurnDone={(durationSec) => {
+                    setInspectorRefreshTick((t) => t + 1);
+                    void loadAllSessions();
+                    const label = selectedSession.title || selectedSession.branch_name;
+                    const suffix =
+                      durationSec !== null
+                        ? durationSec < 60
+                          ? ` · ${durationSec}s`
+                          : ` · ${Math.floor(durationSec / 60)}m ${durationSec % 60}s`
+                        : '';
+                    notifyDone('Agent finished', `${label}${suffix}`, 'success', selectedSession.id);
+                  }}
+                  onApprovalRequired={(title) => {
+                    notifyApprovalForSession(selectedSession, title);
+                    void loadAllSessions();
+                  }}
+                  onApprovalResolved={() => {
+                    notifiedApprovalsRef.current.delete(selectedSession.id);
+                    prevApprovalsRef.current.delete(selectedSession.id);
+                    void loadAllSessions();
+                  }}
+                  onSessionChanged={() => void loadAllSessions()}
+                  onBackToChat={() => setActiveTab('main')}
                   onMerged={async (cleaned) => {
                     if (cleaned) {
-                      setSessions((prev) => prev.filter((s) => s.id !== selectedSession.id));
-                      setSelectedSessionId(null);
+                      const removed = collectDescendantIds(selectedSession.id, sessions);
+                      setSessions((prev) => prev.filter((s) => !removed.has(s.id)));
+                      setSelectedSessionId(parentOfSelected?.id ?? null);
                       setSelectedFilePath(null);
                       setActiveTab('main');
                     } else {
@@ -533,8 +842,9 @@ export function App() {
                     }
                   }}
                   onDiscarded={async () => {
-                    setSessions((prev) => prev.filter((s) => s.id !== selectedSession.id));
-                    setSelectedSessionId(null);
+                    const removed = collectDescendantIds(selectedSession.id, sessions);
+                    setSessions((prev) => prev.filter((s) => !removed.has(s.id)));
+                    setSelectedSessionId(parentOfSelected?.id ?? null);
                     setSelectedFilePath(null);
                     setActiveTab('main');
                   }}
@@ -560,6 +870,7 @@ export function App() {
                   }
                   onTurnDone={(durationSec) => {
                     setInspectorRefreshTick((t) => t + 1);
+                    void loadAllSessions();
                     const label = selectedSession.title || selectedSession.branch_name;
                     const suffix =
                       durationSec !== null
@@ -567,7 +878,16 @@ export function App() {
                           ? ` · ${durationSec}s`
                           : ` · ${Math.floor(durationSec / 60)}m ${durationSec % 60}s`
                         : '';
-                    notifyDone('Agent finished', `${label}${suffix}`, 'success');
+                    notifyDone('Agent finished', `${label}${suffix}`, 'success', selectedSession.id);
+                  }}
+                  onApprovalRequired={(title) => {
+                    notifyApprovalForSession(selectedSession, title);
+                    void loadAllSessions();
+                  }}
+                  onApprovalResolved={() => {
+                    notifiedApprovalsRef.current.delete(selectedSession.id);
+                    prevApprovalsRef.current.delete(selectedSession.id);
+                    void loadAllSessions();
                   }}
                   onStreamClosed={() => void loadAllSessions()}
                 />
@@ -695,6 +1015,8 @@ export function App() {
       >
         <InspectorPanel
           workspaces={workspaces}
+          sessions={sessions}
+          workingSessionIds={workingSessionIds}
           selectedWorkspace={selectedWorkspace}
           selectedSession={selectedSession}
           selectedFilePath={selectedFilePath}
@@ -710,6 +1032,16 @@ export function App() {
             setSelectedFilePath(null);
             setFileExpanded(false);
           }}
+          onSelectSession={(s) => {
+            setSelectedSessionId(s.id);
+            setSelectedWorkspaceId(s.workspace_id);
+            setSelectedFilePath(null);
+            setDrawerOpen(false);
+            setDrawerShellId(null);
+            setActiveTab('main');
+          }}
+          onSpawnSubagent={(parent) => setSubagentParent(parent)}
+          onDeleteSession={handleDeleteSession}
           onCreateWorkspace={handleCreateWorkspace}
           onDeleteWorkspace={handleDeleteWorkspace}
           onReviewDiff={() => {
@@ -767,10 +1099,25 @@ export function App() {
           </div>
         </Dialog>
       )}
+      {subagentParent && (
+        <SubagentModal
+          parentSession={subagentParent}
+          acpModels={acpModels}
+          acpModes={acpModes}
+          defaultModelId={prefs.defaultModelId}
+          defaultPermissionMode={prefs.defaultPermissionMode}
+          onClose={() => setSubagentParent(null)}
+          onSpawn={handleSpawnSubagent}
+        />
+      )}
       {deleteTargetId && (
         <Dialog
           title="Delete thread?"
-          description="This permanently removes the thread, its isolated git worktree, and its branch."
+          description={
+            sessions.some((s) => s.parent_session_id === deleteTargetId)
+              ? 'This permanently removes the thread, all of its sub-agents, and their isolated git worktrees and branches.'
+              : 'This permanently removes the thread, its isolated git worktree, and its branch.'
+          }
           onClose={() => setDeleteTargetId(null)}
           compact
           className="max-w-[360px]"
@@ -797,7 +1144,7 @@ export function App() {
         <Dialog
           title="Create Pull Request"
           description={`Commit changes, push ${selectedSession.branch_name}, and open a GitHub PR via gh CLI.`}
-          onClose={() => !creatingPR && setPrDialogOpen(false)}
+          onClose={() => !creatingPR && !generatingPRTitle && setPrDialogOpen(false)}
           className="max-w-md"
         >
           <form
@@ -809,18 +1156,43 @@ export function App() {
           >
             <div className="space-y-1.5">
               <label className="text-[11px] font-medium text-muted-foreground">Title</label>
-              <Input
-                autoFocus
-                value={prTitle}
-                onChange={(e) => setPrTitle(e.target.value)}
-                placeholder="Pull request title"
-              />
+              <div className="flex items-center gap-2">
+                <Input
+                  autoFocus
+                  value={prTitle}
+                  disabled={generatingPRTitle || creatingPR}
+                  onChange={(e) => setPrTitle(e.target.value)}
+                  placeholder="Pull request title"
+                  className="min-w-0 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={generatingPRTitle || creatingPR}
+                  onClick={() => void generatePRTitle()}
+                  title="Generate commit & PR title with AI"
+                  className="shrink-0 gap-1.5 px-2.5"
+                >
+                  {generatingPRTitle ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="size-3.5" />
+                  )}
+                  <span className="text-[11px]">
+                    {generatingPRTitle ? 'Generating…' : 'AI'}
+                  </span>
+                </Button>
+              </div>
+              {prError && (
+                <p className="text-[11px] text-destructive">{prError}</p>
+              )}
             </div>
             <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" disabled={creatingPR} onClick={() => setPrDialogOpen(false)}>
+              <Button variant="outline" size="sm" disabled={creatingPR || generatingPRTitle} onClick={() => setPrDialogOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={creatingPR}>
+              <Button type="submit" size="sm" disabled={creatingPR || generatingPRTitle}>
                 {creatingPR ? 'Creating…' : 'Create PR'}
               </Button>
             </div>
@@ -833,30 +1205,52 @@ export function App() {
           key={toast.id}
           role="status"
           aria-live="polite"
+          onClick={() => {
+            if (toast.sessionId) {
+              const target = sessions.find((s) => s.id === toast.sessionId);
+              if (target) {
+                setSelectedSessionId(target.id);
+                setSelectedWorkspaceId(target.workspace_id);
+                setActiveTab('main');
+              }
+              setToast(null);
+            }
+          }}
           className={cn(
-            'fixed right-4 top-14 z-50 flex w-[320px] items-start gap-2.5 rounded-xl border bg-popover p-3.5 text-popover-foreground shadow-xl',
-            toast.variant === 'error' ? 'border-destructive/40' : 'border-border',
+            'fixed right-4 top-14 z-50 flex w-[340px] items-start gap-2.5 rounded-xl border bg-popover p-3.5 text-popover-foreground shadow-xl',
+            toast.sessionId && 'cursor-pointer hover:bg-accent/30',
+            toast.variant === 'error'
+              ? 'border-destructive/40'
+              : toast.variant === 'warning'
+                ? 'border-warning/50'
+                : 'border-border',
           )}
         >
           {toast.variant === 'error' ? (
             <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+          ) : toast.variant === 'warning' ? (
+            <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" />
           ) : (
             <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-success" />
           )}
           <div className="min-w-0 flex-1">
             <div className="text-[12.5px] font-medium text-foreground">{toast.title}</div>
-            <p className="mt-0.5 truncate text-[11.5px] text-muted-foreground">{toast.body}</p>
+            <p className="mt-0.5 line-clamp-2 text-[11.5px] text-muted-foreground">{toast.body}</p>
           </div>
           <button
             type="button"
             aria-label="Dismiss notification"
-            onClick={() => setToast(null)}
+            onClick={(e) => {
+              e.stopPropagation();
+              setToast(null);
+            }}
             className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             <X className="size-3.5" />
           </button>
         </div>
       )}
+      <SplashScreen ready={bootReady} />
     </div>
   );
 }

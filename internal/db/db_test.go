@@ -115,3 +115,88 @@ func TestSessionEventsPersistenceAndStaleCleanup(t *testing.T) {
 		t.Fatalf("expected idle status after cleanup, got %+v err=%v", got, err)
 	}
 }
+
+func TestSubagentHierarchyAndCascadeDelete(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	ws, err := store.CreateWorkspace(ctx, Workspace{ID: "w1", Name: "demo", RepoPath: "/tmp/demo"})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	parent, err := store.CreateSession(ctx, Session{
+		ID:           "p1",
+		WorkspaceID:  ws.ID,
+		Title:        "Parent task",
+		BranchName:   "litecode/p1",
+		WorktreePath: "/tmp/demo/.litecode/worktrees/p1",
+		AgentCommand: "sh",
+		Status:       "running",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession parent: %v", err)
+	}
+
+	child, err := store.CreateSession(ctx, Session{
+		ID:              "c1",
+		WorkspaceID:     ws.ID,
+		ParentSessionID: parent.ID,
+		Role:            "Researcher",
+		Title:           "Research API",
+		BranchName:      "litecode/sub-c1",
+		WorktreePath:    "/tmp/demo/.litecode/worktrees/c1",
+		AgentCommand:    "sh",
+		Status:          "running",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession child: %v", err)
+	}
+	if child.ParentSessionID != parent.ID || child.Role != "Researcher" {
+		t.Fatalf("unexpected child fields: %+v", child)
+	}
+
+	grandchild, err := store.CreateSession(ctx, Session{
+		ID:              "g1",
+		WorkspaceID:     ws.ID,
+		ParentSessionID: child.ID,
+		Role:            "Test Writer",
+		Title:           "Write unit tests",
+		BranchName:      "litecode/sub-g1",
+		WorktreePath:    "/tmp/demo/.litecode/worktrees/g1",
+		AgentCommand:    "sh",
+		Status:          "running",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession grandchild: %v", err)
+	}
+
+	children, err := store.ListChildSessions(ctx, parent.ID)
+	if err != nil || len(children) != 1 || children[0].ID != child.ID {
+		t.Fatalf("ListChildSessions: got %+v err=%v", children, err)
+	}
+
+	desc, err := store.ListDescendantSessions(ctx, parent.ID)
+	if err != nil || len(desc) != 2 {
+		t.Fatalf("ListDescendantSessions: got %+v err=%v", desc, err)
+	}
+	// Deepest descendant must come first for safe teardown.
+	if desc[0].ID != grandchild.ID || desc[1].ID != child.ID {
+		t.Fatalf("expected bottom-up order [g1, c1], got [%s, %s]", desc[0].ID, desc[1].ID)
+	}
+
+	// Deleting parent cascades to all descendants.
+	if err := store.DeleteSession(ctx, parent.ID); err != nil {
+		t.Fatalf("DeleteSession parent: %v", err)
+	}
+	if _, err := store.GetSession(ctx, child.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected child deleted on parent cascade, got %v", err)
+	}
+	if _, err := store.GetSession(ctx, grandchild.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected grandchild deleted on parent cascade, got %v", err)
+	}
+}

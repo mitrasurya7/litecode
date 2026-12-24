@@ -2,6 +2,7 @@ package pty
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,6 +44,12 @@ type ACPEvent struct {
 	Modes                 []ACPOption           `json:"modes,omitempty"`
 	CurrentMode           string                `json:"current_mode,omitempty"`
 	CurrentPermissionMode string                `json:"current_permission_mode,omitempty"`
+	InputTokens           int                   `json:"input_tokens,omitempty"`
+	OutputTokens          int                   `json:"output_tokens,omitempty"`
+	CachedTokens          int                   `json:"cached_tokens,omitempty"`
+	TotalTokens           int                   `json:"total_tokens,omitempty"`
+	ContextUsed           int                   `json:"context_used,omitempty"`
+	ContextLimit          int                   `json:"context_limit,omitempty"`
 }
 
 const (
@@ -84,14 +91,15 @@ type ACPProcess struct {
 	permissionMode    string
 	busy           atomic.Bool
 
-	mu               sync.Mutex
-	events           []ACPEvent
-	pendingAssistant strings.Builder
-	pendingThought   strings.Builder
-	subscribers      map[chan ACPEvent]struct{}
-	closed           bool
-	done             chan struct{}
-	onPersist        func(sessionID string, ev ACPEvent)
+	mu                 sync.Mutex
+	events             []ACPEvent
+	pendingApprovals   map[string]string // rawID -> title
+	pendingAssistant   strings.Builder
+	pendingThought     strings.Builder
+	subscribers        map[chan ACPEvent]struct{}
+	closed             bool
+	done               chan struct{}
+	onPersist          func(sessionID string, ev ACPEvent)
 }
 
 type rpcResponse struct {
@@ -246,6 +254,51 @@ func (m *ACPManager) SetPersistHandler(fn func(sessionID string, ev ACPEvent)) {
 	m.mu.Unlock()
 }
 
+// PendingApprovalInfo summarizes pending manual approval requests for an ACP session.
+type PendingApprovalInfo struct {
+	Title string
+	Count int
+}
+
+// PendingApprovals returns a snapshot map of sessionID -> pending approval info.
+func (m *ACPManager) PendingApprovals() map[string]PendingApprovalInfo {
+	m.mu.RLock()
+	procs := make([]*ACPProcess, 0, len(m.procs))
+	for _, p := range m.procs {
+		procs = append(procs, p)
+	}
+	m.mu.RUnlock()
+
+	out := make(map[string]PendingApprovalInfo)
+	for _, p := range procs {
+		if title, count := p.PendingApproval(); count > 0 {
+			out[p.id] = PendingApprovalInfo{Title: title, Count: count}
+		}
+	}
+	return out
+}
+
+func (p *ACPProcess) PendingApproval() (string, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.pendingApprovals) == 0 {
+		return "", 0
+	}
+	// Prefer the most recent matching permission_request event title.
+	for i := len(p.events) - 1; i >= 0; i-- {
+		ev := p.events[i]
+		if ev.Type == "permission_request" && ev.Status == "" {
+			key := strings.TrimSpace(string(ev.RawID))
+			if title, ok := p.pendingApprovals[key]; ok {
+				return title, len(p.pendingApprovals)
+			}
+		}
+	}
+	for _, title := range p.pendingApprovals {
+		return title, len(p.pendingApprovals)
+	}
+	return "", 0
+}
 func (m *ACPManager) CachedMeta() (models []ACPOption, modes []ACPOption) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -383,6 +436,157 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 	}()
 
 	return proc, nil
+}
+
+// GenerateText spawns a short-lived, non-persisted ACP process to run a single
+// prompt and return the collected assistant text. The child process is always
+// terminated before returning.
+func (m *ACPManager) GenerateText(ctx context.Context, workDir, command, prompt string) (string, error) {
+	return m.GenerateTextStream(ctx, workDir, command, "", prompt, nil)
+}
+
+// GenerateTextStream runs an ephemeral, non-persisted ACP query and streams assistant
+// chunks to onChunk (if non-nil). Any accidental permission prompts are auto-cancelled
+// so read-only /btw sidechats never mutate files or block waiting for approval.
+func (m *ACPManager) GenerateTextStream(
+	ctx context.Context,
+	workDir, command, modelID, prompt string,
+	onChunk func(string),
+) (string, error) {
+	fields := strings.Fields(strings.TrimSpace(command))
+	if len(fields) == 0 {
+		return "", errors.New("acp command is required")
+	}
+
+	cmd := exec.Command(fields[0], fields[1:]...)
+	cmd.Dir = workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if m.acpHome != "" && !isOMPCommand(fields) {
+		_ = os.MkdirAll(m.acpHome, 0o700)
+		cmd.Env = ACPEnv(m.acpHome)
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return "", fmt.Errorf("acp stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("acp stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return "", fmt.Errorf("acp stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("start acp process: %w", err)
+	}
+
+	proc := &ACPProcess{
+		id:             fmt.Sprintf("ephemeral-%d", time.Now().UnixNano()),
+		workDir:        workDir,
+		cmd:            cmd,
+		stdin:          stdin,
+		stdout:         stdout,
+		stderr:         stderr,
+		permissionMode: PermissionApprovalRequired,
+		pending:        make(map[int64]chan rpcResponse),
+		subscribers:    make(map[chan ACPEvent]struct{}),
+		done:           make(chan struct{}),
+		onPersist:      nil,
+	}
+	defer func() { _ = proc.Close() }()
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = proc.Close()
+		case <-stopWatch:
+		}
+	}()
+
+	go proc.readStderr()
+	go m.readLoop(proc, nil)
+
+	if _, _, err := proc.handshake(); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("acp init failed: %w", err)
+	}
+
+	if mID := strings.TrimSpace(modelID); mID != "" {
+		_ = proc.SetModel(mID)
+	}
+
+	proc.mu.Lock()
+	sid := proc.sessionID
+	proc.mu.Unlock()
+	if sid == "" {
+		return "", errors.New("acp session failed to initialize")
+	}
+
+	_, evCh, unsub := proc.Subscribe()
+	defer unsub()
+
+	var out strings.Builder
+	collectDone := make(chan struct{})
+	go func() {
+		defer close(collectDone)
+		for ev := range evCh {
+			switch ev.Type {
+			case "assistant_chunk":
+				if ev.Text != "" {
+					out.WriteString(ev.Text)
+					if onChunk != nil {
+						onChunk(ev.Text)
+					}
+				}
+			case "permission_request":
+				// Never block ephemeral sidechat calls waiting for tool approval.
+				if ev.Status == "" && len(ev.RawID) > 0 {
+					go func(raw json.RawMessage) {
+						_ = proc.RespondPermission(raw, "")
+					}(append(json.RawMessage(nil), ev.RawID...))
+				}
+			}
+		}
+	}()
+
+	timeout := 60 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if rem := time.Until(deadline); rem > 0 && rem < timeout {
+			timeout = rem
+		}
+	}
+
+	_, err = proc.call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt": []map[string]string{
+			{"type": "text", "text": prompt},
+		},
+	}, timeout)
+	_ = proc.Close()
+	<-collectDone
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", err
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// SnapshotEvents returns a copy of buffered ACP events for read-only context inspection.
+func (p *ACPProcess) SnapshotEvents() []ACPEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]ACPEvent, len(p.events))
+	copy(out, p.events)
+	return out
 }
 
 func (m *ACPManager) Get(sessionID string) (*ACPProcess, error) {
@@ -654,7 +858,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 
 	go func() {
 		defer p.busy.Store(false)
-		_, err := p.call("session/prompt", map[string]any{
+		res, err := p.call("session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt": []map[string]string{
 				{"type": "text", "text": wireText},
@@ -662,6 +866,8 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 		}, 10*time.Minute)
 		if err != nil {
 			p.emit(ACPEvent{Type: "error", Text: err.Error()})
+		} else if ev := parsePromptUsage(res); ev != nil {
+			p.emit(*ev)
 		}
 		p.emit(ACPEvent{Type: "turn_done"})
 		p.emit(ACPEvent{Type: "status", Status: "ready"})
@@ -696,13 +902,33 @@ func (p *ACPProcess) RespondPermission(rawID json.RawMessage, optionID string) e
 	} else {
 		outcome = map[string]any{"outcome": "selected", "optionId": optionID}
 	}
-	return p.writeJSON(map[string]any{
+	err := p.writeJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      json.RawMessage(rawID),
 		"result": map[string]any{
 			"outcome": outcome,
 		},
 	})
+	if err == nil {
+		key := strings.TrimSpace(string(rawID))
+		p.mu.Lock()
+		delete(p.pendingApprovals, key)
+		for i := len(p.events) - 1; i >= 0; i-- {
+			if p.events[i].Type == "permission_request" &&
+				strings.TrimSpace(string(p.events[i].RawID)) == key &&
+				p.events[i].Status == "" {
+				p.events[i].Status = "resolved"
+				if optionID == "" {
+					p.events[i].Text = "Denied"
+				} else {
+					p.events[i].Text = "Allowed"
+				}
+				break
+			}
+		}
+		p.mu.Unlock()
+	}
+	return err
 }
 
 func (p *ACPProcess) call(method string, params any, timeout time.Duration) (json.RawMessage, error) {
@@ -833,6 +1059,7 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 
 	p.mu.Lock()
 	p.flushLocked()
+	p.pendingApprovals = nil
 	p.closed = true
 	for ch := range p.subscribers {
 		close(ch)
@@ -851,6 +1078,86 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 	}
 }
 
+type acpUsagePayload struct {
+	InputTokens       int `json:"inputTokens"`
+	InputTokensSnake  int `json:"input_tokens"`
+	PromptTokens      int `json:"promptTokens"`
+	OutputTokens      int `json:"outputTokens"`
+	OutputTokensSnake int `json:"output_tokens"`
+	CompletionTokens  int `json:"completionTokens"`
+	ThoughtTokens     int `json:"thoughtTokens"`
+	CachedReadTokens  int `json:"cachedReadTokens"`
+	CachedTokens      int `json:"cached_tokens"`
+	TotalTokens       int `json:"totalTokens"`
+	TotalTokensSnake  int `json:"total_tokens"`
+}
+
+func (u acpUsagePayload) normalize() (inTok, outTok, cachedTok, totalTok int) {
+	inTok = u.InputTokens
+	if inTok == 0 {
+		inTok = u.InputTokensSnake
+	}
+	if inTok == 0 {
+		inTok = u.PromptTokens
+	}
+	outTok = u.OutputTokens
+	if outTok == 0 {
+		outTok = u.OutputTokensSnake
+	}
+	if outTok == 0 {
+		outTok = u.CompletionTokens
+	}
+	if u.ThoughtTokens > 0 {
+		outTok += u.ThoughtTokens
+	}
+	cachedTok = u.CachedReadTokens
+	if cachedTok == 0 {
+		cachedTok = u.CachedTokens
+	}
+	totalTok = u.TotalTokens
+	if totalTok == 0 {
+		totalTok = u.TotalTokensSnake
+	}
+	if totalTok == 0 && (inTok > 0 || outTok > 0) {
+		totalTok = inTok + outTok
+	}
+	return inTok, outTok, cachedTok, totalTok
+}
+
+func parsePromptUsage(raw json.RawMessage) *ACPEvent {
+	if len(raw) == 0 {
+		return nil
+	}
+	var res struct {
+		Usage *acpUsagePayload `json:"usage"`
+		Meta  *struct {
+			Usage *acpUsagePayload `json:"usage"`
+		} `json:"_meta"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return nil
+	}
+	u := res.Usage
+	if u == nil && res.Meta != nil {
+		u = res.Meta.Usage
+	}
+	if u == nil {
+		return nil
+	}
+	inTok, outTok, cachedTok, totalTok := u.normalize()
+	if inTok == 0 && outTok == 0 && totalTok == 0 {
+		return nil
+	}
+	return &ACPEvent{
+		Type:         "usage",
+		Status:       "turn",
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		CachedTokens: cachedTok,
+		TotalTokens:  totalTok,
+	}
+}
+
 func (p *ACPProcess) handleSessionUpdate(params json.RawMessage) {
 	var env struct {
 		Update struct {
@@ -858,6 +1165,9 @@ func (p *ACPProcess) handleSessionUpdate(params json.RawMessage) {
 			ToolCallID    string `json:"toolCallId"`
 			Title         string `json:"title"`
 			Status        string `json:"status"`
+			Used          int    `json:"used"`
+			Size          int    `json:"size"`
+			Usage         *acpUsagePayload `json:"usage"`
 			Content       struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -884,6 +1194,19 @@ func (p *ACPProcess) handleSessionUpdate(params json.RawMessage) {
 			Title:  u.Title,
 			Status: u.Status,
 		})
+	case "usage_update":
+		ev := ACPEvent{
+			Type:         "usage",
+			Status:       "snapshot",
+			ContextUsed:  u.Used,
+			ContextLimit: u.Size,
+		}
+		if u.Usage != nil {
+			ev.InputTokens, ev.OutputTokens, ev.CachedTokens, ev.TotalTokens = u.Usage.normalize()
+		}
+		if ev.ContextUsed > 0 || ev.ContextLimit > 0 || ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.TotalTokens > 0 {
+			p.emit(ev)
+		}
 	}
 }
 
@@ -933,6 +1256,14 @@ func (p *ACPProcess) handlePermissionRequest(rawID, params json.RawMessage) {
 			}
 		}
 	}
+	key := strings.TrimSpace(string(rawCopy))
+	p.mu.Lock()
+	if p.pendingApprovals == nil {
+		p.pendingApprovals = make(map[string]string)
+	}
+	p.pendingApprovals[key] = title
+	p.mu.Unlock()
+
 	p.emit(ACPEvent{
 		Type:    "permission_request",
 		RawID:   rawCopy,
@@ -1097,7 +1428,7 @@ func (p *ACPProcess) emit(ev ACPEvent) {
 				p.pendingAssistant.Reset()
 			}
 			p.pendingThought.WriteString(ev.Text)
-		case "user", "tool_call", "permission_request", "error":
+		case "user", "tool_call", "permission_request", "error", "usage":
 			p.flushLocked()
 			p.onPersist(p.id, ev)
 		case "turn_done":

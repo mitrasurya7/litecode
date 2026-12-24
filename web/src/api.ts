@@ -2,9 +2,12 @@ import type {
   ACPEvent,
   ACPOption,
   ACPStatus,
+  BtwMessage,
   CreateSessionRequest,
+  CreateSubagentRequest,
   CreateWorkspaceRequest,
   IDEInfo,
+  ReportToParentResponse,
   Session,
   SessionDiffResponse,
   SessionFileResponse,
@@ -118,6 +121,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
     }),
+  generateSessionPRTitle: (id: string) =>
+    request<{ title: string }>(`/api/sessions/${encodeURIComponent(id)}/pr/generate-title`, {
+      method: 'POST',
+    }),
   openInIDE: (ideId: string, path: string) =>
     request<{ status: string; ide: string; path: string }>('/api/open', {
       method: 'POST',
@@ -143,6 +150,98 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  listSubagents: (parentId: string) =>
+    request<Session[]>(`/api/sessions/${encodeURIComponent(parentId)}/subagents`),
+  createSubagent: (parentId: string, data: CreateSubagentRequest) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(parentId)}/subagents`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  reportToParent: (subagentId: string, message?: string) =>
+    request<ReportToParentResponse>(
+      `/api/sessions/${encodeURIComponent(subagentId)}/report-to-parent`,
+      {
+        method: 'POST',
+        body: JSON.stringify(message ? { message } : {}),
+      },
+    ),
+  askBtwStream: async (
+    sessionId: string,
+    question: string,
+    history: BtwMessage[],
+    modelId: string | undefined,
+    onChunk: (chunk: string) => void,
+    signal?: AbortSignal,
+  ): Promise<string> => {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/btw`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        question,
+        history,
+        ...(modelId ? { model_id: modelId } : {}),
+        stream: true,
+      }),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // keep status text
+      }
+      throw new Error(msg);
+    }
+    const contentType = res.headers.get('content-type') ?? '';
+    if (!contentType.includes('text/event-stream') || !res.body) {
+      const data = (await res.json()) as { answer?: string };
+      const answer = data.answer ?? '';
+      if (answer) onChunk(answer);
+      return answer;
+    }
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let accumulated = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split('\n\n');
+      buffer = frames.pop() ?? '';
+      for (const frame of frames) {
+        for (const line of frame.split('\n')) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (!payload) continue;
+          let parsed: { chunk?: string; done?: boolean; answer?: string; error?: string };
+          try {
+            parsed = JSON.parse(payload) as typeof parsed;
+          } catch {
+            continue;
+          }
+          if (parsed.error) {
+            throw new Error(parsed.error);
+          }
+          if (parsed.chunk) {
+            accumulated += parsed.chunk;
+            onChunk(parsed.chunk);
+          }
+          if (parsed.done && parsed.answer && !accumulated) {
+            accumulated = parsed.answer;
+            onChunk(parsed.answer);
+          }
+        }
+      }
+    }
+    return accumulated.trim();
+  },
   resumeSession: (
     id: string,
     prompt?: string,
@@ -179,11 +278,18 @@ export const api = {
     ),
   sessionFileRawUrl: (id: string, path: string) =>
     `/api/sessions/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`,
-  mergeSession: (id: string, message?: string, cleanup = false) =>
-    request<{ status: string }>(`/api/sessions/${encodeURIComponent(id)}/merge`, {
-      method: 'POST',
-      body: JSON.stringify({ message: message ?? '', cleanup }),
-    }),
+  mergeSession: (id: string, message?: string, cleanup = false, target?: 'parent' | 'main') =>
+    request<{ status: string; merged_into?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          message: message ?? '',
+          cleanup,
+          ...(target ? { target } : {}),
+        }),
+      },
+    ),
   deleteSession: (id: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
