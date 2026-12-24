@@ -1,124 +1,124 @@
 # LiteCode
 
-Orchestrator lokal ringan untuk menjalankan AI coding agent (seperti **Google Antigravity `agy`**, CLI agent lain, atau shell) secara **terisolasi per `git worktree`** dalam satu **single native binary** tanpa Electron atau Chromium.
+A lightweight local orchestrator for running AI coding agents (such as **Google Antigravity `agy`**, other CLI agents, or a shell) **isolated per `git worktree`** inside a **single native binary**—no Electron or Chromium required.
 
-- **Stack:** Go (`chi`, `creack/pty`, `modernc.org/sqlite` CGO-free) + React 19 + Vite + TypeScript + Tailwind CSS (di-embed via `//go:embed`).
-- **Target ringan:** `< 40 MB` idle RAM, startup `< 200 ms`, single binary `< 25 MB`.
+- **Stack:** Go (`chi`, `creack/pty`, CGO-free `modernc.org/sqlite`) + React 19 + Vite + TypeScript + Tailwind CSS (embedded via `//go:embed`).
+- **Lightweight targets:** `< 40 MB` idle RAM, `< 200 ms` startup, `< 25 MB` single binary.
 
-## Fitur Utama
+## Key Features
 
-- **Isolated Git Worktree** — Setiap thread berjalan di branch dan worktree tersendiri (`.litecode/worktrees/<session-id>`). Mendukung auto `git init` via modal in-app untuk folder non-git.
-- **ACP Chat + Auto-Resume** — Streaming chat, tool call log, approval izin (`Allow`/`Deny`/`Cancel`), collapsible thinking, serta resume otomatis pada thread lama (termasuk pasca server restart).
-- **Slash Commands (`/`) & Mentions (`@`)** — Autocomplete `/plan`, `/usage`, `/review`, `/compact`, `/goal`, dll. serta pencarian file worktree live (`@src/...`).
-- **Terminal Drawer & PTY** — Terminal `sh` tersemat langsung di bawah chat ACP dan mode thread terminal penuh.
-- **Files Tree, Code Highlight & Image Preview** — Penjelajah file worktree lazy-load, syntax highlighting ringan, dan preview gambar (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.svg` dengan sandbox CSP).
-- **Diff Viewer & PR** — Unified & side-by-side split diff, commit & merge balik ke repo utama, cleanup worktree otomatis, dan integrasi **Create PR** (via `gh` CLI).
-- **Open in IDE** — Deteksi & buka worktree/repo langsung di Zed, Cursor, VS Code, Windsurf, Antigravity IDE, JetBrains, Sublime Text, atau File Manager.
-- **Manajemen Thread & Pengaturan** — Pin, archive, search (`Ctrl/⌘+K`), checkpoints per turn, estimasi usage, dan tema Dark / Light / System.
+- **Isolated Git Worktrees** — Every thread runs on its own branch and worktree (`.litecode/worktrees/<session-id>`). Supports auto `git init` via an in-app modal for non-git folders.
+- **ACP Chat + Auto-Resume** — Streaming chat, tool call logs, permission approvals (`Allow`/`Deny`/`Cancel`), collapsible thinking blocks, and automatic resume for existing threads (including after server restarts).
+- **Slash Commands (`/`) & Mentions (`@`)** — Autocomplete for `/plan`, `/usage`, `/review`, `/compact`, `/goal`, etc., plus live worktree file search (`@src/...`).
+- **Terminal Drawer & PTY** — Embedded `sh` terminal directly beneath the ACP chat, plus a full terminal thread mode.
+- **Files Tree, Code Highlighting & Image Preview** — Lazy-loaded worktree file explorer, lightweight syntax highlighting, and image preview (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.svg` with CSP sandboxing).
+- **Diff Viewer & PR** — Unified & side-by-side split diffs, commit & merge back to the main repository, automatic worktree cleanup, and **Create PR** integration (via the `gh` CLI).
+- **Open in IDE** — Detect and open a worktree or repository directly in Zed, Cursor, VS Code, Windsurf, Antigravity IDE, JetBrains, Sublime Text, or your File Manager.
+- **Thread Management & Settings** — Pin, archive, search (`Ctrl/⌘+K`), per-turn checkpoints, usage estimates, and Dark / Light / System themes.
 
-## Prasyarat
+## Prerequisites
 
 - **Go** 1.23+
 - **Node.js** 18+ & **npm**
 - **Git**
-- Opsional:
-  - **`agy`** CLI di `PATH` (untuk sesi ACP Antigravity).
-  - **`gh`** CLI terautentikasi (untuk tombol **Create PR**).
-  - CLI IDE (`code`, `cursor`, `zed`, `windsurf`, `antigravity`, dll.) di `PATH` (untuk tombol **Open**).
+- Optional:
+  - **`agy`** CLI on `PATH` (for Antigravity ACP sessions).
+  - Authenticated **`gh`** CLI (for the **Create PR** button).
+  - IDE CLIs (`code`, `cursor`, `zed`, `windsurf`, `antigravity`, etc.) on `PATH` (for the **Open** button).
 
-## Menjalankan di Mode Development
+## Running in Development Mode
 
-1. **Build frontend sekali (wajib jika menggunakan `make run`):**
+1. **Build the frontend once (required when using `make run`):**
    ```bash
    make web
    ```
-2. **Jalankan server Go:**
+2. **Start the Go server:**
    ```bash
    make run
    ```
-   Buka `http://localhost:8080`.
+   Open `http://localhost:8080`.
 
-Untuk hot-reload frontend, jalankan Vite di terminal terpisah (otomatis proxy `/api` dan WebSocket ke `:8080`):
+For frontend hot-reload, run Vite in a separate terminal (it automatically proxies `/api` and WebSocket requests to `:8080`):
 ```bash
 npm --prefix web run dev
 ```
-Buka `http://localhost:5173`.
+Open `http://localhost:5173`.
 
-## Build Menjadi Native Single Binary
+## Building a Native Single Binary
 
-LiteCode memakai `modernc.org/sqlite` (pure Go, **CGO-free**), sehingga menghasilkan binary native mandiri yang sudah menyertakan seluruh aset frontend (`web/dist`).
+LiteCode uses `modernc.org/sqlite` (pure Go, **CGO-free**), producing a self-contained native binary that embeds all frontend assets (`web/dist`).
 
-### Build untuk OS saat ini
+### Build for your current OS
 ```bash
 make build
 ./bin/litecode
 ```
 
-### Cross-compile ke platform lain
+### Cross-compile for other platforms
 ```bash
 make build-linux     # bin/litecode-linux-amd64
 make build-darwin    # bin/litecode-darwin-arm64
 make build-windows   # bin/litecode-windows-amd64.exe
-make build-all       # build ketiga platform sekaligus
+make build-all       # build all three platforms
 ```
 
-### Build manual (tanpa `make`)
+### Manual build (without `make`)
 ```bash
 npm --prefix web run build
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/litecode ./cmd/server
 ```
 
-### Memasang agar bisa dipanggil dari mana saja (`PATH`)
+### Install globally (`PATH`)
 **Linux / macOS:**
 ```bash
 install -m 755 bin/litecode ~/.local/bin/litecode
 litecode
 ```
 
-*(Pastikan `~/.local/bin` sudah ada di `PATH` Anda.)*
+*(Make sure `~/.local/bin` is on your `PATH`.)*
 
-### Menjalankan sebagai Desktop App ringan (opsional)
-Karena LiteCode adalah single binary lokal tanpa Electron, Anda bisa membukanya sebagai jendela aplikasi terpisah lewat mode `--app` browser Chromium/Chrome:
+### Run as a lightweight desktop app (optional)
+Since LiteCode is a local single binary without Electron, you can launch it in a standalone window using Chromium/Chrome's `--app` mode:
 ```bash
 litecode &
 google-chrome --app=http://localhost:8080
 ```
 
-## Flag CLI
+## CLI Flags
 
-| Flag | Default | Keterangan |
+| Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-addr` | `:8080` | Alamat & port HTTP server (contoh: `127.0.0.1:9090`). |
-| `-db` | `~/.litecode/litecode.db` | Lokasi file database SQLite. |
+| `-addr` | `:8080` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
+| `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
 
-Contoh:
+Example:
 ```bash
 ./bin/litecode -addr 127.0.0.1:9090 -db ./data/litecode.db
 ```
 
-## Testing & Verifikasi
+## Testing & Verification
 
 ```bash
 go test -race ./...
 npm --prefix web run build
 ```
 
-Membersihkan hasil build:
+Clean build artifacts:
 ```bash
 make clean
 ```
 
-## Struktur Proyek
+## Project Structure
 
 ```text
 LiteCode/
-├── cmd/server/       # Entry point HTTP server & startup
+├── cmd/server/       # HTTP server entry point & startup
 ├── internal/
 │   ├── api/          # HTTP/WS handlers (workspaces, sessions, files, IDE, PR)
 │   ├── db/           # SQLite schema & queries
-│   ├── git/          # Wrapper git worktree, status, diff, merge
-│   └── pty/          # Manajemen proses PTY & ACP (stdio JSON-RPC)
-├── web/              # Frontend React + Vite + TypeScript + Tailwind CSS
-├── docs/             # PRD & checklist task
-└── Makefile          # Perintah build, run, test, cross-compile
+│   ├── git/          # Wrapper for git worktree, status, diff, merge
+│   └── pty/          # PTY & ACP (stdio JSON-RPC) process management
+├── web/              # React + Vite + TypeScript + Tailwind CSS frontend
+├── docs/             # PRD & task checklist
+└── Makefile          # Build, run, test, and cross-compile targets
 ```
