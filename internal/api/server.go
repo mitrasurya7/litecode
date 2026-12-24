@@ -344,11 +344,16 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid repo_path: "+err.Error())
 		return
 	}
-	if err := git.ValidateRepo(r.Context(), absPath); err != nil {
-		if !req.InitGit {
-			writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
-			return
-		}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid repo_path: "+err.Error())
+		return
+	}
+	if !info.IsDir() {
+		writeError(w, http.StatusBadRequest, "repo_path is not a directory")
+		return
+	}
+	if req.InitGit && git.ValidateRepo(r.Context(), absPath) != nil {
 		if out, initErr := runGitIn(r.Context(), absPath, "init"); initErr != nil {
 			writeError(w, http.StatusBadRequest, "git init failed: "+strings.TrimSpace(string(out)))
 			return
@@ -553,6 +558,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	id := newID()
 	useWorktree := req.UseWorktree != nil && *req.UseWorktree
+	isGitRepo := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
+	if useWorktree && !isGitRepo {
+		writeError(w, http.StatusBadRequest, "isolated worktree requires a git repository")
+		return
+	}
 	worktreePath := ws.RepoPath
 	branchName := ""
 	if parentSess != nil && !useWorktree {
@@ -560,7 +570,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		branchName = parentSess.BranchName
 	}
 	if !useWorktree {
-		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+		if !isGitRepo {
+			branchName = "local"
+		} else if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
 			branchName = cur
 		} else if branchName == "" || branchName == "local" {
 			branchName = "HEAD"
@@ -1010,6 +1022,17 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
+		s.resolveSessionBranch(r.Context(), &sess)
+		writeJSON(w, http.StatusOK, map[string]string{
+			"session_id":  sess.ID,
+			"branch_name": sess.BranchName,
+			"diff":        "",
+			"status":      "",
+		})
 		return
 	}
 

@@ -101,17 +101,25 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Sub-agents default to isolated worktrees so parallel child tasks never collide.
-	useWorktree := true
+	// Sub-agents default to isolated worktrees so parallel child tasks never collide,
+	// unless the workspace is not a Git repository.
+	isGitRepo := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
+	useWorktree := isGitRepo
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
+	}
+	if useWorktree && !isGitRepo {
+		writeError(w, http.StatusBadRequest, "isolated worktree requires a git repository")
+		return
 	}
 
 	id := newID()
 	branchName := parent.BranchName
 	worktreePath := parent.WorktreePath
 	if !useWorktree {
-		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+		if !isGitRepo {
+			branchName = "local"
+		} else if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
 			branchName = cur
 		} else if branchName == "" || branchName == "local" {
 			branchName = "HEAD"

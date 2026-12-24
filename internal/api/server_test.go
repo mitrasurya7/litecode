@@ -362,19 +362,70 @@ func TestCreateWorkspaceInitGit(t *testing.T) {
 
 	plainDir := t.TempDir()
 
-	// Without init_git -> 400 friendly error
+	// Without init_git -> 201 Created (non-git folder allowed in local mode)
 	body, _ := json.Marshal(map[string]any{"name": "plain", "repo_path": plainDir})
 	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
 	if err != nil {
 		t.Fatalf("POST /api/workspaces: %v", err)
 	}
+	var plainWS db.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&plainWS); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected 400 for non-git dir, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for non-git dir, got %d", resp.StatusCode)
 	}
 
+	// Worktree session on non-git workspace -> 400
+	useWT := true
+	sessBody, _ := json.Marshal(createSessionRequest{
+		WorkspaceID:  plainWS.ID,
+		Title:        "wt fail",
+		AgentCommand: "sh",
+		UseWorktree:  &useWT,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil {
+		t.Fatalf("POST /api/sessions worktree: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for worktree session on non-git dir, got %d", resp.StatusCode)
+	}
+
+	// Local session on non-git workspace -> 201 and empty diff -> 200
+	useLocal := false
+	sessBody, _ = json.Marshal(createSessionRequest{
+		WorkspaceID:  plainWS.ID,
+		Title:        "local plain",
+		AgentCommand: "sh",
+		UseWorktree:  &useLocal,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions local non-git: status=%v err=%v", resp.StatusCode, err)
+	}
+	var plainSess db.Session
+	if err := json.NewDecoder(resp.Body).Decode(&plainSess); err != nil {
+		resp.Body.Close()
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if plainSess.BranchName != "local" {
+		t.Fatalf("expected BranchName=local for non-git dir, got %q", plainSess.BranchName)
+	}
+
+	diffResp, err := http.Get(srv.URL + "/api/sessions/" + plainSess.ID + "/diff")
+	if err != nil || diffResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET diff non-git: status=%v err=%v", diffResp.StatusCode, err)
+	}
+	diffResp.Body.Close()
+
 	// With init_git -> 201 and valid HEAD
-	body, _ = json.Marshal(map[string]any{"name": "plain", "repo_path": plainDir, "init_git": true})
+	initDir := t.TempDir()
+	body, _ = json.Marshal(map[string]any{"name": "plain-git", "repo_path": initDir, "init_git": true})
 	resp, err = http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/workspaces init_git: status=%v err=%v", resp.StatusCode, err)
