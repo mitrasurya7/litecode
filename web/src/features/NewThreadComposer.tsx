@@ -25,6 +25,7 @@ interface NewThreadComposerProps {
     modelId?: string,
     modeId?: string,
     permissionMode?: PermissionMode,
+    useWorktree?: boolean,
   ) => Promise<void>;
   onOpenAddRepo: () => void;
 }
@@ -67,6 +68,7 @@ export function NewThreadComposer({
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
   const [branches, setBranches] = useState<string[]>(['HEAD']);
   const [baseBranch, setBaseBranch] = useState<string>(defaultBaseBranch);
+  const [useWorktree, setUseWorktree] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -152,7 +154,15 @@ export function NewThreadComposer({
           ? activeRightId
           : undefined;
       const fullPrompt = formatPromptWithAttachments(prompt, attachments);
-      await onLaunch(selectedWorkspace.id, fullPrompt, effectiveCommand, modelToSend, modeToSend, permissionMode);
+      await onLaunch(
+        selectedWorkspace.id,
+        fullPrompt,
+        effectiveCommand,
+        modelToSend,
+        modeToSend,
+        permissionMode,
+        useWorktree,
+      );
       setPrompt('');
       setAttachments([]);
     } catch (err) {
@@ -209,16 +219,28 @@ export function NewThreadComposer({
 
             <div className="mt-2 flex flex-wrap items-center gap-1 text-muted-foreground">
               <RepoSelect workspaces={workspaces} selected={selectedWorkspace} onSelect={onSelectWorkspace} onAdd={onOpenAddRepo} />
-              <Button variant="ghost" size="xs" title="Every thread runs in an isolated git worktree" className="bg-accent/60 text-foreground">
-                <Split className="size-3.5" />
-                Isolated worktree
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => setUseWorktree((v) => !v)}
+                title={
+                  useWorktree
+                    ? 'Runs in an isolated git worktree on a new branch (click to switch to Local)'
+                    : 'Runs directly in the main project folder (click to switch to Isolated worktree)'
+                }
+                className={cn(useWorktree ? 'bg-accent/60 text-foreground' : 'text-muted-foreground hover:text-foreground')}
+              >
+                {useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
+                {useWorktree ? 'Isolated worktree' : 'Local'}
               </Button>
               <div className="ml-auto flex items-center gap-1">
-                <BranchSelect
-                  branches={branches}
-                  value={branches.includes(baseBranch) ? baseBranch : 'HEAD'}
-                  onChange={setBaseBranch}
-                />
+                {useWorktree && (
+                  <BranchSelect
+                    branches={branches}
+                    value={branches.includes(baseBranch) ? baseBranch : 'HEAD'}
+                    onChange={setBaseBranch}
+                  />
+                )}
                 <PermissionPickerPopover
                   value={permissionMode}
                   onChange={handlePermissionModeChange}

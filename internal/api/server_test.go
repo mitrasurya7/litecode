@@ -70,10 +70,11 @@ func TestEndToEndWorkspaceSessionStreamDiffMergeDelete(t *testing.T) {
 	resp.Body.Close()
 
 	// 2. Create session that edits app.txt inside its worktree and prints a marker
-	sessReq, _ := json.Marshal(map[string]string{
+	sessReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "update app.txt",
 		"agent_command": "echo 'v2' >> app.txt && echo AGENT_DONE && sleep 5",
+		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessReq))
 	if err != nil || resp.StatusCode != http.StatusCreated {
@@ -164,10 +165,11 @@ func TestMergeWithCleanupRemovesWorktreeAndSession(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&ws)
 	resp.Body.Close()
 
-	sessBody, _ := json.Marshal(map[string]string{
+	sessBody, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "cleanup test",
 		"agent_command": "echo 'v3' >> app.txt",
+		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
 	if err != nil || resp.StatusCode != http.StatusCreated {
@@ -247,10 +249,11 @@ func TestParallelSessionsAcrossWorkspaces(t *testing.T) {
 	errCh := make(chan error, len(jobs))
 	for _, j := range jobs {
 		go func(j job) {
-			body, _ := json.Marshal(map[string]string{
+			body, _ := json.Marshal(map[string]any{
 				"workspace_id":  j.wsID,
 				"title":         j.marker,
 				"agent_command": "echo " + j.marker + " && sleep 1",
+				"use_worktree":  true,
 			})
 			resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(body))
 			if err != nil {
@@ -376,4 +379,83 @@ func TestCreateWorkspaceInitGit(t *testing.T) {
 		t.Fatalf("POST /api/workspaces init_git: status=%v err=%v", resp.StatusCode, err)
 	}
 	resp.Body.Close()
+}
+
+func TestLocalSessionSkipsWorktreeAndPreservesRepo(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := t.TempDir()
+	wsBody, _ := json.Marshal(map[string]any{"name": "local-test", "repo_path": repoDir, "init_git": true})
+	wsResp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(wsBody))
+	if err != nil || wsResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", wsResp.StatusCode, err)
+	}
+	var ws db.Workspace
+	if err := json.NewDecoder(wsResp.Body).Decode(&ws); err != nil {
+		wsResp.Body.Close()
+		t.Fatal(err)
+	}
+	wsResp.Body.Close()
+
+	useWorktree := false
+	sessBody, _ := json.Marshal(createSessionRequest{
+		WorkspaceID:  ws.ID,
+		Title:        "local session",
+		AgentCommand: "sh",
+		UseWorktree:  &useWorktree,
+	})
+	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil || sessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", sessResp.StatusCode, err)
+	}
+	var sess db.Session
+	if err := json.NewDecoder(sessResp.Body).Decode(&sess); err != nil {
+		sessResp.Body.Close()
+		t.Fatal(err)
+	}
+	sessResp.Body.Close()
+
+	if filepath.Clean(sess.WorktreePath) != filepath.Clean(repoDir) {
+		t.Fatalf("expected WorktreePath=%q, got %q", repoDir, sess.WorktreePath)
+	}
+	if sess.BranchName != "local" {
+		t.Fatalf("expected BranchName=local, got %q", sess.BranchName)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".litecode", "worktrees", sess.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected no isolated worktree dir, got err=%v", err)
+	}
+
+	// Merge must be rejected on local sessions.
+	resp, err := http.Post(srv.URL+"/api/sessions/"+sess.ID+"/merge", "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatalf("POST merge: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 merging local session, got %d", resp.StatusCode)
+	}
+
+	// Deleting the local session must keep repoDir intact.
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID, nil)
+	delResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("DELETE session: %v", err)
+	}
+	delResp.Body.Close()
+	if delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 deleting local session, got %d", delResp.StatusCode)
+	}
+	if _, err := os.Stat(repoDir); err != nil {
+		t.Fatalf("expected repoDir to remain intact after deleting local session: %v", err)
+	}
 }

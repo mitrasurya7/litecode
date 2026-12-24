@@ -392,7 +392,9 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	for _, sess := range sessions {
 		_ = s.ptyMgr.Stop(sess.ID)
 		_ = s.acpMgr.Stop(sess.ID)
-		_ = git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName)
+		if isIsolatedWorktree(ws.RepoPath, sess.WorktreePath) {
+			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName)
+		}
 	}
 
 	if err := s.store.DeleteWorkspace(r.Context(), ws.ID); err != nil {
@@ -420,6 +422,11 @@ type createSessionRequest struct {
 	ModelID        string `json:"model_id"`
 	ModeID         string `json:"mode_id"`
 	PermissionMode string `json:"permission_mode"`
+	UseWorktree    *bool  `json:"use_worktree"`
+}
+
+func isIsolatedWorktree(repoPath, worktreePath string) bool {
+	return filepath.Clean(worktreePath) != filepath.Clean(repoPath)
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -458,12 +465,22 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	launchCmd := buildAgentCommand(req.AgentCommand, req.Prompt)
 
 	id := newID()
-	branchName := "litecode/" + id
-	worktreePath := filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
+	useWorktree := req.UseWorktree != nil && *req.UseWorktree
+	branchName := "local"
+	worktreePath := ws.RepoPath
+	if useWorktree {
+		branchName = "litecode/" + id
+		worktreePath = filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
+		if err := git.WorktreeAdd(r.Context(), ws.RepoPath, worktreePath, branchName); err != nil {
+			writeError(w, http.StatusInternalServerError, "create worktree: "+err.Error())
+			return
+		}
+	}
 
-	if err := git.WorktreeAdd(r.Context(), ws.RepoPath, worktreePath, branchName); err != nil {
-		writeError(w, http.StatusInternalServerError, "create worktree: "+err.Error())
-		return
+	cleanupWorktree := func() {
+		if useWorktree {
+			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+		}
 	}
 
 	sess, err := s.store.CreateSession(r.Context(), db.Session{
@@ -476,7 +493,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Status:       "running",
 	})
 	if err != nil {
-		_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+		cleanupWorktree()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -492,7 +509,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, req.AgentCommand, opts, onExit); err != nil {
 			_ = s.store.DeleteSession(r.Context(), id)
-			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			cleanupWorktree()
 			writeError(w, http.StatusInternalServerError, "start acp agent: "+err.Error())
 			return
 		}
@@ -503,7 +520,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			scopeDir := s.accountScopeDir(p)
 			if err := os.MkdirAll(scopeDir, 0o700); err != nil {
 				_ = s.store.DeleteSession(r.Context(), id)
-				_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+				cleanupWorktree()
 				writeError(w, http.StatusInternalServerError, "create account scope: "+err.Error())
 				return
 			}
@@ -513,7 +530,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		if startErr != nil {
 			_ = s.store.DeleteSession(r.Context(), id)
-			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			cleanupWorktree()
 			writeError(w, http.StatusInternalServerError, "start agent: "+startErr.Error())
 			return
 		}
@@ -932,6 +949,11 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if !isIsolatedWorktree(ws.RepoPath, sess.WorktreePath) {
+		writeError(w, http.StatusBadRequest, "session is running directly in the main repository")
+		return
+	}
+
 	_ = s.ptyMgr.Stop(sess.ID)
 	_ = s.ptyMgr.Stop("shell-" + sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
@@ -981,9 +1003,11 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	_ = s.ptyMgr.Stop(sess.ID)
 	_ = s.ptyMgr.Stop("shell-" + sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
-	if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
-		writeError(w, http.StatusInternalServerError, "cleanup worktree: "+err.Error())
-		return
+	if isIsolatedWorktree(ws.RepoPath, sess.WorktreePath) {
+		if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
+			writeError(w, http.StatusInternalServerError, "cleanup worktree: "+err.Error())
+			return
+		}
 	}
 	if err := s.store.DeleteSession(r.Context(), sess.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

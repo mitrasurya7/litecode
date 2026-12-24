@@ -36,9 +36,9 @@ A lightweight local orchestrator for running AI coding agents (such as **Google 
    ```bash
    make run
    ```
-   Open `http://localhost:8080`.
+   Open `http://localhost:27480`.
 
-For frontend hot-reload, run Vite in a separate terminal (it automatically proxies `/api` and WebSocket requests to `:8080`):
+For frontend hot-reload, run Vite in a separate terminal (it automatically proxies `/api` and WebSocket requests to `:27480`):
 ```bash
 npm --prefix web run dev
 ```
@@ -81,14 +81,14 @@ litecode
 Since LiteCode is a local single binary without Electron, you can launch it in a standalone window using Chromium/Chrome's `--app` mode:
 ```bash
 litecode &
-google-chrome --app=http://localhost:8080
+google-chrome --app=http://localhost:27480
 ```
 
 ## CLI Flags
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-addr` | `:8080` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
+| `-addr` | `:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
 | `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
 
 Example:

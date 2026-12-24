@@ -252,6 +252,7 @@ export function App() {
     modelId?: string,
     modeId?: string,
     permissionMode?: import('./types/api').PermissionMode,
+    useWorktree?: boolean,
   ) {
     const sess = await api.createSession({
       workspace_id: workspaceId,
@@ -261,6 +262,7 @@ export function App() {
       model_id: modelId,
       mode_id: modeId,
       permission_mode: permissionMode,
+      use_worktree: useWorktree,
     });
     setSessions((prev) => [sess, ...prev]);
     setSelectedWorkspaceId(workspaceId);

@@ -38,6 +38,7 @@ export interface CreateSessionRequest {
   model_id?: string;
   mode_id?: string;
   permission_mode?: PermissionMode;
+  use_worktree?: boolean;
 }
 
 export interface IDEInfo {
