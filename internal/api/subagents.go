@@ -101,15 +101,15 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Sub-agents default to isolated worktrees so parallel child tasks never collide,
-	// unless the workspace is not a Git repository.
-	isGitRepo := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
-	useWorktree := isGitRepo
+	// Sub-agents default to isolated worktrees on Git repos so parallel child tasks never collide,
+	// and share the parent directory automatically on non-Git folders.
+	isGit := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
+	useWorktree := isGit
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
 	}
-	if useWorktree && !isGitRepo {
-		writeError(w, http.StatusBadRequest, "isolated worktree requires a git repository")
+	if useWorktree && !isGit {
+		writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
 		return
 	}
 
@@ -117,12 +117,10 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	branchName := parent.BranchName
 	worktreePath := parent.WorktreePath
 	if !useWorktree {
-		if !isGitRepo {
-			branchName = "local"
-		} else if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
 			branchName = cur
-		} else if branchName == "" || branchName == "local" {
-			branchName = "HEAD"
+		} else if branchName == "" {
+			branchName = "local"
 		}
 	}
 	if useWorktree {
@@ -164,15 +162,22 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctxPrefix := s.buildSubagentContextPrefix(r.Context(), parent, role, req.InheritContext)
+	var skillFPs map[string]string
+	if prompt != "" {
+		var skillPrefix string
+		skillPrefix, skillFPs = s.buildSkillContextPrefix(r.Context(), worktreePath, prompt, nil, true)
+		ctxPrefix = combineContextPrefixes(skillPrefix, ctxPrefix)
+	}
 	onExit := s.sessionOnExit(id)
 
 	if pty.IsACPCommand(agentCmd) {
 		opts := pty.ACPStartOptions{
-			InitialPrompt:  prompt,
-			InitialModel:   req.ModelID,
-			InitialMode:    req.ModeID,
-			PermissionMode: req.PermissionMode,
-			ContextPrefix:  ctxPrefix,
+			InitialPrompt:            prompt,
+			InitialModel:             req.ModelID,
+			InitialMode:              req.ModeID,
+			PermissionMode:           req.PermissionMode,
+			ContextPrefix:            ctxPrefix,
+			InitialSkillFingerprints: skillFPs,
 		}
 		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, agentCmd, opts, onExit); err != nil {
 			_ = s.store.DeleteSession(r.Context(), id)
@@ -211,6 +216,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		go s.autoGenerateSessionTitle(id, worktreePath, agentCmd, prompt)
 	}
 
+	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusCreated, sess)
 }
 

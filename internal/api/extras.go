@@ -277,6 +277,11 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := git.ValidateRepo(r.Context(), sess.WorktreePath); err != nil {
+		writeError(w, http.StatusBadRequest, "not a git repository")
+		return
+	}
+
 	if _, err := exec.LookPath("gh"); err != nil {
 		writeError(w, http.StatusFailedDependency, "GitHub CLI (gh) is not installed on PATH")
 		return

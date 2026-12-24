@@ -24,11 +24,14 @@ import (
 )
 
 type Server struct {
-	store    *db.Store
-	ptyMgr   *pty.Manager
-	acpMgr   *pty.ACPManager
-	router   chi.Router
-	upgrader websocket.Upgrader
+	store           *db.Store
+	ptyMgr          *pty.Manager
+	acpMgr          *pty.ACPManager
+	lifecycle       *lifecycleTracker
+	router          chi.Router
+	upgrader        websocket.Upgrader
+	skillsDir       string
+	skillsDirCustom bool
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -44,9 +47,10 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 	})
 
 	s := &Server{
-		store:  store,
-		ptyMgr: ptyMgr,
-		acpMgr: acpMgr,
+		store:     store,
+		ptyMgr:    ptyMgr,
+		acpMgr:    acpMgr,
+		lifecycle: newLifecycleTracker(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -61,6 +65,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/lifecycle", s.handleLifecycle)
 		r.Post("/dialog/folder", s.handlePickFolder)
 		r.Post("/attachments", s.handleUploadAttachment)
 		r.Get("/attachments/{name}", s.handleGetAttachment)
@@ -75,6 +80,14 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/custom-providers/fetch-models", s.handleFetchCustomProviderModels)
 		r.Delete("/custom-providers/{id}", s.handleDeleteCustomProvider)
 		r.Post("/custom-providers/{id}/test", s.handleTestCustomProvider)
+
+		r.Get("/skills", s.handleListSkills)
+		r.Post("/skills", s.handleCreateSkill)
+		r.Post("/skills/install-template", s.handleInstallSkillTemplate)
+		r.Post("/skills/import", s.handleImportSkill)
+		r.Put("/skills/{id}", s.handleUpdateSkill)
+		r.Patch("/skills/{id}/toggle", s.handleToggleSkill)
+		r.Delete("/skills/{id}", s.handleDeleteSkill)
 
 		r.Get("/acp/status", s.handleACPStatus)
 		r.Get("/acp/models", s.handleACPModels)
@@ -128,13 +141,19 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Close() {
+	if s.lifecycle != nil {
+		s.lifecycle.Close()
+	}
 	if s.acpMgr != nil {
 		s.acpMgr.CloseAll()
 	}
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":  "ok",
+		"service": "litecode",
+	})
 }
 
 func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
@@ -318,6 +337,9 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range list {
+		list[i].IsGitRepo = git.ValidateRepo(r.Context(), list[i].RepoPath) == nil
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -350,10 +372,12 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !info.IsDir() {
-		writeError(w, http.StatusBadRequest, "repo_path is not a directory")
+		writeError(w, http.StatusBadRequest, "repo_path is not a directory: "+absPath)
 		return
 	}
-	if req.InitGit && git.ValidateRepo(r.Context(), absPath) != nil {
+
+	isGit := git.ValidateRepo(r.Context(), absPath) == nil
+	if !isGit && req.InitGit {
 		if out, initErr := runGitIn(r.Context(), absPath, "init"); initErr != nil {
 			writeError(w, http.StatusBadRequest, "git init failed: "+strings.TrimSpace(string(out)))
 			return
@@ -363,6 +387,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "initial commit failed: "+strings.TrimSpace(string(out)))
 			return
 		}
+		isGit = true
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -379,6 +404,7 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	ws.IsGitRepo = isGit
 	writeJSON(w, http.StatusCreated, ws)
 }
 
@@ -440,8 +466,14 @@ func (s *Server) resolveSessionBranches(ctx context.Context, sessions []db.Sessi
 	}
 	branchCache := make(map[string]string)
 	approvals := s.acpMgr.PendingApprovals()
+	workingACP := s.acpMgr.WorkingSessions()
 	for i := range sessions {
 		sess := &sessions[i]
+		if pty.IsACPCommand(sess.AgentCommand) {
+			sess.IsWorking = workingACP[sess.ID]
+		} else {
+			sess.IsWorking = sess.Status == "running"
+		}
 		if ap, ok := approvals[sess.ID]; ok {
 			sess.PendingApproval = ap.Title
 			sess.PendingApprovalCount = ap.Count
@@ -558,11 +590,6 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	id := newID()
 	useWorktree := req.UseWorktree != nil && *req.UseWorktree
-	isGitRepo := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
-	if useWorktree && !isGitRepo {
-		writeError(w, http.StatusBadRequest, "isolated worktree requires a git repository")
-		return
-	}
 	worktreePath := ws.RepoPath
 	branchName := ""
 	if parentSess != nil && !useWorktree {
@@ -570,15 +597,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		branchName = parentSess.BranchName
 	}
 	if !useWorktree {
-		if !isGitRepo {
-			branchName = "local"
-		} else if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
 			branchName = cur
-		} else if branchName == "" || branchName == "local" {
-			branchName = "HEAD"
+		} else if branchName == "" {
+			branchName = "local"
 		}
 	}
 	if useWorktree {
+		if err := git.ValidateRepo(r.Context(), ws.RepoPath); err != nil {
+			writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
+			return
+		}
 		branchName = "litecode/" + id
 		baseRef := ""
 		if parentSess != nil {
@@ -621,12 +650,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	onExit := s.sessionOnExit(id)
 
+	var skillPrefix string
+	var skillFingerprints map[string]string
+	if req.Prompt != "" {
+		skillPrefix, skillFingerprints = s.buildSkillContextPrefix(r.Context(), worktreePath, req.Prompt, nil, true)
+	}
+
 	if pty.IsACPCommand(req.AgentCommand) {
 		opts := pty.ACPStartOptions{
-			InitialPrompt:  req.Prompt,
-			InitialModel:   req.ModelID,
-			InitialMode:    req.ModeID,
-			PermissionMode: req.PermissionMode,
+			InitialPrompt:            req.Prompt,
+			InitialModel:             req.ModelID,
+			InitialMode:              req.ModeID,
+			PermissionMode:           req.PermissionMode,
+			ContextPrefix:            skillPrefix,
+			InitialSkillFingerprints: skillFingerprints,
 		}
 		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, req.AgentCommand, opts, onExit); err != nil {
 			_ = s.store.DeleteSession(r.Context(), id)
@@ -635,6 +672,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if skillPrefix != "" && req.Prompt != "" {
+			launchCmd = buildAgentCommand(req.AgentCommand, skillPrefix+req.Prompt)
+		}
 		var startErr error
 		if p, ok := findProviderByCommand(req.AgentCommand); ok {
 			// Wrap provider CLIs in their isolated account scope so global user configs stay untouched.
@@ -661,6 +701,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		go s.autoGenerateSessionTitle(id, worktreePath, req.AgentCommand, req.Prompt)
 	}
 
+	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusCreated, sess)
 }
 
@@ -709,11 +750,14 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 
 	if proc, err := s.acpMgr.Get(id); err == nil {
 		if p := strings.TrimSpace(req.Prompt); p != "" {
-			if err := proc.Prompt(p); err != nil {
+			skillPrefix, skillFPs := s.buildSkillContextPrefix(r.Context(), sess.WorktreePath, p, proc, true)
+			if err := proc.PromptWithContext(p, skillPrefix); err != nil {
 				writeError(w, http.StatusConflict, err.Error())
 				return
 			}
+			proc.MarkSkillsInjected(skillFPs)
 		}
+		s.resolveSessionBranch(r.Context(), &sess)
 		writeJSON(w, http.StatusOK, sess)
 		return
 	}
@@ -727,6 +771,12 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 	if rawEvents, err := s.store.ListSessionEvents(r.Context(), id); err == nil && len(rawEvents) > 0 {
 		ctxPrefix = buildResumeContext(rawEvents, 4000)
 	}
+	var skillFPs map[string]string
+	if strings.TrimSpace(req.Prompt) != "" {
+		var skillPrefix string
+		skillPrefix, skillFPs = s.buildSkillContextPrefix(r.Context(), sess.WorktreePath, req.Prompt, nil, true)
+		ctxPrefix = combineContextPrefixes(skillPrefix, ctxPrefix)
+	}
 
 	if err := s.store.UpdateSessionStatus(r.Context(), id, "running"); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -735,11 +785,12 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 	sess.Status = "running"
 
 	opts := pty.ACPStartOptions{
-		InitialPrompt:  req.Prompt,
-		InitialModel:   req.ModelID,
-		InitialMode:    req.ModeID,
-		PermissionMode: req.PermissionMode,
-		ContextPrefix:  ctxPrefix,
+		InitialPrompt:            req.Prompt,
+		InitialModel:             req.ModelID,
+		InitialMode:              req.ModeID,
+		PermissionMode:           req.PermissionMode,
+		ContextPrefix:            ctxPrefix,
+		InitialSkillFingerprints: skillFPs,
 	}
 	if _, err := s.acpMgr.StartWithOptions(id, sess.WorktreePath, sess.AgentCommand, opts, s.sessionOnExit(id)); err != nil {
 		_ = s.store.UpdateSessionStatus(r.Context(), id, "error")
@@ -747,6 +798,7 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusOK, sess)
 }
 
@@ -986,9 +1038,14 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, proc *pty.ACP
 		}
 		switch ctrl.Type {
 		case "prompt":
-			if err := proc.Prompt(ctrl.Text); err != nil {
+			skillCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			skillPrefix, skillFPs := s.buildSkillContextPrefix(skillCtx, proc.WorkDir(), ctrl.Text, proc, true)
+			cancel()
+			if err := proc.PromptWithContext(ctrl.Text, skillPrefix); err != nil {
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: err.Error()})
+			} else {
+				proc.MarkSkillsInjected(skillFPs)
 			}
 		case "permission_response":
 			_ = proc.RespondPermission(ctrl.RawID, ctrl.OptionID)
@@ -1025,13 +1082,13 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
-		s.resolveSessionBranch(r.Context(), &sess)
-		writeJSON(w, http.StatusOK, map[string]string{
+	if err := git.ValidateRepo(r.Context(), sess.WorktreePath); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
 			"session_id":  sess.ID,
 			"branch_name": sess.BranchName,
 			"diff":        "",
 			"status":      "",
+			"is_git_repo": false,
 		})
 		return
 	}
@@ -1048,11 +1105,12 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.resolveSessionBranch(r.Context(), &sess)
-	writeJSON(w, http.StatusOK, map[string]string{
+	writeJSON(w, http.StatusOK, map[string]any{
 		"session_id":  sess.ID,
 		"branch_name": sess.BranchName,
 		"diff":        diff,
 		"status":      status,
+		"is_git_repo": true,
 	})
 }
 

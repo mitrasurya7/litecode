@@ -332,8 +332,12 @@ export function InspectorPanel({
                       </button>
                     </Row>
                   )}
-                  <Row label="Branch" mono>{selectedSession.branch_name}</Row>
-                  <Row label="Worktree" mono>{selectedSession.worktree_path}</Row>
+                  {selectedWorkspace?.is_git_repo !== false && (
+                    <Row label="Branch" mono>{selectedSession.branch_name}</Row>
+                  )}
+                  <Row label={selectedWorkspace?.is_git_repo === false ? 'Directory' : 'Worktree'} mono>
+                    {selectedSession.worktree_path}
+                  </Row>
                   <Row label="Agent" mono>{selectedSession.agent_command}</Row>
                   {changeSummary.files > 0 && (
                     <Row label="Changes">
@@ -356,15 +360,17 @@ export function InspectorPanel({
                     </Row>
                   )}
                 </dl>
-                <Button variant="outline" size="sm" className="w-full" onClick={onReviewDiff}>
-                  <FileDiff className="size-3.5" />
-                  <span>Review diff &amp; merge</span>
-                  {changeSummary.files > 0 && (
-                    <span className="ml-auto rounded-full bg-primary/15 px-1.5 py-px font-mono text-[10px] text-foreground">
-                      {changeSummary.files}
-                    </span>
-                  )}
-                </Button>
+                {selectedWorkspace?.is_git_repo !== false && (
+                  <Button variant="outline" size="sm" className="w-full" onClick={onReviewDiff}>
+                    <FileDiff className="size-3.5" />
+                    <span>Review diff &amp; merge</span>
+                    {changeSummary.files > 0 && (
+                      <span className="ml-auto rounded-full bg-primary/15 px-1.5 py-px font-mono text-[10px] text-foreground">
+                        {changeSummary.files}
+                      </span>
+                    )}
+                  </Button>
+                )}
               </div>
             ) : (
               <p className="truncate font-mono text-[11px] text-muted-foreground" title={selectedWorkspace?.repo_path}>
@@ -417,7 +423,9 @@ export function InspectorPanel({
                       const subWorking =
                         workingSessionIds[sub.id] !== undefined
                           ? workingSessionIds[sub.id]
-                          : sub.status === 'running';
+                          : sub.is_working !== undefined
+                            ? sub.is_working
+                            : sub.status === 'running';
                       return (
                         <li
                           key={sub.id}

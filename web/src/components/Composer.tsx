@@ -16,7 +16,7 @@ import {
 import { api } from '../api';
 import { fileIconColor } from '../lib/highlight';
 import { cn } from '../lib/utils';
-import type { FileEntry, UploadedAttachment } from '../types/api';
+import type { FileEntry, Skill, UploadedAttachment } from '../types/api';
 import { Button } from './ui/button';
 import { Separator } from './ui/input';
 
@@ -33,6 +33,7 @@ interface Suggestion {
   hint: string;
   insert: string;
   kind: 'command' | 'skill' | 'file';
+  badge?: string;
 }
 
 const SLASH_COMMANDS: Suggestion[] = [
@@ -51,13 +52,11 @@ const SLASH_COMMANDS: Suggestion[] = [
   { key: '/help', label: '/help', hint: 'Show available commands and tips', insert: '/help', kind: 'command' },
 ];
 
-const BUILTIN_MENTIONS: Suggestion[] = [
-  { key: '@skill:code-review', label: '@code-review', hint: 'Skill — review diff & edge cases', insert: '@code-review ', kind: 'skill' },
-  { key: '@skill:git-diff', label: '@diff', hint: 'Context — current uncommitted diff', insert: '@diff ', kind: 'skill' },
-  { key: '@skill:branch', label: '@branch', hint: 'Context — active worktree branch', insert: '@branch ', kind: 'skill' },
-  { key: '@skill:terminal', label: '@terminal', hint: 'Context — recent terminal output', insert: '@terminal ', kind: 'skill' },
-  { key: '@skill:tests', label: '@tests', hint: 'Skill — run & analyze project tests', insert: '@tests ', kind: 'skill' },
-  { key: '@skill:docs', label: '@docs', hint: 'Context — project docs & AGENTS.md', insert: '@docs ', kind: 'skill' },
+const CONTEXT_MENTIONS: Suggestion[] = [
+  { key: '@ctx:diff', label: '@diff', hint: 'Context — current uncommitted diff', insert: '@diff ', kind: 'skill' },
+  { key: '@ctx:branch', label: '@branch', hint: 'Context — active worktree branch', insert: '@branch ', kind: 'skill' },
+  { key: '@ctx:terminal', label: '@terminal', hint: 'Context — recent terminal output', insert: '@terminal ', kind: 'skill' },
+  { key: '@ctx:docs', label: '@docs', hint: 'Context — project docs & AGENTS.md', insert: '@docs ', kind: 'skill' },
 ];
 
 interface TriggerMatch {
@@ -89,6 +88,10 @@ interface ComposerProps {
   placeholder: string;
   /** Enables @file search against the active session worktree. */
   sessionId?: string;
+  /** Installed global & workspace skills for @mention autocomplete and active badge. */
+  skills?: Skill[];
+  /** Opens the Skills manager modal. */
+  onOpenSkills?: () => void;
   attachments?: UploadedAttachment[];
   onAttachmentsChange?: (next: UploadedAttachment[]) => void;
   disabled?: boolean;
@@ -104,6 +107,8 @@ interface ComposerProps {
   toolbar?: ReactNode;
   /** Controls pinned to the right edge before the send button (keeps right-aligned popovers stable). */
   toolbarRight?: ReactNode;
+  /** Incrementing this counter focuses the composer textarea and moves the cursor to the end. */
+  focusNonce?: number;
   className?: string;
 }
 
@@ -114,6 +119,8 @@ export function Composer({
   onSubmit,
   placeholder,
   sessionId,
+  skills = [],
+  onOpenSkills,
   attachments = [],
   onAttachmentsChange,
   disabled,
@@ -125,6 +132,7 @@ export function Composer({
   rows = 2,
   toolbar,
   toolbarRight,
+  focusNonce,
   className,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -173,6 +181,8 @@ export function Composer({
     };
   }, [trigger?.kind, trigger?.query, sessionId]);
 
+  const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
+
   const suggestions = useMemo<Suggestion[]>(() => {
     if (!trigger) return [];
     const q = trigger.query.toLowerCase();
@@ -181,9 +191,28 @@ export function Composer({
         (c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q),
       );
     }
-    const skills = BUILTIN_MENTIONS.filter(
-      (s) => !q || s.label.toLowerCase().includes(q) || s.hint.toLowerCase().includes(q),
-    );
+    const installedIds = new Set(skills.map((s) => s.id.toLowerCase()));
+    const dynamicSkills: Suggestion[] = skills
+      .filter(
+        (s) =>
+          !q ||
+          s.id.toLowerCase().includes(q) ||
+          s.name.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q),
+      )
+      .map((s) => ({
+        key: `skill:${s.scope}:${s.id}`,
+        label: `@${s.id}`,
+        hint: s.description || `${s.scope === 'workspace' ? 'Project' : 'Global'} skill`,
+        insert: `@${s.id} `,
+        kind: 'skill',
+        badge: s.enabled ? 'Active' : s.scope === 'workspace' ? 'Project' : 'Global',
+      }));
+    const contextItems = CONTEXT_MENTIONS.filter((c) => {
+      const id = c.label.replace(/^@/, '').toLowerCase();
+      if (installedIds.has(id)) return false;
+      return !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q);
+    });
     const files: Suggestion[] = fileResults.map((f) => ({
       key: `file:${f.path}`,
       label: f.path,
@@ -191,12 +220,24 @@ export function Composer({
       insert: `@${f.path} `,
       kind: 'file',
     }));
-    return [...skills, ...files];
-  }, [trigger, fileResults]);
+    return [...dynamicSkills, ...contextItems, ...files];
+  }, [trigger, fileResults, skills]);
 
   useEffect(() => {
     setActiveIdx(0);
   }, [trigger?.kind, trigger?.query]);
+
+  useEffect(() => {
+    if (!focusNonce) return;
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+      setCursor(end);
+    });
+  }, [focusNonce]);
 
   function applySuggestion(s: Suggestion) {
     if (!trigger) return;
@@ -407,6 +448,18 @@ export function Composer({
                   <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(s.label))} />
                 )}
                 <span className="shrink-0 font-mono text-[11.5px] font-medium">{s.label}</span>
+                {s.badge && (
+                  <span
+                    className={cn(
+                      'shrink-0 rounded px-1 py-px text-[9.5px] font-medium',
+                      s.badge === 'Active'
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : 'bg-muted text-muted-foreground',
+                    )}
+                  >
+                    {s.badge}
+                  </span>
+                )}
                 <span className="ml-auto truncate text-[11px] text-muted-foreground">{s.hint}</span>
               </button>
             );
@@ -525,6 +578,31 @@ export function Composer({
             <ListChecks className="size-3.5" />
             Plan
           </Button>
+          {onOpenSkills && (
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={disabled}
+              onClick={onOpenSkills}
+              title={
+                activeSkills.length > 0
+                  ? `Active global skills: ${activeSkills.map((s) => `@${s.id}`).join(', ')} — click to manage`
+                  : 'Manage global & workspace skills (Ponytail, etc.)'
+              }
+              className={cn(
+                activeSkills.length > 0
+                  ? 'bg-amber-500/12 text-amber-300 hover:bg-amber-500/20 hover:text-amber-200'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <Sparkles className="size-3.5" />
+              {activeSkills.length === 1
+                ? activeSkills[0].id
+                : activeSkills.length > 1
+                  ? `${activeSkills.length} skills`
+                  : 'Skills'}
+            </Button>
+          )}
 
           <div className="ml-auto flex items-center gap-1">
             {isBtwDraft && (

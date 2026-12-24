@@ -89,11 +89,13 @@ type ACPProcess struct {
 	sessionID         string
 	usesConfigOptions bool
 	permissionMode    string
-	busy           atomic.Bool
+	initializing      atomic.Bool
+	busy              atomic.Bool
 
 	mu                 sync.Mutex
 	events             []ACPEvent
 	pendingApprovals   map[string]string // rawID -> title
+	injectedSkills     map[string]string // skillID -> contentHash already sent
 	pendingAssistant   strings.Builder
 	pendingThought     strings.Builder
 	subscribers        map[chan ACPEvent]struct{}
@@ -260,6 +262,37 @@ type PendingApprovalInfo struct {
 	Count int
 }
 
+// WorkingSessions returns a snapshot map of ACP session IDs that are currently
+// initializing or actively executing a prompt turn.
+func (m *ACPManager) WorkingSessions() map[string]bool {
+	m.mu.RLock()
+	procs := make([]*ACPProcess, 0, len(m.procs))
+	for _, p := range m.procs {
+		procs = append(procs, p)
+	}
+	m.mu.RUnlock()
+
+	out := make(map[string]bool, len(procs))
+	for _, p := range procs {
+		if p.IsWorking() {
+			out[p.id] = true
+		}
+	}
+	return out
+}
+
+// IsWorking reports whether the ACP process is still initializing or currently
+// executing a prompt turn (as opposed to sitting idle waiting for user input).
+func (p *ACPProcess) IsWorking() bool {
+	p.mu.Lock()
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return false
+	}
+	return p.busy.Load() || p.initializing.Load()
+}
+
 // PendingApprovals returns a snapshot map of sessionID -> pending approval info.
 func (m *ACPManager) PendingApprovals() map[string]PendingApprovalInfo {
 	m.mu.RLock()
@@ -317,11 +350,12 @@ func (m *ACPManager) cacheMeta(models, modes []ACPOption) {
 }
 
 type ACPStartOptions struct {
-	InitialPrompt  string
-	InitialModel   string
-	InitialMode    string
-	PermissionMode string
-	ContextPrefix  string
+	InitialPrompt            string
+	InitialModel             string
+	InitialMode              string
+	PermissionMode           string
+	ContextPrefix            string
+	InitialSkillFingerprints map[string]string
 }
 
 func IsACPCommand(command string) bool {
@@ -400,6 +434,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		done:           make(chan struct{}),
 		onPersist:      m.onPersist,
 	}
+	proc.initializing.Store(true)
 	m.procs[sessionID] = proc
 	m.mu.Unlock()
 
@@ -407,6 +442,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 	go m.readLoop(proc, onExit)
 
 	go func() {
+		defer proc.initializing.Store(false)
 		proc.emit(ACPEvent{Type: "status", Status: "initializing", Text: "Connecting to ACP server..."})
 		models, modes, err := proc.handshake()
 		if err != nil {
@@ -427,12 +463,18 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 			}
 		}
 		proc.emit(ACPEvent{Type: "meta", CurrentPermissionMode: proc.PermissionMode()})
-		proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
 		if p := strings.TrimSpace(opts.InitialPrompt); p != "" {
+			proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
 			if err := proc.promptWithContext(p, opts.ContextPrefix); err != nil {
 				proc.emit(ACPEvent{Type: "error", Text: "Failed to send prompt: " + err.Error()})
+			} else if len(opts.InitialSkillFingerprints) > 0 {
+				proc.MarkSkillsInjected(opts.InitialSkillFingerprints)
 			}
+			proc.initializing.Store(false)
+			return
 		}
+		proc.initializing.Store(false)
+		proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
 	}()
 
 	return proc, nil
@@ -827,8 +869,48 @@ func (p *ACPProcess) SetMode(modeID string) error {
 	return nil
 }
 
+// WorkDir returns the session's working directory.
+func (p *ACPProcess) WorkDir() string {
+	return p.workDir
+}
+
+// ID returns the session identifier for this ACP process.
+func (p *ACPProcess) ID() string {
+	return p.id
+}
+
+// NeedsSkillInjection reports whether skillID with the given fingerprint
+// has not yet been injected into this running ACP process.
+func (p *ACPProcess) NeedsSkillInjection(skillID, fingerprint string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.injectedSkills == nil {
+		return true
+	}
+	return p.injectedSkills[skillID] != fingerprint
+}
+
+// MarkSkillsInjected records skill fingerprints that have been sent to this process.
+func (p *ACPProcess) MarkSkillsInjected(fingerprints map[string]string) {
+	if len(fingerprints) == 0 {
+		return
+	}
+	p.mu.Lock()
+	if p.injectedSkills == nil {
+		p.injectedSkills = make(map[string]string, len(fingerprints))
+	}
+	for k, v := range fingerprints {
+		p.injectedSkills[k] = v
+	}
+	p.mu.Unlock()
+}
+
 func (p *ACPProcess) Prompt(text string) error {
 	return p.promptWithContext(text, "")
+}
+
+func (p *ACPProcess) PromptWithContext(text, contextPrefix string) error {
+	return p.promptWithContext(text, contextPrefix)
 }
 
 func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
@@ -869,6 +951,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 		} else if ev := parsePromptUsage(res); ev != nil {
 			p.emit(*ev)
 		}
+		p.busy.Store(false)
 		p.emit(ACPEvent{Type: "turn_done"})
 		p.emit(ACPEvent{Type: "status", Status: "ready"})
 	}()

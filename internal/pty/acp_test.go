@@ -205,6 +205,12 @@ for line in sys.stdin:
 	if !sawMeta {
 		t.Fatal("expected to receive meta event with models and modes")
 	}
+	if proc.IsWorking() {
+		t.Fatal("expected ACP process to be idle (IsWorking=false) after turn_done")
+	}
+	if mgr.WorkingSessions()["acp-1"] {
+		t.Fatal("expected WorkingSessions to omit idle ACP session after turn_done")
+	}
 	if err := proc.SetModel("model-b"); err != nil {
 		t.Fatalf("SetModel: %v", err)
 	}

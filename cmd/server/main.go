@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,12 +24,41 @@ import (
 	"litecode/web"
 )
 
+const (
+	defaultExitGrace      = 2500 * time.Millisecond
+	defaultStartupTimeout = 30 * time.Second
+)
+
 func main() {
 	addr := flag.String("addr", ":27480", "HTTP listen address")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
-	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window")
-	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode when used with -open")
+	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window (auto-exits when closed)")
+	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode (implies -open)")
+	keepAlive := flag.Bool("keep-alive", false, "Keep server running in background after GUI windows close")
+	autoExit := flag.Bool("auto-exit", false, "Automatically exit when all connected browser windows close")
 	flag.Parse()
+
+	guiMode := *openApp || *fullscreen
+	shouldAutoExit := (guiMode || *autoExit) && !*keepAlive
+
+	// Bind the listener before touching SQLite so a second launch can detect an
+	// already-running instance without resetting its active session states.
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		probeURL := buildListenURL(*addr, nil)
+		if probeURL != "" && isLiteCodeHealthy(probeURL) {
+			if guiMode {
+				if launchErr := launchBrowserWindow(probeURL, *fullscreen); launchErr != nil {
+					log.Fatalf("LiteCode is already running on %s, failed to open window: %v", probeURL, launchErr)
+				}
+				log.Printf("LiteCode is already running on %s; opened window to existing instance", probeURL)
+				return
+			}
+			log.Fatalf("LiteCode is already running on %s (use -open to open a window)", probeURL)
+		}
+		log.Fatalf("listen %s: %v", *addr, err)
+	}
+	defer ln.Close()
 
 	store, err := db.Open(*dbPath)
 	if err != nil {
@@ -39,14 +70,17 @@ func main() {
 	_ = store.MarkRunningSessionsIdle(context.Background())
 
 	ptyMgr := pty.NewManager()
-	defer ptyMgr.CloseAll()
-
 	handler := api.New(store, ptyMgr, web.Handler())
-	defer handler.Close()
 
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
-		log.Fatalf("listen %s: %v", *addr, err)
+	autoShutdown := make(chan struct{})
+	var shutdownOnce sync.Once
+	triggerAutoShutdown := func() {
+		shutdownOnce.Do(func() {
+			close(autoShutdown)
+		})
+	}
+	if shouldAutoExit {
+		handler.EnableAutoExit(defaultExitGrace, defaultStartupTimeout, triggerAutoShutdown)
 	}
 
 	srv := &http.Server{
@@ -57,30 +91,72 @@ func main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(stop)
 
 	url := buildListenURL(*addr, ln.Addr())
 	go func() {
-		log.Printf("LiteCode listening on %s (db: %s)", url, *dbPath)
+		log.Printf("LiteCode listening on %s (db: %s, auto-exit: %v)", url, *dbPath, shouldAutoExit)
 		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("http server: %v", err)
 		}
 	}()
 
-	if *openApp || *fullscreen {
+	if guiMode {
 		if err := launchBrowserWindow(url, *fullscreen); err != nil {
-			log.Printf("open browser window: %v", err)
+			log.Printf("open browser window: %v (open %s manually)", err, url)
 		}
 	}
 
-	<-stop
-	log.Println("Shutting down LiteCode...")
-	ptyMgr.CloseAll()
+	select {
+	case sig := <-stop:
+		log.Printf("Received %s; shutting down LiteCode...", sig)
+	case <-autoShutdown:
+		log.Println("All GUI windows closed; shutting down LiteCode...")
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Terminate all active ACP and PTY child processes immediately in parallel.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		handler.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		ptyMgr.CloseAll()
+	}()
+	wg.Wait()
+
+	markCtx, markCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = store.MarkRunningSessionsIdle(markCtx)
+	markCancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
+		_ = srv.Close()
 	}
+}
+
+func isLiteCodeHealthy(baseURL string) bool {
+	client := &http.Client{Timeout: 1 * time.Second}
+	resp, err := client.Get(strings.TrimRight(baseURL, "/") + "/api/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var payload struct {
+		Status  string `json:"status"`
+		Service string `json:"service"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return false
+	}
+	return payload.Status == "ok" && (payload.Service == "" || payload.Service == "litecode")
 }
 
 func buildListenURL(flagAddr string, bound net.Addr) string {
@@ -89,10 +165,13 @@ func buildListenURL(flagAddr string, bound net.Addr) string {
 		if tcp, ok := bound.(*net.TCPAddr); ok {
 			return fmt.Sprintf("http://localhost:%d", tcp.Port)
 		}
-		return "http://localhost" + flagAddr
+		return ""
 	}
 	if tcp, ok := bound.(*net.TCPAddr); ok && (port == "" || port == "0") {
 		port = fmt.Sprintf("%d", tcp.Port)
+	}
+	if port == "" || port == "0" {
+		return ""
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
 		host = "localhost"

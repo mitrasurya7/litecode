@@ -4,6 +4,7 @@ import type {
   ACPStatus,
   BtwMessage,
   CreateSessionRequest,
+  CreateSkillRequest,
   CreateSubagentRequest,
   CreateWorkspaceRequest,
   IDEInfo,
@@ -12,6 +13,8 @@ import type {
   SessionDiffResponse,
   SessionFileResponse,
   SessionFilesResponse,
+  Skill,
+  SkillsResponse,
   UploadedAttachment,
   Workspace,
 } from './types/api';
@@ -110,6 +113,44 @@ export const api = {
       `/api/custom-providers/${encodeURIComponent(id)}/test`,
       { method: 'POST' },
     ),
+  listSkills: (opts?: { workspaceId?: string; sessionId?: string }) => {
+    const params = new URLSearchParams();
+    if (opts?.sessionId) params.set('session_id', opts.sessionId);
+    else if (opts?.workspaceId) params.set('workspace_id', opts.workspaceId);
+    const qs = params.toString();
+    return request<SkillsResponse>(qs ? `/api/skills?${qs}` : '/api/skills');
+  },
+  createSkill: (data: CreateSkillRequest) =>
+    request<Skill>('/api/skills', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateSkill: (id: string, content: string, enabled?: boolean) =>
+    request<Skill>(`/api/skills/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ content, ...(enabled !== undefined ? { enabled } : {}) }),
+    }),
+  toggleSkill: (id: string, enabled: boolean) =>
+    request<{ id: string; enabled: boolean }>(`/api/skills/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteSkill: (id: string) =>
+    request<void>(`/api/skills/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  installSkillTemplate: (templateId: string, enabled = true) =>
+    request<Skill>('/api/skills/install-template', {
+      method: 'POST',
+      body: JSON.stringify({ template_id: templateId, enabled }),
+    }),
+  importSkill: (source: string, opts?: { id?: string; enabled?: boolean }) =>
+    request<{ skill: Skill; fetched_url: string }>('/api/skills/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        source,
+        ...(opts?.id ? { id: opts.id } : {}),
+        enabled: opts?.enabled ?? true,
+      }),
+    }),
   listBranches: (workspaceId: string) =>
     request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches`),
   startSessionShell: (id: string) =>

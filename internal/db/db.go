@@ -18,6 +18,7 @@ type Workspace struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`
 	RepoPath  string    `json:"repo_path"`
+	IsGitRepo bool      `json:"is_git_repo"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -31,6 +32,7 @@ type Session struct {
 	WorktreePath         string    `json:"worktree_path"`
 	AgentCommand         string    `json:"agent_command"`
 	Status               string    `json:"status"`
+	IsWorking            bool      `json:"is_working"`
 	PendingApproval      string    `json:"pending_approval,omitempty"`
 	PendingApprovalCount int       `json:"pending_approval_count,omitempty"`
 	CreatedAt            time.Time `json:"created_at"`
@@ -120,6 +122,12 @@ CREATE TABLE IF NOT EXISTS custom_providers (
     api_key TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS skill_settings (
+    skill_id TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -487,6 +495,50 @@ func (s *Store) DeleteCustomProvider(ctx context.Context, id string) error {
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListSkillSettings(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT skill_id, enabled FROM skill_settings`)
+	if err != nil {
+		return nil, fmt.Errorf("list skill settings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		var enabled int
+		if err := rows.Scan(&id, &enabled); err != nil {
+			return nil, fmt.Errorf("scan skill setting: %w", err)
+		}
+		out[id] = enabled != 0
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetSkillEnabled(ctx context.Context, skillID string, enabled bool) error {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO skill_settings (skill_id, enabled, updated_at)
+		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(skill_id) DO UPDATE SET enabled = excluded.enabled, updated_at = CURRENT_TIMESTAMP`,
+		skillID, val,
+	)
+	if err != nil {
+		return fmt.Errorf("set skill enabled: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DeleteSkillSetting(ctx context.Context, skillID string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM skill_settings WHERE skill_id = ?`, skillID)
+	if err != nil {
+		return fmt.Errorf("delete skill setting: %w", err)
 	}
 	return nil
 }

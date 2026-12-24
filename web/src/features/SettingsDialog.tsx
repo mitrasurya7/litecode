@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Sun } from 'lucide-react';
+import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Sparkles, Sun } from 'lucide-react';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
 import { ProviderMark } from '../components/ModelPickerPopover';
@@ -9,21 +9,25 @@ import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus } from '../types/api';
+import type { ACPOption, ACPStatus, Skill } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
   acpModels: ACPOption[];
+  skills: Skill[];
+  skillsDir: string;
   prefs: LiteCodePrefs;
   onUpdatePrefs: (patch: Partial<LiteCodePrefs>) => void;
   onClose: () => void;
   onOpenAccount: () => void;
+  onOpenSkills: () => void;
 }
 
-type Section = 'general' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+type Section = 'general' | 'skills' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor className="size-3.5" /> },
+  { id: 'skills', label: 'Skills', icon: <Sparkles className="size-3.5" /> },
   { id: 'providers', label: 'Providers', icon: <Blocks className="size-3.5" /> },
   { id: 'worktrees', label: 'Worktrees', icon: <GitBranch className="size-3.5" /> },
   { id: 'keybindings', label: 'Keybindings', icon: <Keyboard className="size-3.5" /> },
@@ -49,10 +53,13 @@ const PROVIDER_MARKS: Record<string, string> = {
 export function SettingsDialog({
   acpStatus,
   acpModels,
+  skills,
+  skillsDir,
   prefs,
   onUpdatePrefs,
   onClose,
   onOpenAccount,
+  onOpenSkills,
 }: SettingsDialogProps) {
   const [section, setSection] = useState<Section>('general');
   const [notif, setNotif] = useState(
@@ -157,6 +164,36 @@ export function SettingsDialog({
                   <option value="agy-tui">agy Terminal</option>
                   <option value="shell">Shell (sh)</option>
                 </select>
+              </Field>
+            </>
+          )}
+
+          {section === 'skills' && (
+            <>
+              <Field
+                label="Global Skills Manager"
+                hint="Install Ponytail & starter skills, import from GitHub, or create SKILL.md files."
+              >
+                <Button variant="outline" size="xs" onClick={onOpenSkills}>
+                  <Sparkles className="size-3.5 text-amber-400" />
+                  Manage Skills
+                </Button>
+              </Field>
+              <Field
+                label="Global skills folder"
+                hint="Also auto-scans ~/.agents/skills, ~/.claude/skills, ~/.gemini/skills, ~/.codex/skills, and project skills."
+              >
+                <code className="font-mono text-xs text-muted-foreground">
+                  {skillsDir || '~/.litecode/skills'}
+                </code>
+              </Field>
+              <Field
+                label="Active always-on skills"
+                hint="Injected automatically into every session; other skills can be invoked with @skill-name."
+              >
+                <Badge variant={skills.some((s) => s.enabled) ? 'warning' : 'outline'}>
+                  {skills.filter((s) => s.enabled).length} active / {skills.length} installed
+                </Badge>
               </Field>
             </>
           )}

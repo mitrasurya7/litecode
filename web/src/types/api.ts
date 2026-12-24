@@ -10,6 +10,7 @@ export interface Workspace {
   id: string;
   name: string;
   repo_path: string;
+  is_git_repo?: boolean;
   created_at: string;
 }
 
@@ -23,6 +24,7 @@ export interface Session {
   worktree_path: string;
   agent_command: string;
   status: SessionStatus;
+  is_working?: boolean;
   pending_approval?: string;
   pending_approval_count?: number;
   created_at: string;
@@ -81,6 +83,7 @@ export interface SessionDiffResponse {
   branch_name: string;
   diff: string;
   status: string;
+  is_git_repo?: boolean;
 }
 
 export interface FileEntry {
@@ -170,6 +173,52 @@ export interface CreateCustomProviderRequest {
   base_url: string;
   api_key?: string;
   model?: string;
+}
+
+export type SkillScope = 'global' | 'workspace';
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  argument_hint?: string;
+  license?: string;
+  scope: SkillScope;
+  source: string;
+  path: string;
+  editable: boolean;
+  enabled: boolean;
+  content: string;
+  body: string;
+}
+
+export interface SkillTemplate {
+  id: string;
+  name: string;
+  description: string;
+  argument_hint?: string;
+  category: string;
+  source_repo?: string;
+  license?: string;
+  tags?: string[];
+  content: string;
+}
+
+export interface SkillsResponse {
+  skills: Skill[];
+  templates: SkillTemplate[];
+  global_dir: string;
+}
+
+export interface CreateSkillRequest {
+  id?: string;
+  name: string;
+  description?: string;
+  argument_hint?: string;
+  license?: string;
+  body?: string;
+  content?: string;
+  enabled?: boolean;
 }
 
 export interface ACPEvent {

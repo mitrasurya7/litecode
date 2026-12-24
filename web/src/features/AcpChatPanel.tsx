@@ -14,6 +14,7 @@ import {
   MessageSquareDashed,
   Pencil,
   Play,
+  Quote,
   ShieldAlert,
   ShieldCheck,
   Terminal,
@@ -32,7 +33,8 @@ import { QuestionCard, parseQuestions } from '../components/QuestionCard';
 import { Button } from '../components/ui/button';
 import { cn } from '../lib/utils';
 import { BtwSidechat, type BtwTurn } from './BtwSidechat';
-import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, PermissionMode, Session, UploadedAttachment } from '../types/api';
+import { ChatSelectionComment, parseQuotedUserMessage } from './ChatSelectionComment';
+import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, PermissionMode, Session, Skill, UploadedAttachment } from '../types/api';
 
 interface QueuedMessage {
   id: string;
@@ -44,6 +46,8 @@ interface QueuedMessage {
 interface AcpChatPanelProps {
   session: Session;
   acpModels?: ACPOption[];
+  skills?: Skill[];
+  onOpenSkills?: () => void;
   workspacePath?: string;
   defaultPermissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode) => void;
@@ -188,7 +192,9 @@ function extractTurns(items: ChatItem[]): TurnEntry[] {
   const turns: TurnEntry[] = [];
   for (const it of items) {
     if (it.kind === 'user') {
-      turns.push({ key: it.key, prompt: parseUserMessage(it.text).text, reply: '' });
+      const rawText = parseUserMessage(it.text).text;
+      const quoted = parseQuotedUserMessage(rawText);
+      turns.push({ key: it.key, prompt: quoted ? quoted.body : rawText, reply: '' });
     } else if (it.kind === 'assistant' && turns.length > 0 && !turns[turns.length - 1].reply) {
       turns[turns.length - 1].reply = it.text.replace(/\s+/g, ' ').trim();
     }
@@ -219,6 +225,8 @@ function insertWorktimeAfterLastUser(items: ChatItem[], key: string, seconds: nu
 export function AcpChatPanel({
   session,
   acpModels = [],
+  skills = [],
+  onOpenSkills,
   workspacePath,
   defaultPermissionMode = 'approval-required',
   onPermissionModeChange,
@@ -242,6 +250,7 @@ export function AcpChatPanel({
   const [resuming, setResuming] = useState(false);
   const [resumeTick, setResumeTick] = useState(0);
   const [prompt, setPrompt] = useState('');
+  const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
   const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
   const [interrupting, setInterrupting] = useState(false);
@@ -485,20 +494,29 @@ export function AcpChatPanel({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [items, agentStatus]);
 
-  async function sendText(text: string, rawPrompt = text, prevAttachments: UploadedAttachment[] = []) {
+  async function sendText(
+    text: string,
+    rawPrompt = text,
+    prevAttachments: UploadedAttachment[] = [],
+    clearComposer = true,
+  ) {
     if (!text || resuming) return;
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'prompt', text }));
-      setPrompt('');
-      setAttachments([]);
+      if (clearComposer) {
+        setPrompt('');
+        setAttachments([]);
+      }
       return;
     }
 
     // Session was paused/closed or server restarted — resume seamlessly on the same thread.
     setResuming(true);
     setAgentStatus('initializing');
-    setPrompt('');
-    setAttachments([]);
+    if (clearComposer) {
+      setPrompt('');
+      setAttachments([]);
+    }
     try {
       await api.resumeSession(
         session.id,
@@ -515,11 +533,53 @@ export function AcpChatPanel({
       const seq = ++seqRef.current;
       setItems((prev) => [...prev, { kind: 'error', key: `resume-err-${seq}`, text: msg }]);
       setAgentStatus(session.status);
-      setPrompt(rawPrompt);
-      setAttachments(prevAttachments);
+      if (clearComposer) {
+        setPrompt(rawPrompt);
+        setAttachments(prevAttachments);
+      }
     } finally {
       setResuming(false);
     }
+  }
+
+  function submitDirectPrompt(text: string, mode: 'default' | 'immediate' | 'btw' = 'default') {
+    const clean = text.trim();
+    if (!clean || resuming) return;
+    if (mode === 'btw') {
+      void askBtw(clean);
+      return;
+    }
+    if (isBusy && connState === 'open') {
+      const nextItem: QueuedMessage = {
+        id: `q-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        text: clean,
+        rawPrompt: clean,
+        attachments: [],
+      };
+      if (mode === 'immediate') {
+        const updated = [nextItem, ...queuedMessagesRef.current];
+        queuedMessagesRef.current = updated;
+        setQueuedMessages(updated);
+        runQueuedImmediately(nextItem.id);
+        return;
+      }
+      const updated = [...queuedMessagesRef.current, nextItem];
+      queuedMessagesRef.current = updated;
+      setQueuedMessages(updated);
+      setQueuePaused(false);
+      manualStopRef.current = false;
+      return;
+    }
+    void sendText(clean, clean, [], false);
+  }
+
+  function handleQuoteToComposer(quotedBlock: string) {
+    setPrompt((prev) => {
+      if (!prev.trim()) return quotedBlock;
+      const sep = prev.endsWith('\n') ? '\n' : '\n\n';
+      return `${prev}${sep}${quotedBlock}`;
+    });
+    setComposerFocusNonce((n) => n + 1);
   }
 
   async function askBtw(question: string) {
@@ -936,6 +996,7 @@ export function AcpChatPanel({
             const item = block;
             if (item.kind === 'user') {
               const { text: userText, images: userImages } = parseUserMessage(item.text);
+              const quotedUser = userText ? parseQuotedUserMessage(userText) : null;
               const showLiveWorktime =
                 isWorking &&
                 agentStatus === 'thinking' &&
@@ -975,8 +1036,26 @@ export function AcpChatPanel({
                       </div>
                     )}
                     {userText && (
-                      <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border bg-secondary px-4 py-2.5 text-sm leading-relaxed">
-                        {userText}
+                      <div
+                        data-chat-selectable="user"
+                        className="max-w-[85%] rounded-2xl rounded-br-md border border-border bg-secondary px-4 py-2.5 text-sm leading-relaxed"
+                      >
+                        {quotedUser ? (
+                          <>
+                            <div className="mb-2 rounded-r-md border-l-2 border-info/70 bg-background/55 px-2.5 py-1.5 text-xs text-muted-foreground">
+                              <div className="mb-0.5 flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-info/90">
+                                <Quote className="size-2.5" />
+                                <span>Quoted</span>
+                              </div>
+                              <p className="max-h-32 overflow-y-auto whitespace-pre-wrap leading-snug">
+                                {quotedUser.quote}
+                              </p>
+                            </div>
+                            <div className="whitespace-pre-wrap">{quotedUser.body}</div>
+                          </>
+                        ) : (
+                          <div className="whitespace-pre-wrap">{userText}</div>
+                        )}
                       </div>
                     )}
                     <CopyButton text={userText || item.text} />
@@ -996,11 +1075,13 @@ export function AcpChatPanel({
               const questions = isLastAssistant ? parseQuestions(item.text) : [];
               return (
                 <div key={item.key} className="group flex flex-col gap-1">
-                  <MarkdownMessage
-                    text={item.text}
-                    basePaths={[session.worktree_path, workspacePath ?? ''].filter(Boolean)}
-                    onOpenFile={onOpenFile}
-                  />
+                  <div data-chat-selectable="assistant">
+                    <MarkdownMessage
+                      text={item.text}
+                      basePaths={[session.worktree_path, workspacePath ?? ''].filter(Boolean)}
+                      onOpenFile={onOpenFile}
+                    />
+                  </div>
                   {questions.length > 0 && (
                     <QuestionCard
                       key={`${item.key}-q`}
@@ -1071,6 +1152,16 @@ export function AcpChatPanel({
           <div ref={bottomRef} />
         </div>
         </div>
+        <ChatSelectionComment
+          containerRef={scrollRef}
+          sessionId={session.id}
+          isBusy={isBusy && connState === 'open'}
+          disabled={resuming || connState === 'connecting'}
+          onSend={(text) => submitDirectPrompt(text, 'default')}
+          onSendImmediate={(text) => submitDirectPrompt(text, 'immediate')}
+          onAskBtw={(text) => submitDirectPrompt(text, 'btw')}
+          onQuoteToComposer={handleQuoteToComposer}
+        />
       </div>
 
       <div className="px-4 pb-3">
@@ -1206,8 +1297,11 @@ export function AcpChatPanel({
             onSubmit={() => void sendPrompt()}
             onSubmitImmediate={sendPromptImmediate}
             sessionId={session.id}
+            skills={skills}
+            onOpenSkills={onOpenSkills}
             attachments={attachments}
             onAttachmentsChange={setAttachments}
+            focusNonce={composerFocusNonce}
             disabled={resuming || connState === 'connecting'}
             submitting={resuming}
             canSubmit={prompt.trim() !== '' || attachments.length > 0}

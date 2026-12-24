@@ -78,15 +78,19 @@ litecode
 *(Make sure `~/.local/bin` is on your `PATH`.)*
 
 ### Run as a lightweight desktop app (optional)
-Since LiteCode is a local single binary without Electron, you can launch it directly in a maximized or fullscreen standalone window using the `-open` / `-fullscreen` flags:
+Since LiteCode is a local single binary without Electron, you can launch it directly in a maximized or fullscreen standalone browser window (`--app` mode) using the `-open` / `-fullscreen` flags:
 ```bash
-litecode -open              # maximized standalone window
-litecode -open -fullscreen  # true fullscreen window
+litecode -open              # maximized standalone GUI window (auto-exits when closed)
+litecode -open -fullscreen  # true fullscreen GUI window (auto-exits when closed)
+litecode -open -keep-alive  # open GUI window but keep backend running after close
 ```
-Or manually with Chromium/Chrome's `--app` mode:
+In GUI mode (`-open` / `-fullscreen`):
+- **Auto-exit on close:** LiteCode tracks open UI windows over a lightweight WebSocket (`/api/lifecycle`) and cleanly shuts down the server and all child agent/PTY processes ~2.5s after the last window is closed (page reloads reconnect within the grace period without killing the app).
+- **Single-instance launch:** Running `litecode -open` while an instance is already running on the same port opens a window to the existing instance instead of failing with a port conflict.
+
+Or run it in plain server mode (stays alive until `Ctrl+C` / `SIGTERM`):
 ```bash
-litecode &
-google-chrome --app=http://localhost:27480 --start-maximized
+litecode
 ```
 
 ## CLI Flags
@@ -95,8 +99,10 @@ google-chrome --app=http://localhost:27480 --start-maximized
 | :--- | :--- | :--- |
 | `-addr` | `:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
 | `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
-| `-open` | `false` | Automatically open LiteCode in a maximized standalone browser window. |
+| `-open` | `false` | Open LiteCode in a maximized standalone browser window and auto-exit when all windows close. |
 | `-fullscreen` | `false` | Launch in fullscreen mode (`--start-fullscreen`), implies `-open`. |
+| `-keep-alive` | `false` | Keep the server running in the background after GUI windows close (overrides auto-exit). |
+| `-auto-exit` | `false` | Automatically exit when all connected browser windows close (even without `-open`). |
 
 Example:
 ```bash

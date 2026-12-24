@@ -12,6 +12,7 @@ import {
   Search,
   Settings,
   ShieldAlert,
+  Sparkles,
   SquarePen,
   Trash2,
   UserRound,
@@ -40,6 +41,8 @@ interface ThreadSidebarProps {
   onDeleteSession: (id: string) => Promise<void>;
   onOpenAddRepo: () => void;
   onOpenAccount: () => void;
+  onOpenSkills: () => void;
+  activeSkillsCount?: number;
   onOpenSettings: () => void;
   onCollapse: () => void;
 }
@@ -76,6 +79,8 @@ export function ThreadSidebar({
   onDeleteSession,
   onOpenAddRepo,
   onOpenAccount,
+  onOpenSkills,
+  activeSkillsCount = 0,
   onOpenSettings,
   onCollapse,
 }: ThreadSidebarProps) {
@@ -374,9 +379,29 @@ export function ThreadSidebar({
           </span>
           <span className="truncate">{acpStatus?.authenticated ? 'ACP account' : 'Sign in to ACP'}</span>
         </Button>
-        <Button variant="ghost" size="icon-sm" title="Settings" onClick={onOpenSettings}>
-          <Settings className="size-4" />
-        </Button>
+        <div className="flex shrink-0 items-center gap-0.5">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            title={
+              activeSkillsCount > 0
+                ? `Global Skills (${activeSkillsCount} active)`
+                : 'Global & Workspace Skills'
+            }
+            onClick={onOpenSkills}
+            className={cn('relative', activeSkillsCount > 0 && 'text-amber-300')}
+          >
+            <Sparkles className="size-4" />
+            {activeSkillsCount > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full bg-amber-500 font-mono text-[9px] font-bold text-black">
+                {activeSkillsCount}
+              </span>
+            )}
+          </Button>
+          <Button variant="ghost" size="icon-sm" title="Settings" onClick={onOpenSettings}>
+            <Settings className="size-4" />
+          </Button>
+        </div>
       </div>
     </aside>
   );
@@ -511,7 +536,12 @@ function ThreadRow({
   asDiv?: boolean;
 }) {
   const needsApproval = Boolean(session.pending_approval);
-  const isWorking = working !== undefined ? working : session.status === 'running';
+  const isWorking =
+    working !== undefined
+      ? working
+      : session.is_working !== undefined
+        ? session.is_working
+        : session.status === 'running';
   const statusLabel = needsApproval
     ? 'Approval needed'
     : isWorking

@@ -28,6 +28,7 @@ import { Button } from './components/ui/button';
 import { Dialog } from './components/ui/dialog';
 import { Input, Separator } from './components/ui/input';
 import { usePrefs } from './lib/prefs';
+import { useAppLifecycle } from './hooks/useAppLifecycle';
 import { cn } from './lib/utils';
 import { AcpAccountModal } from './features/AcpAccountModal';
 import { AcpChatPanel } from './features/AcpChatPanel';
@@ -37,6 +38,7 @@ import { FileViewer } from './features/FileViewer';
 import { InspectorPanel } from './features/InspectorPanel';
 import { NewThreadComposer } from './features/NewThreadComposer';
 import { SettingsDialog } from './features/SettingsDialog';
+import { SkillsModal } from './features/SkillsModal';
 import { SubagentModal } from './features/SubagentModal';
 import { TerminalPanel } from './features/TerminalPanel';
 import { ThreadSidebar } from './features/ThreadSidebar';
@@ -46,6 +48,8 @@ import type {
   CreateSubagentRequest,
   Session,
   SessionStatus,
+  Skill,
+  SkillTemplate,
   Workspace,
 } from './types/api';
 
@@ -55,7 +59,18 @@ function isAcpSession(session: Session): boolean {
   return /\bacp\b/.test(session.agent_command);
 }
 
+function isSessionWorking(session: Session, workingSessionIds: Record<string, boolean>): boolean {
+  if (workingSessionIds[session.id] !== undefined) {
+    return workingSessionIds[session.id];
+  }
+  if (session.is_working !== undefined) {
+    return session.is_working;
+  }
+  return session.status === 'running';
+}
+
 export function App() {
+  useAppLifecycle();
   const { prefs, update: updatePrefs, toggleId } = usePrefs();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
@@ -164,6 +179,8 @@ export function App() {
     };
   }, []);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const selectedSessionIdRef = useRef<string | null>(null);
+  selectedSessionIdRef.current = selectedSessionId;
   const [activeTab, setActiveTab] = useState<ActiveTab>('main');
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [inspectorRefreshTick, setInspectorRefreshTick] = useState(0);
@@ -176,8 +193,6 @@ export function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerShellId, setDrawerShellId] = useState<string | null>(null);
   const [creatingPR, setCreatingPR] = useState(false);
-  const [initGitPrompt, setInitGitPrompt] = useState<{ name: string; repoPath: string } | null>(null);
-  const [initGitBusy, setInitGitBusy] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [subagentParent, setSubagentParent] = useState<Session | null>(null);
   const [reportingToParent, setReportingToParent] = useState(false);
@@ -193,6 +208,11 @@ export function App() {
   const [acpModes, setAcpModes] = useState<ACPOption[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showSkillsModal, setShowSkillsModal] = useState(false);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [skillTemplates, setSkillTemplates] = useState<SkillTemplate[]>([]);
+  const [skillsDir, setSkillsDir] = useState('');
+  const [skillsLoading, setSkillsLoading] = useState(false);
   const [bootReady, setBootReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
@@ -210,10 +230,36 @@ export function App() {
     }
   }, []);
 
+  const handleWorkingChange = useCallback((sessionId: string, working: boolean) => {
+    setWorkingSessionIds((prev) =>
+      prev[sessionId] === working ? prev : { ...prev, [sessionId]: working },
+    );
+    setSessions((prev) =>
+      prev.map((s) =>
+        s.id === sessionId && s.is_working !== working ? { ...s, is_working: working } : s,
+      ),
+    );
+  }, []);
+
   const loadAllSessions = useCallback(async () => {
     try {
       const list = await api.listSessions();
       setSessions(list);
+      // Clear stale local working overrides for background sessions so the
+      // server's live is_working flag remains the source of truth.
+      setWorkingSessionIds((prev) => {
+        const activeId = selectedSessionIdRef.current;
+        let changed = false;
+        const next: Record<string, boolean> = {};
+        for (const [id, val] of Object.entries(prev)) {
+          if (id === activeId) {
+            next[id] = val;
+          } else {
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load threads');
     }
@@ -259,7 +305,7 @@ export function App() {
       (sum, s) => sum + (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)),
       0,
     );
-    const runningCount = sessions.filter((s) => s.status === 'running').length;
+    const runningCount = sessions.filter((s) => isSessionWorking(s, workingSessionIds)).length;
     document.title =
       approvalCount > 0
         ? `(!${approvalCount} approval) LiteCode`
@@ -294,7 +340,7 @@ export function App() {
     }
     prevStatusesRef.current = next;
     prevApprovalsRef.current = nextApprovals;
-  }, [sessions, notifyDone, notifyApprovalForSession]);
+  }, [sessions, workingSessionIds, notifyDone, notifyApprovalForSession]);
 
   useEffect(() => {
     if (
@@ -316,45 +362,35 @@ export function App() {
   const activeWorkspaceId = selectedSession?.workspace_id ?? selectedWorkspaceId;
   const selectedWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
 
-  async function handleCreateWorkspace(name: string, repoPath: string) {
+  const loadSkills = useCallback(async () => {
+    setSkillsLoading(true);
     try {
-      const ws = await api.createWorkspace({ name, repo_path: repoPath });
-      setWorkspaces((prev) => [ws, ...prev]);
-      setSelectedWorkspaceId(ws.id);
-      setRepoError(null);
-      setError(null);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (/not a git repository/i.test(msg)) {
-        setInitGitPrompt({ name, repoPath });
-        return;
-      }
-      throw err;
-    }
-  }
-
-  async function confirmInitGit() {
-    if (!initGitPrompt || initGitBusy) return;
-    setInitGitBusy(true);
-    try {
-      const ws = await api.createWorkspace({
-        name: initGitPrompt.name,
-        repo_path: initGitPrompt.repoPath,
-        init_git: true,
+      const res = await api.listSkills({
+        sessionId: selectedSessionId ?? undefined,
+        workspaceId: selectedSessionId ? undefined : (activeWorkspaceId ?? undefined),
       });
-      setWorkspaces((prev) => [ws, ...prev]);
-      setSelectedWorkspaceId(ws.id);
-      setInitGitPrompt(null);
-      setRepoError(null);
-      setError(null);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to initialize Git repository';
-      setError(msg);
-      setRepoError(msg);
-      setInitGitPrompt(null);
+      setSkills(res.skills ?? []);
+      setSkillTemplates(res.templates ?? []);
+      setSkillsDir(res.global_dir ?? '');
+    } catch {
+      // ignore transient skill scan errors
     } finally {
-      setInitGitBusy(false);
+      setSkillsLoading(false);
     }
+  }, [selectedSessionId, activeWorkspaceId]);
+
+  useEffect(() => {
+    void loadSkills();
+  }, [loadSkills]);
+
+  const activeSkillsCount = skills.filter((s) => s.enabled).length;
+
+  async function handleCreateWorkspace(name: string, repoPath: string) {
+    const ws = await api.createWorkspace({ name, repo_path: repoPath });
+    setWorkspaces((prev) => [ws, ...prev]);
+    setSelectedWorkspaceId(ws.id);
+    setRepoError(null);
+    setError(null);
   }
 
   async function handleDeleteWorkspace(id: string) {
@@ -600,6 +636,11 @@ export function App() {
           onDeleteSession={handleDeleteSession}
           onOpenAddRepo={handleOpenAddRepo}
           onOpenAccount={() => setShowAccountModal(true)}
+          onOpenSkills={() => {
+            setShowSkillsModal(true);
+            void loadSkills();
+          }}
+          activeSkillsCount={activeSkillsCount}
           onOpenSettings={() => setShowSettings(true)}
           onCollapse={() => setSidebarOpen(false)}
         />
@@ -646,7 +687,7 @@ export function App() {
                 {selectedWorkspace.name}
               </Badge>
             )}
-            {selectedSession && (
+            {selectedSession && selectedWorkspace?.is_git_repo !== false && (
               <Badge variant="outline" className="hidden font-mono md:inline-flex">
                 <GitBranch />
                 {selectedSession.branch_name}
@@ -695,18 +736,22 @@ export function App() {
                     </span>
                   )}
                 </Button>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  disabled={creatingPR}
-                  onClick={() => void handleCreatePR()}
-                  title="Commit, push & open a GitHub PR"
-                  className="hidden xl:inline-flex"
-                >
-                  <GitPullRequestArrow className="size-3.5" />
-                  {creatingPR ? 'Creating…' : 'Create PR'}
-                </Button>
-                <Separator vertical className="mx-1 hidden xl:block" />
+                {selectedWorkspace?.is_git_repo !== false && (
+                  <>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={creatingPR}
+                      onClick={() => void handleCreatePR()}
+                      title="Commit, push & open a GitHub PR"
+                      className="hidden xl:inline-flex"
+                    >
+                      <GitPullRequestArrow className="size-3.5" />
+                      {creatingPR ? 'Creating…' : 'Create PR'}
+                    </Button>
+                    <Separator vertical className="mx-1 hidden xl:block" />
+                  </>
+                )}
                 {isAcpSession(selectedSession) && (
                   <Button
                     variant="ghost"
@@ -719,16 +764,18 @@ export function App() {
                     <SquareTerminal className="size-4" />
                   </Button>
                 )}
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  title={activeTab === 'diff' ? 'Back to thread' : 'Review diff & merge'}
-                  aria-pressed={activeTab === 'diff'}
-                  onClick={() => setActiveTab((t) => (t === 'diff' ? 'main' : 'diff'))}
-                  className={cn(activeTab === 'diff' && 'bg-accent text-foreground')}
-                >
-                  <FileDiff className="size-4" />
-                </Button>
+                {selectedWorkspace?.is_git_repo !== false && (
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    title={activeTab === 'diff' ? 'Back to thread' : 'Review diff & merge'}
+                    aria-pressed={activeTab === 'diff'}
+                    onClick={() => setActiveTab((t) => (t === 'diff' ? 'main' : 'diff'))}
+                    className={cn(activeTab === 'diff' && 'bg-accent text-foreground')}
+                  >
+                    <FileDiff className="size-4" />
+                  </Button>
+                )}
               </>
             )}
             <Button
@@ -800,13 +847,7 @@ export function App() {
                   workspacePath={selectedWorkspace?.repo_path}
                   defaultCleanup={prefs.autoPrune}
                   defaultPermissionMode={prefs.defaultPermissionMode}
-                  onWorkingChange={(working) =>
-                    setWorkingSessionIds((prev) =>
-                      prev[selectedSession.id] === working
-                        ? prev
-                        : { ...prev, [selectedSession.id]: working },
-                    )
-                  }
+                  onWorkingChange={(working) => handleWorkingChange(selectedSession.id, working)}
                   onTurnDone={(durationSec) => {
                     setInspectorRefreshTick((t) => t + 1);
                     void loadAllSessions();
@@ -853,6 +894,11 @@ export function App() {
                 <AcpChatPanel
                   session={selectedSession}
                   acpModels={acpModels}
+                  skills={skills}
+                  onOpenSkills={() => {
+                    setShowSkillsModal(true);
+                    void loadSkills();
+                  }}
                   workspacePath={selectedWorkspace?.repo_path}
                   defaultPermissionMode={prefs.defaultPermissionMode}
                   onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
@@ -861,13 +907,7 @@ export function App() {
                     setBrowserExpanded(false);
                     setSelectedFilePath(path);
                   }}
-                  onWorkingChange={(working) =>
-                    setWorkingSessionIds((prev) =>
-                      prev[selectedSession.id] === working
-                        ? prev
-                        : { ...prev, [selectedSession.id]: working },
-                    )
-                  }
+                  onWorkingChange={(working) => handleWorkingChange(selectedSession.id, working)}
                   onTurnDone={(durationSec) => {
                     setInspectorRefreshTick((t) => t + 1);
                     void loadAllSessions();
@@ -950,6 +990,11 @@ export function App() {
                 selectedWorkspace={selectedWorkspace}
                 acpModels={acpModels}
                 acpModes={acpModes}
+                skills={skills}
+                onOpenSkills={() => {
+                  setShowSkillsModal(true);
+                  void loadSkills();
+                }}
                 defaultModelId={prefs.defaultModelId}
                 defaultBaseBranch={prefs.defaultBaseBranch}
                 defaultPermissionMode={prefs.defaultPermissionMode}
@@ -1065,6 +1110,8 @@ export function App() {
         <SettingsDialog
           acpStatus={acpStatus}
           acpModels={acpModels}
+          skills={skills}
+          skillsDir={skillsDir}
           prefs={prefs}
           onUpdatePrefs={updatePrefs}
           onClose={() => setShowSettings(false)}
@@ -1072,36 +1119,27 @@ export function App() {
             setShowSettings(false);
             setShowAccountModal(true);
           }}
+          onOpenSkills={() => {
+            setShowSettings(false);
+            setShowSkillsModal(true);
+            void loadSkills();
+          }}
         />
       )}
-      {initGitPrompt && (
-        <Dialog
-          title="Initialize Git repository?"
-          description="This folder is not a Git repository yet. LiteCode needs Git to create isolated worktrees."
-          onClose={() => !initGitBusy && setInitGitPrompt(null)}
-          className="max-w-md"
-        >
-          <div className="space-y-4 p-5 text-xs">
-            <div className="rounded-md border border-border bg-muted/40 px-3 py-2 font-mono text-[11.5px] break-all text-foreground">
-              {initGitPrompt.repoPath}
-            </div>
-            <p className="text-muted-foreground">
-              Runs <code className="font-mono text-foreground">git init</code> and creates an empty initial commit without staging your files.
-            </p>
-            <div className="flex justify-end gap-2 pt-1">
-              <Button variant="outline" size="sm" disabled={initGitBusy} onClick={() => setInitGitPrompt(null)}>
-                Cancel
-              </Button>
-              <Button size="sm" disabled={initGitBusy} onClick={() => void confirmInitGit()}>
-                {initGitBusy ? 'Initializing…' : 'Initialize Git'}
-              </Button>
-            </div>
-          </div>
-        </Dialog>
+      {showSkillsModal && (
+        <SkillsModal
+          skills={skills}
+          templates={skillTemplates}
+          globalDir={skillsDir}
+          loading={skillsLoading}
+          onRefresh={loadSkills}
+          onClose={() => setShowSkillsModal(false)}
+        />
       )}
       {subagentParent && (
         <SubagentModal
           parentSession={subagentParent}
+          isGitRepo={workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false}
           acpModels={acpModels}
           acpModes={acpModes}
           defaultModelId={prefs.defaultModelId}

@@ -169,6 +169,11 @@ func (s *Server) buildBtwPrompt(ctx context.Context, sess db.Session, history []
 		}
 	}
 
+	if skillPrefix, _ := s.buildSkillContextPrefix(ctx, sess.WorktreePath, question, nil, false); skillPrefix != "" {
+		b.WriteString("\n")
+		b.WriteString(skillPrefix)
+	}
+
 	b.WriteString("\nUser's /btw question:\n")
 	b.WriteString(question)
 	return b.String()

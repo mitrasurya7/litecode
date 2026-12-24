@@ -6,13 +6,15 @@ import { ModelPickerPopover, type PickerModel } from '../components/ModelPickerP
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { Button } from '../components/ui/button';
 import { cn, usePopover } from '../lib/utils';
-import type { ACPOption, PermissionMode, UploadedAttachment, Workspace } from '../types/api';
+import type { ACPOption, PermissionMode, Skill, UploadedAttachment, Workspace } from '../types/api';
 
 interface NewThreadComposerProps {
   workspaces: Workspace[];
   selectedWorkspace: Workspace | null;
   acpModels: ACPOption[];
   acpModes: ACPOption[];
+  skills?: Skill[];
+  onOpenSkills?: () => void;
   defaultModelId?: string;
   defaultBaseBranch?: string;
   defaultPermissionMode?: PermissionMode;
@@ -53,6 +55,8 @@ export function NewThreadComposer({
   selectedWorkspace,
   acpModels,
   acpModes,
+  skills = [],
+  onOpenSkills,
   defaultModelId = '',
   defaultBaseBranch = 'HEAD',
   defaultPermissionMode = 'approval-required',
@@ -72,8 +76,16 @@ export function NewThreadComposer({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const isGitRepo = selectedWorkspace?.is_git_repo !== false;
+
   useEffect(() => {
-    if (!selectedWorkspace) {
+    if (!isGitRepo && useWorktree) {
+      setUseWorktree(false);
+    }
+  }, [isGitRepo, useWorktree]);
+
+  useEffect(() => {
+    if (!selectedWorkspace || !isGitRepo) {
       setBranches(['HEAD']);
       return;
     }
@@ -89,7 +101,7 @@ export function NewThreadComposer({
     return () => {
       cancelled = true;
     };
-  }, [selectedWorkspace?.id]);
+  }, [selectedWorkspace?.id, isGitRepo]);
 
   const pickerModels = useMemo<PickerModel[]>(() => {
     if (acpModels.length === 0) return FALLBACK_MODELS;
@@ -161,7 +173,7 @@ export function NewThreadComposer({
         modelToSend,
         modeToSend,
         permissionMode,
-        useWorktree,
+        isGitRepo ? useWorktree : false,
       );
       setPrompt('');
       setAttachments([]);
@@ -177,12 +189,16 @@ export function NewThreadComposer({
       <div className="w-full max-w-[680px]">
         <div className="mb-6">
           <h2 className="text-xl font-semibold tracking-tight">
-            {selectedWorkspace ? `New thread in ${selectedWorkspace.name}` : 'Add a repository to begin'}
+            {selectedWorkspace ? `New thread in ${selectedWorkspace.name}` : 'Add a folder to begin'}
           </h2>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            {selectedWorkspace
-              ? 'Every thread runs on its own branch inside an isolated git worktree.'
-              : 'LiteCode runs agents inside git worktrees of a local repository.'}
+            {!selectedWorkspace
+              ? 'Add any local folder or Git repository to start coding with agents.'
+              : !isGitRepo
+                ? 'Runs directly in this local folder (Git is not required).'
+                : useWorktree
+                  ? 'This thread will run on its own branch inside an isolated git worktree.'
+                  : 'Runs directly in your local folder, or toggle Isolated worktree to branch off.'}
           </p>
         </div>
 
@@ -197,6 +213,8 @@ export function NewThreadComposer({
               value={prompt}
               onChange={setPrompt}
               onSubmit={() => void submit()}
+              skills={skills}
+              onOpenSkills={onOpenSkills}
               attachments={attachments}
               onAttachmentsChange={setAttachments}
               submitting={submitting}
@@ -222,19 +240,26 @@ export function NewThreadComposer({
               <Button
                 variant="ghost"
                 size="xs"
-                onClick={() => setUseWorktree((v) => !v)}
+                disabled={!isGitRepo}
+                onClick={() => isGitRepo && setUseWorktree((v) => !v)}
                 title={
-                  useWorktree
-                    ? 'Runs in an isolated git worktree on a new branch (click to switch to Local)'
-                    : 'Runs directly in the main project folder (click to switch to Isolated worktree)'
+                  !isGitRepo
+                    ? 'Runs directly in this folder (initialize Git to enable isolated worktrees)'
+                    : useWorktree
+                      ? 'Runs in an isolated git worktree on a new branch (click to switch to Local)'
+                      : 'Runs directly in the main project folder (click to switch to Isolated worktree)'
                 }
-                className={cn(useWorktree ? 'bg-accent/60 text-foreground' : 'text-muted-foreground hover:text-foreground')}
+                className={cn(
+                  isGitRepo && useWorktree
+                    ? 'bg-accent/60 text-foreground'
+                    : 'text-muted-foreground hover:text-foreground',
+                )}
               >
-                {useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
-                {useWorktree ? 'Isolated worktree' : 'Local'}
+                {isGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
+                {isGitRepo && useWorktree ? 'Isolated worktree' : 'Local'}
               </Button>
               <div className="ml-auto flex items-center gap-1">
-                {useWorktree && (
+                {isGitRepo && useWorktree && (
                   <BranchSelect
                     branches={branches}
                     value={branches.includes(baseBranch) ? baseBranch : 'HEAD'}

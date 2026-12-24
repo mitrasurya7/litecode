@@ -15,6 +15,7 @@ import type {
 
 interface SubagentModalProps {
   parentSession: Session;
+  isGitRepo?: boolean;
   acpModels: ACPOption[];
   acpModes: ACPOption[];
   defaultModelId?: string;
@@ -67,6 +68,7 @@ function inferInitialModelId(parentCmd: string, defaultModelId: string, pickerMo
 
 export function SubagentModal({
   parentSession,
+  isGitRepo = true,
   acpModels,
   acpModes,
   defaultModelId = '',
@@ -95,7 +97,7 @@ export function SubagentModal({
   );
   const [selectedRightId, setSelectedRightId] = useState('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
-  const [useWorktree, setUseWorktree] = useState(true);
+  const [useWorktree, setUseWorktree] = useState(isGitRepo);
   const [inheritContext, setInheritContext] = useState(true);
   const [switchAfterSpawn, setSwitchAfterSpawn] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -158,7 +160,7 @@ export function SubagentModal({
           model_id: modelToSend,
           mode_id: modeToSend,
           permission_mode: permissionMode,
-          use_worktree: useWorktree,
+          use_worktree: isGitRepo ? useWorktree : false,
           inherit_context: inheritContext,
         },
         switchAfterSpawn,
@@ -246,21 +248,24 @@ export function SubagentModal({
             type="button"
             variant="ghost"
             size="xs"
-            onClick={() => setUseWorktree((v) => !v)}
+            disabled={!isGitRepo}
+            onClick={() => isGitRepo && setUseWorktree((v) => !v)}
             title={
-              useWorktree
-                ? 'Creates a dedicated git worktree branched from the parent thread'
-                : "Runs directly inside the parent thread's working directory"
+              !isGitRepo
+                ? "Runs directly inside the parent thread's folder (Git required for isolated worktrees)"
+                : useWorktree
+                  ? 'Creates a dedicated git worktree branched from the parent thread'
+                  : "Runs directly inside the parent thread's working directory"
             }
             className={cn(
               'border',
-              useWorktree
+              isGitRepo && useWorktree
                 ? 'border-primary/30 bg-accent/60 text-foreground'
                 : 'border-border text-muted-foreground hover:text-foreground',
             )}
           >
-            {useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
-            {useWorktree ? 'Isolated worktree' : 'Share parent directory'}
+            {isGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
+            {isGitRepo && useWorktree ? 'Isolated worktree' : 'Share parent directory'}
           </Button>
 
           <Button

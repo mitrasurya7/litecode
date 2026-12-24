@@ -1126,6 +1126,10 @@ export function DiffViewer({
         <div className="min-h-0 flex-1 overflow-auto">
           {loading && !data ? (
             <p className="p-4 text-xs text-muted-foreground">Loading diff…</p>
+          ) : data?.is_git_repo === false ? (
+            <p className="p-4 text-xs text-muted-foreground">
+              This folder is not a Git repository. Git diff and merge are only available in Git workspaces.
+            </p>
           ) : files.length === 0 && untracked.length === 0 ? (
             <p className="p-4 text-xs text-muted-foreground">
               No uncommitted changes in this worktree.
