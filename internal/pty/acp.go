@@ -132,8 +132,55 @@ func DefaultACPHome() string {
 	return filepath.Join(home, ".litecode", "acp-home")
 }
 
+// defaultBrowserBin resolves the user's preferred desktop browser binary so
+// xdg-open inside an isolated HOME/XDG_CONFIG_HOME still opens the existing
+// browser instead of falling back to Firefox.
+func defaultBrowserBin(origHome string) string {
+	if origHome == "" {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(origHome, ".config", "mimeapps.list"),
+		filepath.Join(origHome, ".local", "share", "applications", "mimeapps.list"),
+	}
+	desktopMap := map[string]string{
+		"google-chrome.desktop":          "google-chrome",
+		"google-chrome-stable.desktop":   "google-chrome-stable",
+		"chromium.desktop":               "chromium",
+		"chromium-browser.desktop":       "chromium-browser",
+		"brave-browser.desktop":          "brave-browser",
+		"microsoft-edge.desktop":         "microsoft-edge",
+		"vivaldi-stable.desktop":         "vivaldi",
+		"firefox.desktop":                "firefox",
+	}
+	for _, path := range candidates {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "x-scheme-handler/https=") &&
+				!strings.HasPrefix(line, "x-scheme-handler/http=") {
+				continue
+			}
+			_, val, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			first := strings.TrimSpace(strings.Split(val, ";")[0])
+			if bin, mapped := desktopMap[first]; mapped {
+				if p, err := exec.LookPath(bin); err == nil {
+					return p
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // ACPEnv returns a child process environment scoped to acpHome while preserving
-// the user's global git config if present.
+// the user's global git config and default browser if present.
 func ACPEnv(acpHome string) []string {
 	origHome, _ := os.UserHomeDir()
 	gitConfigGlobal := ""
@@ -144,13 +191,17 @@ func ACPEnv(acpHome string) []string {
 		}
 	}
 
-	env := make([]string, 0, len(os.Environ())+4)
+	hasBrowser := false
+	env := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOME=") ||
 			strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
 			strings.HasPrefix(kv, "XDG_DATA_HOME=") ||
 			strings.HasPrefix(kv, "GIT_CONFIG_GLOBAL=") {
 			continue
+		}
+		if strings.HasPrefix(kv, "BROWSER=") {
+			hasBrowser = true
 		}
 		env = append(env, kv)
 	}
@@ -161,6 +212,11 @@ func ACPEnv(acpHome string) []string {
 	)
 	if gitConfigGlobal != "" {
 		env = append(env, "GIT_CONFIG_GLOBAL="+gitConfigGlobal)
+	}
+	if !hasBrowser {
+		if browser := defaultBrowserBin(origHome); browser != "" {
+			env = append(env, "BROWSER="+browser)
+		}
 	}
 	return env
 }

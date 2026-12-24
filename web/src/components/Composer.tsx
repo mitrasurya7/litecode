@@ -258,26 +258,35 @@ export function Composer({
   }
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    if (!onAttachmentsChange) return;
     const items = e.clipboardData?.items;
     if (!items) return;
     const images: File[] = [];
+    const others: File[] = [];
     for (const item of Array.from(items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          const ext = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
-          const named =
-            file.name && file.name !== 'image.png'
-              ? file
-              : new File([file], `pasted-${Date.now()}.${ext}`, { type: file.type });
-          images.push(named);
-        }
+      if (item.kind !== 'file') continue;
+      const file = item.getAsFile();
+      if (!file) continue;
+      if (item.type.startsWith('image/') && onAttachmentsChange) {
+        const ext = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+        const named =
+          file.name && file.name !== 'image.png'
+            ? file
+            : new File([file], `pasted-${Date.now()}.${ext}`, { type: file.type });
+        images.push(named);
+      } else {
+        others.push(file);
       }
     }
-    if (images.length > 0) {
+    if (images.length > 0 || others.length > 0) {
       e.preventDefault();
-      void uploadImageFiles(images);
+      if (images.length > 0) {
+        void uploadImageFiles(images);
+      }
+      if (others.length > 0) {
+        const refs = others.map((f) => `@${f.name}`).join(' ');
+        const sep = value.length > 0 && !/\s$/.test(value) ? ' ' : '';
+        onChange(`${value}${sep}${refs} `);
+      }
     }
   }
 

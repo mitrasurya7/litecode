@@ -43,6 +43,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
   } | null>(status?.login_running ? { provider: 'agy', sessionId: 'acp-login', loginCmd: 'agy acp --login' } : null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmLogoutId, setConfirmLogoutId] = useState<string | null>(null);
+  const [loginInput, setLoginInput] = useState('');
   const [error, setError] = useState<string | null>(null);
   const termContainerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -225,11 +226,11 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
   return (
     <Dialog
       title="Agent accounts"
-      description="Isolated sign-in scopes per provider, kept separate from your global CLI configs."
+      description="Manage sign-in scopes for each agent CLI."
       onClose={onClose}
-      className="max-w-[640px]"
+      className="flex max-h-[85vh] max-w-[600px] flex-col"
     >
-      <div className="space-y-3 p-5 text-xs">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
         {error && (
           <div className="rounded-md border border-destructive/20 bg-destructive/10 px-3 py-2 text-destructive">
             {error}
@@ -239,10 +240,35 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
         {activeLogin && (
           <div className="overflow-hidden rounded-lg border border-border bg-[#0a0a0a]">
             <div className="flex items-center justify-between border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-              <span className="font-mono">{activeLogin.loginCmd} (isolated)</span>
-              <span>{state}</span>
+              <span className="truncate font-mono">
+                {activeLogin.loginCmd}{' '}
+                <span className="text-muted-foreground/70">
+                  ({activeLogin.provider === 'omp' ? 'global ~/.omp' : 'isolated'})
+                </span>
+              </span>
+              <span className="shrink-0 pl-2">{state}</span>
             </div>
-            <div ref={termContainerRef} className="h-64 p-2" />
+            <div ref={termContainerRef} className="h-48 p-2" />
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = loginInput.trim();
+                if (!trimmed) return;
+                sendInput(trimmed + '\r');
+                setLoginInput('');
+              }}
+              className="flex items-center gap-2 border-t border-border bg-card/60 px-2.5 py-2"
+            >
+              <input
+                value={loginInput}
+                onChange={(e) => setLoginInput(e.target.value)}
+                placeholder="Paste authorization code or redirect URL…"
+                className="min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-muted-foreground focus:border-ring"
+              />
+              <Button type="submit" size="xs" disabled={!loginInput.trim() || state !== 'open'}>
+                Send
+              </Button>
+            </form>
           </div>
         )}
 
@@ -252,109 +278,107 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
             Loading providers…
           </div>
         ) : (
-          <div className="space-y-2.5">
+          <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card/40">
             {accounts.map((acc) => {
               const busy = busyId === acc.id;
               const confirmingLogout = confirmLogoutId === acc.id;
               const isLoggingIn = activeLogin?.provider === acc.id;
+              const isGlobal = acc.id === 'omp';
 
               return (
                 <div
                   key={acc.id}
-                  className="rounded-lg border border-border bg-card/40 px-3.5 py-3"
+                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-2.5">
-                      <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40">
-                        <ProviderMark mark={FALLBACK_MARKS[acc.id]} />
-                      </span>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[12.5px] font-medium text-foreground">{acc.name}</span>
-                          <span className="font-mono text-[10.5px] text-muted-foreground">
-                            {acc.global_config}
-                          </span>
-                        </div>
-                        <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                          {acc.scope_dir}
-                        </div>
+                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40">
+                      <ProviderMark mark={FALLBACK_MARKS[acc.id]} />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-[12.5px] font-medium text-foreground">
+                          {acc.name}
+                        </span>
+                        <Badge
+                          variant={
+                            !acc.installed ? 'outline' : acc.authenticated ? 'success' : 'warning'
+                          }
+                          className="shrink-0 px-1.5 py-0 text-[10px]"
+                        >
+                          {!acc.installed
+                            ? 'Not installed'
+                            : acc.authenticated
+                              ? 'Signed in'
+                              : 'Not signed in'}
+                        </Badge>
+                      </div>
+                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground">
+                        {!acc.installed
+                          ? `${acc.command} not found on PATH`
+                          : isGlobal
+                            ? `Uses global ${acc.global_config}`
+                            : acc.scope_dir}
                       </div>
                     </div>
-                    <Badge
-                      variant={
-                        !acc.installed ? 'outline' : acc.authenticated ? 'success' : 'warning'
-                      }
-                      className="shrink-0"
-                    >
-                      {!acc.installed
-                        ? 'Not installed'
-                        : acc.authenticated
-                          ? 'Signed in'
-                          : 'Not signed in'}
-                    </Badge>
                   </div>
 
-                  <div className="mt-2.5 flex flex-wrap items-center gap-2 pl-8">
-                    {!acc.installed ? (
-                      <span className="text-[11px] text-muted-foreground">
-                        <code className="font-mono">{acc.command}</code> CLI was not found on PATH.
-                      </span>
-                    ) : confirmingLogout ? (
-                      <>
-                        <Button
-                          size="sm"
-                          variant="destructive"
-                          disabled={busy}
-                          onClick={() => void handleLogout(acc)}
-                        >
-                          {busy ? (
-                            <Loader2 className="size-3.5 animate-spin" />
-                          ) : (
-                            <LogOut className="size-3.5" />
-                          )}
-                          Confirm reset
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={busy}
-                          onClick={() => setConfirmLogoutId(null)}
-                        >
-                          Cancel
-                        </Button>
-                      </>
-                    ) : (
-                      <>
-                        <Button
-                          size="sm"
-                          variant={acc.authenticated ? 'outline' : 'default'}
-                          disabled={busy || isLoggingIn}
-                          onClick={() => void handleLogin(acc)}
-                        >
-                          {busy || isLoggingIn ? (
-                            <Loader2 className="size-3.5 animate-spin" />
-                          ) : (
-                            <LogIn className="size-3.5" />
-                          )}
-                          {acc.authenticated
-                            ? `Re-authenticate with ${acc.login_label}`
-                            : `Sign in with ${acc.login_label}`}
-                        </Button>
-                        {acc.authenticated && (
+                  {acc.installed && (
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {confirmingLogout ? (
+                        <>
                           <Button
-                            size="sm"
-                            variant="ghost"
-                            className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                            size="xs"
+                            variant="destructive"
                             disabled={busy}
-                            onClick={() => setConfirmLogoutId(acc.id)}
+                            onClick={() => void handleLogout(acc)}
                           >
-                            <LogOut className="size-3.5" />
-                            Sign out
+                            {busy ? (
+                              <Loader2 className="size-3 animate-spin" />
+                            ) : (
+                              <LogOut className="size-3" />
+                            )}
+                            Confirm
                           </Button>
-                        )}
-                      </>
-                    )}
-                  </div>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={busy}
+                            onClick={() => setConfirmLogoutId(null)}
+                          >
+                            Cancel
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="xs"
+                            variant={acc.authenticated ? 'outline' : 'default'}
+                            disabled={busy || isLoggingIn}
+                            onClick={() => void handleLogin(acc)}
+                          >
+                            {busy || isLoggingIn ? (
+                              <Loader2 className="size-3 animate-spin" />
+                            ) : (
+                              <LogIn className="size-3" />
+                            )}
+                            {acc.authenticated ? 'Re-auth' : 'Sign in'}
+                          </Button>
+                          {acc.authenticated && !isGlobal && (
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              disabled={busy}
+                              title="Sign out"
+                              onClick={() => setConfirmLogoutId(acc.id)}
+                            >
+                              <LogOut className="size-3" />
+                            </Button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })}
