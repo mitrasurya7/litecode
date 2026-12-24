@@ -1,0 +1,351 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Check, ChevronDown, Folder, FolderPlus, GitBranch, Split } from 'lucide-react';
+import { api } from '../api';
+import { Composer, formatPromptWithAttachments } from '../components/Composer';
+import { ModelPickerPopover, type PickerModel } from '../components/ModelPickerPopover';
+import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
+import { Button } from '../components/ui/button';
+import { cn, usePopover } from '../lib/utils';
+import type { ACPOption, PermissionMode, UploadedAttachment, Workspace } from '../types/api';
+
+interface NewThreadComposerProps {
+  workspaces: Workspace[];
+  selectedWorkspace: Workspace | null;
+  acpModels: ACPOption[];
+  acpModes: ACPOption[];
+  defaultModelId?: string;
+  defaultBaseBranch?: string;
+  defaultPermissionMode?: PermissionMode;
+  onPermissionModeChange?: (mode: PermissionMode) => void;
+  onSelectWorkspace: (id: string) => void;
+  onLaunch: (
+    workspaceId: string,
+    prompt: string,
+    agentCommand: string,
+    modelId?: string,
+    modeId?: string,
+    permissionMode?: PermissionMode,
+  ) => Promise<void>;
+  onOpenAddRepo: () => void;
+}
+
+const OMP_ACP_MODEL: PickerModel = {
+  id: 'omp-acp',
+  name: 'OMP ACP',
+  provider: 'acp',
+  description: 'Oh My Pi native ACP chat',
+};
+
+const TERMINAL_MODELS: PickerModel[] = [
+  { id: 'agy-tui', name: 'agy Terminal', provider: 'terminal', description: 'Interactive CLI' },
+  { id: 'shell', name: 'Shell (sh)', provider: 'terminal', description: 'Isolated worktree shell' },
+];
+
+const FALLBACK_MODELS: PickerModel[] = [
+  { id: 'agy-acp', name: 'agy ACP', provider: 'acp', description: 'Native Google ACP chat' },
+  OMP_ACP_MODEL,
+  ...TERMINAL_MODELS,
+];
+
+export function NewThreadComposer({
+  workspaces,
+  selectedWorkspace,
+  acpModels,
+  acpModes,
+  defaultModelId = '',
+  defaultBaseBranch = 'HEAD',
+  defaultPermissionMode = 'approval-required',
+  onPermissionModeChange,
+  onSelectWorkspace,
+  onLaunch,
+  onOpenAddRepo,
+}: NewThreadComposerProps) {
+  const [prompt, setPrompt] = useState('');
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [selectedModelId, setSelectedModelId] = useState<string>(defaultModelId);
+  const [selectedRightId, setSelectedRightId] = useState<string>('');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
+  const [branches, setBranches] = useState<string[]>(['HEAD']);
+  const [baseBranch, setBaseBranch] = useState<string>(defaultBaseBranch);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedWorkspace) {
+      setBranches(['HEAD']);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .listBranches(selectedWorkspace.id)
+      .then((res) => {
+        if (!cancelled && res.branches?.length) setBranches(res.branches);
+      })
+      .catch(() => {
+        if (!cancelled) setBranches(['HEAD']);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedWorkspace?.id]);
+
+  const pickerModels = useMemo<PickerModel[]>(() => {
+    if (acpModels.length === 0) return FALLBACK_MODELS;
+    return [
+      ...acpModels.map((m) => ({ id: m.id, name: m.name, provider: 'acp' as const, description: m.description })),
+      OMP_ACP_MODEL,
+      ...TERMINAL_MODELS,
+    ];
+  }, [acpModels]);
+
+  const activeModelId =
+    selectedModelId && pickerModels.some((m) => m.id === selectedModelId)
+      ? selectedModelId
+      : (pickerModels[0]?.id ?? 'agy-acp');
+
+  const isTerminalChoice =
+    activeModelId === 'agy-tui' ||
+    activeModelId === 'shell' ||
+    activeModelId === 'codex' ||
+    activeModelId === 'claude' ||
+    activeModelId === 'opencode';
+
+  const rightOptions = isTerminalChoice || activeModelId === 'omp-acp' ? [] : acpModes;
+  const activeRightId = rightOptions.some((o) => o.id === selectedRightId)
+    ? selectedRightId
+    : (rightOptions[0]?.id ?? '');
+  const sandbox = permissionMode !== 'full-access';
+  const effectiveCommand =
+    activeModelId === 'agy-tui'
+      ? sandbox
+        ? 'agy --sandbox'
+        : 'agy'
+      : activeModelId === 'shell'
+        ? 'sh'
+        : activeModelId === 'omp-acp'
+          ? 'omp --mode=acp'
+          : activeModelId === 'codex' || activeModelId === 'claude' || activeModelId === 'opencode'
+            ? activeModelId
+            : sandbox
+              ? 'agy acp --stdio --sandbox'
+              : 'agy acp --stdio';
+
+  function handlePermissionModeChange(mode: PermissionMode) {
+    setPermissionMode(mode);
+    onPermissionModeChange?.(mode);
+  }
+
+  async function submit() {
+    if (!selectedWorkspace) {
+      onOpenAddRepo();
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      const modelToSend =
+        !isTerminalChoice && activeModelId !== 'agy-acp' && activeModelId !== 'omp-acp'
+          ? activeModelId
+          : undefined;
+      const modeToSend =
+        !isTerminalChoice && activeModelId !== 'omp-acp' && acpModes.length > 0
+          ? activeRightId
+          : undefined;
+      const fullPrompt = formatPromptWithAttachments(prompt, attachments);
+      await onLaunch(selectedWorkspace.id, fullPrompt, effectiveCommand, modelToSend, modeToSend, permissionMode);
+      setPrompt('');
+      setAttachments([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start thread');
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
+      <div className="w-full max-w-[680px]">
+        <div className="mb-6">
+          <h2 className="text-xl font-semibold tracking-tight">
+            {selectedWorkspace ? `New thread in ${selectedWorkspace.name}` : 'Add a repository to begin'}
+          </h2>
+          <p className="mt-1 text-[13px] text-muted-foreground">
+            {selectedWorkspace
+              ? 'Every thread runs on its own branch inside an isolated git worktree.'
+              : 'LiteCode runs agents inside git worktrees of a local repository.'}
+          </p>
+        </div>
+
+        {workspaces.length === 0 ? (
+          <Button variant="outline" onClick={onOpenAddRepo}>
+            <FolderPlus className="size-4" />
+            Add repository
+          </Button>
+        ) : (
+          <>
+            <Composer
+              value={prompt}
+              onChange={setPrompt}
+              onSubmit={() => void submit()}
+              attachments={attachments}
+              onAttachmentsChange={setAttachments}
+              submitting={submitting}
+              rows={3}
+              placeholder="Ask anything, or leave blank to open an interactive session…"
+              toolbar={
+                <ModelPickerPopover
+                  models={pickerModels}
+                  selectedModelId={activeModelId}
+                  onSelectModel={setSelectedModelId}
+                  rightLabel="Mode"
+                  rightOptions={rightOptions}
+                  selectedRightId={activeRightId}
+                  onSelectRight={setSelectedRightId}
+                />
+              }
+            />
+
+            {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
+
+            <div className="mt-2 flex flex-wrap items-center gap-1 text-muted-foreground">
+              <RepoSelect workspaces={workspaces} selected={selectedWorkspace} onSelect={onSelectWorkspace} onAdd={onOpenAddRepo} />
+              <Button variant="ghost" size="xs" title="Every thread runs in an isolated git worktree" className="bg-accent/60 text-foreground">
+                <Split className="size-3.5" />
+                Isolated worktree
+              </Button>
+              <div className="ml-auto flex items-center gap-1">
+                <BranchSelect
+                  branches={branches}
+                  value={branches.includes(baseBranch) ? baseBranch : 'HEAD'}
+                  onChange={setBaseBranch}
+                />
+                <PermissionPickerPopover
+                  value={permissionMode}
+                  onChange={handlePermissionModeChange}
+                />
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function BranchSelect({
+  branches,
+  value,
+  onChange,
+}: {
+  branches: string[];
+  value: string;
+  onChange: (branch: string) => void;
+}) {
+  const { open, setOpen, ref } = usePopover();
+  return (
+    <div ref={ref} className="relative">
+      <Button
+        variant="ghost"
+        size="xs"
+        onClick={() => setOpen((v) => !v)}
+        title="Base branch"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        className="max-w-[160px] text-muted-foreground hover:text-foreground"
+      >
+        <GitBranch className="size-3.5 shrink-0" />
+        <span className="truncate font-mono">{value}</span>
+        <ChevronDown className="size-3 shrink-0 opacity-70" />
+      </Button>
+      {open && (
+        <div
+          role="listbox"
+          aria-label="Base branch"
+          className="absolute right-0 top-full z-50 mt-1 max-h-60 w-52 overflow-y-auto rounded-lg border border-border bg-popover p-1 shadow-lg"
+        >
+          {branches.map((b) => {
+            const active = b === value;
+            return (
+              <button
+                key={b}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onClick={() => {
+                  onChange(b);
+                  setOpen(false);
+                }}
+                className={cn(
+                  'flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left font-mono text-[11px]',
+                  active
+                    ? 'bg-accent text-accent-foreground'
+                    : 'text-popover-foreground hover:bg-accent/60',
+                )}
+              >
+                <span className="truncate">{b}</span>
+                {active && <Check className="size-3.5 shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RepoSelect({
+  workspaces,
+  selected,
+  onSelect,
+  onAdd,
+}: {
+  workspaces: Workspace[];
+  selected: Workspace | null;
+  onSelect: (id: string) => void;
+  onAdd: () => void;
+}) {
+  const { open, setOpen, ref } = usePopover();
+  return (
+    <div ref={ref} className="relative">
+      <Button variant="ghost" size="xs" onClick={() => setOpen((v) => !v)} className="text-foreground/90">
+        <Folder className="size-3.5" />
+        {selected?.name ?? 'Select repository'}
+        <ChevronDown className="size-3 text-muted-foreground" />
+      </Button>
+      {open && (
+        <div className="absolute left-0 top-full z-50 mt-1 w-56 rounded-lg border border-border bg-popover p-1 shadow-lg">
+          {workspaces.map((w) => (
+            <button
+              key={w.id}
+              type="button"
+              title={w.repo_path}
+              onClick={() => {
+                onSelect(w.id);
+                setOpen(false);
+              }}
+              className={cn(
+                'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs',
+                w.id === selected?.id ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
+              )}
+            >
+              <Folder className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">{w.name}</span>
+            </button>
+          ))}
+          <div className="my-1 h-px bg-border" />
+          <button
+            type="button"
+            onClick={() => {
+              setOpen(false);
+              onAdd();
+            }}
+            className="flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+          >
+            <FolderPlus className="size-3.5" />
+            Add repository…
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

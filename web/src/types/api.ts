@@ -1,0 +1,168 @@
+export type SessionStatus = 'running' | 'idle' | 'completed' | 'error';
+
+export type PermissionMode =
+  | 'approval-required'
+  | 'auto-accept-edits'
+  | 'auto'
+  | 'full-access';
+
+export interface Workspace {
+  id: string;
+  name: string;
+  repo_path: string;
+  created_at: string;
+}
+
+export interface Session {
+  id: string;
+  workspace_id: string;
+  title: string;
+  branch_name: string;
+  worktree_path: string;
+  agent_command: string;
+  status: SessionStatus;
+  created_at: string;
+}
+
+export interface CreateWorkspaceRequest {
+  name: string;
+  repo_path: string;
+  init_git?: boolean;
+}
+
+export interface CreateSessionRequest {
+  workspace_id: string;
+  title: string;
+  agent_command: string;
+  prompt?: string;
+  model_id?: string;
+  mode_id?: string;
+  permission_mode?: PermissionMode;
+}
+
+export interface IDEInfo {
+  id: string;
+  name: string;
+  command: string;
+}
+
+export interface SessionDiffResponse {
+  session_id: string;
+  branch_name: string;
+  diff: string;
+  status: string;
+}
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface SessionFilesResponse {
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface SessionFileResponse {
+  path: string;
+  size: number;
+  content: string;
+  binary: boolean;
+  truncated: boolean;
+}
+
+export interface UploadedAttachment {
+  id: string;
+  name: string;
+  filename: string;
+  path: string;
+  size: number;
+  mime_type: string;
+  url: string;
+}
+
+export type WsClientMessage =
+  | { type: 'input'; data: string }
+  | { type: 'resize'; rows: number; cols: number }
+  | { type: 'prompt'; text: string }
+  | { type: 'permission_response'; raw_id: unknown; option_id: string }
+  | { type: 'set_model'; model_id: string }
+  | { type: 'set_mode'; mode_id: string }
+  | { type: 'set_permission_mode'; permission_mode: PermissionMode }
+  | { type: 'cancel' };
+
+export interface ACPPermissionOption {
+  optionId: string;
+  name: string;
+  kind?: string;
+}
+
+export interface ACPOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
+export interface ACPStatus {
+  acp_home: string;
+  installed: boolean;
+  authenticated: boolean;
+  login_running: boolean;
+}
+
+export interface ProviderAccount {
+  id: string;
+  name: string;
+  command: string;
+  global_config: string;
+  scope_dir: string;
+  login_cmd: string;
+  login_label: string;
+  installed: boolean;
+  authenticated: boolean;
+  login_running: boolean;
+}
+
+export interface CustomProvider {
+  id: string;
+  name: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_hint: string;
+  created_at: string;
+}
+
+export interface CreateCustomProviderRequest {
+  name: string;
+  base_url: string;
+  api_key?: string;
+  model?: string;
+}
+
+export interface ACPEvent {
+  type:
+    | 'status'
+    | 'meta'
+    | 'user'
+    | 'assistant_chunk'
+    | 'thought_chunk'
+    | 'tool_call'
+    | 'permission_request'
+    | 'turn_done'
+    | 'error'
+    | 'log';
+  id?: string;
+  text?: string;
+  title?: string;
+  status?: string;
+  options?: ACPPermissionOption[];
+  raw_id?: unknown;
+  models?: ACPOption[];
+  current_model?: string;
+  modes?: ACPOption[];
+  current_mode?: string;
+  current_permission_mode?: PermissionMode;
+}

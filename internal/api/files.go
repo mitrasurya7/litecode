@@ -1,0 +1,492 @@
+package api
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"litecode/internal/db"
+)
+
+const (
+	maxPreviewFileBytes = 512 * 1024
+	maxRawImageBytes    = 10 * 1024 * 1024
+)
+
+var imageContentTypes = map[string]string{
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+	".ico":  "image/x-icon",
+	".svg":  "image/svg+xml",
+}
+
+var errInvalidPath = errors.New("path escapes worktree")
+
+type fileEntry struct {
+	Name  string `json:"name"`
+	Path  string `json:"path"`
+	IsDir bool   `json:"is_dir"`
+	Size  int64  `json:"size"`
+}
+
+type sessionFilesResponse struct {
+	Path    string      `json:"path"`
+	Entries []fileEntry `json:"entries"`
+}
+
+type sessionFileResponse struct {
+	Path      string `json:"path"`
+	Size      int64  `json:"size"`
+	Content   string `json:"content"`
+	Binary    bool   `json:"binary"`
+	Truncated bool   `json:"truncated"`
+}
+
+var skippedNames = map[string]bool{
+	".git":      true,
+	".litecode": true,
+}
+
+func resolveWorktreePath(root, rel string) (absTarget, cleanRel string, err error) {
+	if filepath.IsAbs(rel) {
+		return "", "", errInvalidPath
+	}
+	clean := filepath.Clean(filepath.FromSlash(rel))
+	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", "", errInvalidPath
+	}
+
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", "", err
+	}
+	candidate := filepath.Join(resolvedRoot, clean)
+	resolvedTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", "", err
+	}
+
+	if resolvedTarget != resolvedRoot && !strings.HasPrefix(resolvedTarget, resolvedRoot+string(filepath.Separator)) {
+		return "", "", errInvalidPath
+	}
+	relOut, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil {
+		return "", "", err
+	}
+	if relOut == "." {
+		return resolvedTarget, "", nil
+	}
+	return resolvedTarget, filepath.ToSlash(relOut), nil
+}
+
+func (s *Server) sessionWorktree(w http.ResponseWriter, r *http.Request) (string, bool) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return "", false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return "", false
+	}
+	return sess.WorktreePath, true
+}
+
+func (s *Server) handleSessionFiles(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if rel == "" {
+		rel = "."
+	}
+
+	absDir, cleanRel, err := resolveWorktreePath(root, rel)
+	if errors.Is(err, errInvalidPath) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "directory not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	dirEntries, err := os.ReadDir(absDir)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	entries := make([]fileEntry, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		if skippedNames[name] {
+			continue
+		}
+		var size int64
+		if info, err := de.Info(); err == nil && !de.IsDir() {
+			size = info.Size()
+		}
+		entryPath := name
+		if cleanRel != "" {
+			entryPath = cleanRel + "/" + name
+		}
+		entries = append(entries, fileEntry{
+			Name:  name,
+			Path:  entryPath,
+			IsDir: de.IsDir(),
+			Size:  size,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir != entries[j].IsDir {
+			return entries[i].IsDir
+		}
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+
+	writeJSON(w, http.StatusOK, sessionFilesResponse{
+		Path:    cleanRel,
+		Entries: entries,
+	})
+}
+
+var skippedSearchDirs = map[string]bool{
+	".git":         true,
+	".litecode":    true,
+	"node_modules": true,
+	"dist":         true,
+	"bin":          true,
+	".next":        true,
+	"target":       true,
+}
+
+func (s *Server) handleSessionSearchFiles(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "worktree not found")
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	const maxResults = 25
+
+	var entries []fileEntry
+	_ = filepath.WalkDir(resolvedRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if path != resolvedRoot && skippedSearchDirs[name] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if skippedNames[name] {
+			return nil
+		}
+		rel, err := filepath.Rel(resolvedRoot, path)
+		if err != nil {
+			return nil
+		}
+		slash := filepath.ToSlash(rel)
+		if q != "" && !strings.Contains(strings.ToLower(slash), q) {
+			return nil
+		}
+		var size int64
+		if info, err := d.Info(); err == nil {
+			size = info.Size()
+		}
+		entries = append(entries, fileEntry{
+			Name:  name,
+			Path:  slash,
+			IsDir: false,
+			Size:  size,
+		})
+		if len(entries) >= 200 {
+			return fs.SkipAll
+		}
+		return nil
+	})
+
+	sort.Slice(entries, func(i, j int) bool {
+		if len(entries[i].Path) != len(entries[j].Path) {
+			return len(entries[i].Path) < len(entries[j].Path)
+		}
+		return strings.ToLower(entries[i].Path) < strings.ToLower(entries[j].Path)
+	})
+	if len(entries) > maxResults {
+		entries = entries[:maxResults]
+	}
+	if entries == nil {
+		entries = []fileEntry{}
+	}
+
+	writeJSON(w, http.StatusOK, sessionFilesResponse{Path: "", Entries: entries})
+}
+
+func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if rel == "" || rel == "." {
+		writeError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+
+	absFile, cleanRel, err := resolveWorktreePath(root, rel)
+	if errors.Is(err, errInvalidPath) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	info, err := os.Stat(absFile)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if info.IsDir() {
+		writeError(w, http.StatusBadRequest, "path is a directory")
+		return
+	}
+
+	f, err := os.Open(absFile)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxPreviewFileBytes+1))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	truncated := len(data) > maxPreviewFileBytes
+	if truncated {
+		data = data[:maxPreviewFileBytes]
+	}
+
+	isBinary := bytes.IndexByte(data, 0) >= 0
+	content := ""
+	if !isBinary {
+		content = string(data)
+	}
+
+	writeJSON(w, http.StatusOK, sessionFileResponse{
+		Path:      cleanRel,
+		Size:      info.Size(),
+		Content:   content,
+		Binary:    isBinary,
+		Truncated: truncated,
+	})
+}
+
+func (s *Server) handleSessionFileRaw(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	rel := r.URL.Query().Get("path")
+	if rel == "" || rel == "." {
+		writeError(w, http.StatusBadRequest, "path query parameter is required")
+		return
+	}
+
+	ext := strings.ToLower(filepath.Ext(rel))
+	contentType, allowed := imageContentTypes[ext]
+	if !allowed {
+		writeError(w, http.StatusUnsupportedMediaType, "only image files are supported for raw preview")
+		return
+	}
+
+	absFile, _, err := resolveWorktreePath(root, rel)
+	if errors.Is(err, errInvalidPath) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	info, err := os.Stat(absFile)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if info.IsDir() {
+		writeError(w, http.StatusBadRequest, "path is a directory")
+		return
+	}
+	if info.Size() > maxRawImageBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "image exceeds preview limit")
+		return
+	}
+
+	f, err := os.Open(absFile)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(f, maxRawImageBytes))
+}
+
+var allowedAttachmentExts = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/gif":  ".gif",
+	"image/webp": ".webp",
+}
+
+func (s *Server) attachmentsDir() string {
+	base := ""
+	if s.acpMgr != nil {
+		base = s.acpMgr.Home()
+	}
+	if base == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			base = filepath.Join(home, ".litecode")
+		} else {
+			base = os.TempDir()
+		}
+	}
+	return filepath.Join(base, "attachments")
+}
+
+func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	const maxUploadBytes = maxRawImageBytes
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+1024*1024)
+	if err := r.ParseMultipartForm(maxUploadBytes); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "file field is required")
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxUploadBytes+1))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "read upload: "+err.Error())
+		return
+	}
+	if int64(len(data)) > maxUploadBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "image exceeds size limit")
+		return
+	}
+
+	mimeType := http.DetectContentType(data)
+	ext, ok := allowedAttachmentExts[mimeType]
+	if !ok {
+		writeError(w, http.StatusUnsupportedMediaType, "only PNG, JPEG, GIF, and WebP images are supported")
+		return
+	}
+
+	dir := s.attachmentsDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		writeError(w, http.StatusInternalServerError, "create attachments dir: "+err.Error())
+		return
+	}
+
+	id := newID()
+	filename := id + ext
+	absPath := filepath.Join(dir, filename)
+	if err := os.WriteFile(absPath, data, 0o600); err != nil {
+		writeError(w, http.StatusInternalServerError, "save attachment: "+err.Error())
+		return
+	}
+
+	origName := filepath.Base(header.Filename)
+	if origName == "." || origName == "" {
+		origName = filename
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"id":        id,
+		"name":      origName,
+		"filename":  filename,
+		"path":      absPath,
+		"size":      len(data),
+		"mime_type": mimeType,
+		"url":       "/api/attachments/" + filename,
+	})
+}
+
+func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	if name == "" || name != filepath.Base(name) || strings.Contains(name, "..") {
+		writeError(w, http.StatusBadRequest, "invalid attachment name")
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	contentType, ok := imageContentTypes[ext]
+	if !ok || ext == ".svg" {
+		writeError(w, http.StatusNotFound, "attachment not found")
+		return
+	}
+	absPath := filepath.Join(s.attachmentsDir(), name)
+	f, err := os.Open(absPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "attachment not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data:")
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, io.LimitReader(f, maxRawImageBytes))
+}

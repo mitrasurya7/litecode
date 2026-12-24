@@ -1,0 +1,1111 @@
+package pty
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const maxACPEvents = 500
+
+type ACPPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind,omitempty"`
+}
+
+type ACPOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type ACPEvent struct {
+	Type         string                `json:"type"`
+	ID           string                `json:"id,omitempty"`
+	Text         string                `json:"text,omitempty"`
+	Title        string                `json:"title,omitempty"`
+	Status       string                `json:"status,omitempty"`
+	Options      []ACPPermissionOption `json:"options,omitempty"`
+	RawID        json.RawMessage       `json:"raw_id,omitempty"`
+	Models       []ACPOption           `json:"models,omitempty"`
+	CurrentModel          string                `json:"current_model,omitempty"`
+	Modes                 []ACPOption           `json:"modes,omitempty"`
+	CurrentMode           string                `json:"current_mode,omitempty"`
+	CurrentPermissionMode string                `json:"current_permission_mode,omitempty"`
+}
+
+const (
+	PermissionApprovalRequired = "approval-required"
+	PermissionAutoAcceptEdits  = "auto-accept-edits"
+	PermissionAuto             = "auto"
+	PermissionFullAccess       = "full-access"
+)
+
+func NormalizePermissionMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case PermissionAutoAcceptEdits:
+		return PermissionAutoAcceptEdits
+	case PermissionAuto:
+		return PermissionAuto
+	case PermissionFullAccess:
+		return PermissionFullAccess
+	default:
+		return PermissionApprovalRequired
+	}
+}
+
+type ACPProcess struct {
+	id      string
+	workDir string
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[int64]chan rpcResponse
+
+	sessionID         string
+	usesConfigOptions bool
+	permissionMode    string
+	busy           atomic.Bool
+
+	mu               sync.Mutex
+	events           []ACPEvent
+	pendingAssistant strings.Builder
+	pendingThought   strings.Builder
+	subscribers      map[chan ACPEvent]struct{}
+	closed           bool
+	done             chan struct{}
+	onPersist        func(sessionID string, ev ACPEvent)
+}
+
+type rpcResponse struct {
+	Result json.RawMessage `json:"result"`
+	Error  *rpcError       `json:"error"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type ACPManager struct {
+	mu           sync.RWMutex
+	procs        map[string]*ACPProcess
+	acpHome      string
+	onPersist    func(sessionID string, ev ACPEvent)
+	cachedModels []ACPOption
+	cachedModes  []ACPOption
+}
+
+// DefaultACPHome returns LiteCode's isolated home directory for ACP servers
+// so credentials/config never mix with the user's global ~/.gemini.
+func DefaultACPHome() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".litecode", "acp-home")
+	}
+	return filepath.Join(home, ".litecode", "acp-home")
+}
+
+// ACPEnv returns a child process environment scoped to acpHome while preserving
+// the user's global git config if present.
+func ACPEnv(acpHome string) []string {
+	origHome, _ := os.UserHomeDir()
+	gitConfigGlobal := ""
+	if origHome != "" {
+		candidate := filepath.Join(origHome, ".gitconfig")
+		if _, err := os.Stat(candidate); err == nil {
+			gitConfigGlobal = candidate
+		}
+	}
+
+	env := make([]string, 0, len(os.Environ())+4)
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "HOME=") ||
+			strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
+			strings.HasPrefix(kv, "XDG_DATA_HOME=") ||
+			strings.HasPrefix(kv, "GIT_CONFIG_GLOBAL=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		"HOME="+acpHome,
+		"XDG_CONFIG_HOME="+filepath.Join(acpHome, ".config"),
+		"XDG_DATA_HOME="+filepath.Join(acpHome, ".local", "share"),
+	)
+	if gitConfigGlobal != "" {
+		env = append(env, "GIT_CONFIG_GLOBAL="+gitConfigGlobal)
+	}
+	return env
+}
+
+func NewACPManager() *ACPManager {
+	return &ACPManager{
+		procs:   make(map[string]*ACPProcess),
+		acpHome: DefaultACPHome(),
+	}
+}
+
+func (m *ACPManager) SetHome(dir string) {
+	m.mu.Lock()
+	m.acpHome = dir
+	m.mu.Unlock()
+}
+
+func (m *ACPManager) Home() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.acpHome
+}
+
+func (m *ACPManager) SetPersistHandler(fn func(sessionID string, ev ACPEvent)) {
+	m.mu.Lock()
+	m.onPersist = fn
+	m.mu.Unlock()
+}
+
+func (m *ACPManager) CachedMeta() (models []ACPOption, modes []ACPOption) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]ACPOption(nil), m.cachedModels...), append([]ACPOption(nil), m.cachedModes...)
+}
+
+func (m *ACPManager) cacheMeta(models, modes []ACPOption) {
+	m.mu.Lock()
+	if len(models) > 0 {
+		m.cachedModels = append([]ACPOption(nil), models...)
+	}
+	if len(modes) > 0 {
+		m.cachedModes = append([]ACPOption(nil), modes...)
+	}
+	m.mu.Unlock()
+}
+
+type ACPStartOptions struct {
+	InitialPrompt  string
+	InitialModel   string
+	InitialMode    string
+	PermissionMode string
+	ContextPrefix  string
+}
+
+func IsACPCommand(command string) bool {
+	fields := strings.Fields(strings.TrimSpace(command))
+	for i, tok := range fields {
+		if tok == "acp" || tok == "--mode=acp" {
+			return true
+		}
+		if tok == "--mode" && i+1 < len(fields) && fields[i+1] == "acp" {
+			return true
+		}
+	}
+	return false
+}
+
+func isOMPCommand(fields []string) bool {
+	return len(fields) > 0 && filepath.Base(fields[0]) == "omp"
+}
+
+func (m *ACPManager) Start(sessionID, workDir, command, initialPrompt string, onExit ExitHandler) (*ACPProcess, error) {
+	return m.StartWithOptions(sessionID, workDir, command, ACPStartOptions{InitialPrompt: initialPrompt}, onExit)
+}
+
+func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts ACPStartOptions, onExit ExitHandler) (*ACPProcess, error) {
+	fields := strings.Fields(strings.TrimSpace(command))
+	if len(fields) == 0 {
+		return nil, errors.New("acp command is required")
+	}
+
+	m.mu.Lock()
+	if _, exists := m.procs[sessionID]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("acp session %s already running", sessionID)
+	}
+
+	cmd := exec.Command(fields[0], fields[1:]...)
+	cmd.Dir = workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// omp authenticates via existing local credentials in ~/.omp, so preserve HOME.
+	if m.acpHome != "" && !isOMPCommand(fields) {
+		_ = os.MkdirAll(m.acpHome, 0o700)
+		cmd.Env = ACPEnv(m.acpHome)
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("acp stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("acp stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("acp stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("start acp process: %w", err)
+	}
+
+	proc := &ACPProcess{
+		id:             sessionID,
+		workDir:        workDir,
+		cmd:            cmd,
+		stdin:          stdin,
+		stdout:         stdout,
+		stderr:         stderr,
+		permissionMode: NormalizePermissionMode(opts.PermissionMode),
+		pending:        make(map[int64]chan rpcResponse),
+		subscribers:    make(map[chan ACPEvent]struct{}),
+		done:           make(chan struct{}),
+		onPersist:      m.onPersist,
+	}
+	m.procs[sessionID] = proc
+	m.mu.Unlock()
+
+	go proc.readStderr()
+	go m.readLoop(proc, onExit)
+
+	go func() {
+		proc.emit(ACPEvent{Type: "status", Status: "initializing", Text: "Connecting to ACP server..."})
+		models, modes, err := proc.handshake()
+		if err != nil {
+			proc.emit(ACPEvent{Type: "error", Text: "ACP init failed: " + err.Error()})
+			return
+		}
+		if len(models) > 0 || len(modes) > 0 {
+			m.cacheMeta(models, modes)
+		}
+		if mdl := strings.TrimSpace(opts.InitialModel); mdl != "" {
+			if err := proc.SetModel(mdl); err != nil {
+				proc.emit(ACPEvent{Type: "error", Text: "set model: " + err.Error()})
+			}
+		}
+		if mode := strings.TrimSpace(opts.InitialMode); mode != "" {
+			if err := proc.SetMode(mode); err != nil {
+				proc.emit(ACPEvent{Type: "error", Text: "set mode: " + err.Error()})
+			}
+		}
+		proc.emit(ACPEvent{Type: "meta", CurrentPermissionMode: proc.PermissionMode()})
+		proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
+		if p := strings.TrimSpace(opts.InitialPrompt); p != "" {
+			if err := proc.promptWithContext(p, opts.ContextPrefix); err != nil {
+				proc.emit(ACPEvent{Type: "error", Text: "Failed to send prompt: " + err.Error()})
+			}
+		}
+	}()
+
+	return proc, nil
+}
+
+func (m *ACPManager) Get(sessionID string) (*ACPProcess, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.procs[sessionID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *ACPManager) Stop(sessionID string) error {
+	m.mu.Lock()
+	p, ok := m.procs[sessionID]
+	if ok {
+		delete(m.procs, sessionID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return p.Close()
+}
+
+func (m *ACPManager) CloseAll() {
+	m.mu.Lock()
+	list := make([]*ACPProcess, 0, len(m.procs))
+	for id, p := range m.procs {
+		list = append(list, p)
+		delete(m.procs, id)
+	}
+	m.mu.Unlock()
+	for _, p := range list {
+		_ = p.Close()
+	}
+}
+
+func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
+	initRes, err := p.call("initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]string{
+			"name":    "litecode",
+			"version": "0.1.0",
+		},
+	}, 20*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = initRes
+
+	sessRes, err := p.call("session/new", map[string]any{
+		"cwd":        p.workDir,
+		"mcpServers": []any{},
+	}, 20*time.Second)
+	if err != nil {
+		return nil, nil, err
+	}
+	var parsed struct {
+		SessionID string `json:"sessionId"`
+		Models    *struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []struct {
+				ModelID     string `json:"modelId"`
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"availableModels"`
+		} `json:"models"`
+		Modes *struct {
+			CurrentModeID  string `json:"currentModeId"`
+			AvailableModes []struct {
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"availableModes"`
+		} `json:"modes"`
+		ConfigOptions []struct {
+			ID           string `json:"id"`
+			Category     string `json:"category"`
+			CurrentValue string `json:"currentValue"`
+			Options      []struct {
+				Value       string `json:"value"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"options"`
+		} `json:"configOptions"`
+	}
+	if err := json.Unmarshal(sessRes, &parsed); err != nil {
+		return nil, nil, fmt.Errorf("parse session/new: %w", err)
+	}
+	if parsed.SessionID == "" {
+		return nil, nil, errors.New("session/new returned empty sessionId")
+	}
+	p.mu.Lock()
+	p.sessionID = parsed.SessionID
+	p.usesConfigOptions = parsed.Models == nil && len(parsed.ConfigOptions) > 0
+	p.mu.Unlock()
+
+	var outModels, outModes []ACPOption
+	meta := ACPEvent{Type: "meta"}
+	if parsed.Models != nil {
+		meta.CurrentModel = parsed.Models.CurrentModelID
+		for _, m := range parsed.Models.AvailableModels {
+			id := m.ModelID
+			if id == "" {
+				id = m.ID
+			}
+			if id == "" {
+				continue
+			}
+			name := m.Name
+			if name == "" {
+				name = id
+			}
+			outModels = append(outModels, ACPOption{
+				ID:          id,
+				Name:        name,
+				Description: m.Description,
+			})
+		}
+	}
+	if parsed.Modes != nil {
+		meta.CurrentMode = parsed.Modes.CurrentModeID
+		for _, m := range parsed.Modes.AvailableModes {
+			if m.ID == "" {
+				continue
+			}
+			name := m.Name
+			if name == "" {
+				name = m.ID
+			}
+			outModes = append(outModes, ACPOption{
+				ID:          m.ID,
+				Name:        name,
+				Description: m.Description,
+			})
+		}
+	}
+	for _, opt := range parsed.ConfigOptions {
+		kind := opt.Category
+		if kind == "" {
+			kind = opt.ID
+		}
+		if kind == "model" && parsed.Models == nil {
+			meta.CurrentModel = opt.CurrentValue
+			for _, o := range opt.Options {
+				if o.Value == "" {
+					continue
+				}
+				name := o.Name
+				if name == "" {
+					name = o.Value
+				}
+				outModels = append(outModels, ACPOption{
+					ID:          o.Value,
+					Name:        name,
+					Description: o.Description,
+				})
+			}
+		} else if kind == "mode" && parsed.Modes == nil {
+			meta.CurrentMode = opt.CurrentValue
+			for _, o := range opt.Options {
+				if o.Value == "" {
+					continue
+				}
+				name := o.Name
+				if name == "" {
+					name = o.Value
+				}
+				outModes = append(outModes, ACPOption{
+					ID:          o.Value,
+					Name:        name,
+					Description: o.Description,
+				})
+			}
+		}
+	}
+	if len(outModels) > 0 || len(outModes) > 0 || meta.CurrentModel != "" || meta.CurrentMode != "" {
+		meta.Models = outModels
+		meta.Modes = outModes
+		p.emit(meta)
+	}
+	return outModels, outModes, nil
+}
+
+func (p *ACPProcess) SetModel(modelID string) error {
+	modelID = strings.TrimSpace(modelID)
+	if modelID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	sid := p.sessionID
+	useCfg := p.usesConfigOptions
+	p.mu.Unlock()
+	if sid == "" {
+		return errors.New("ACP session is still initializing")
+	}
+	var err error
+	if useCfg {
+		_, err = p.call("session/set_config_option", map[string]string{
+			"sessionId": sid,
+			"configId":  "model",
+			"value":     modelID,
+		}, 15*time.Second)
+	} else {
+		_, err = p.call("session/set_model", map[string]string{
+			"sessionId": sid,
+			"modelId":   modelID,
+		}, 15*time.Second)
+	}
+	if err != nil {
+		return err
+	}
+	p.emit(ACPEvent{Type: "meta", CurrentModel: modelID})
+	return nil
+}
+
+func (p *ACPProcess) SetMode(modeID string) error {
+	modeID = strings.TrimSpace(modeID)
+	if modeID == "" {
+		return nil
+	}
+	p.mu.Lock()
+	sid := p.sessionID
+	p.mu.Unlock()
+	if sid == "" {
+		return errors.New("ACP session is still initializing")
+	}
+	if _, err := p.call("session/set_mode", map[string]string{
+		"sessionId": sid,
+		"modeId":    modeID,
+	}, 15*time.Second); err != nil {
+		return err
+	}
+	p.emit(ACPEvent{Type: "meta", CurrentMode: modeID})
+	return nil
+}
+
+func (p *ACPProcess) Prompt(text string) error {
+	return p.promptWithContext(text, "")
+}
+
+func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	p.mu.Lock()
+	sid := p.sessionID
+	closed := p.closed
+	p.mu.Unlock()
+	if closed {
+		return os.ErrClosed
+	}
+	if sid == "" {
+		return errors.New("ACP session is still initializing")
+	}
+
+	p.emit(ACPEvent{Type: "user", Text: text})
+	p.busy.Store(true)
+	p.emit(ACPEvent{Type: "status", Status: "thinking"})
+
+	wireText := text
+	if contextPrefix != "" {
+		wireText = contextPrefix + text
+	}
+
+	go func() {
+		defer p.busy.Store(false)
+		_, err := p.call("session/prompt", map[string]any{
+			"sessionId": sid,
+			"prompt": []map[string]string{
+				{"type": "text", "text": wireText},
+			},
+		}, 10*time.Minute)
+		if err != nil {
+			p.emit(ACPEvent{Type: "error", Text: err.Error()})
+		}
+		p.emit(ACPEvent{Type: "turn_done"})
+		p.emit(ACPEvent{Type: "status", Status: "ready"})
+	}()
+
+	return nil
+}
+
+func (p *ACPProcess) Cancel() error {
+	p.mu.Lock()
+	sid := p.sessionID
+	p.mu.Unlock()
+	if sid == "" {
+		return nil
+	}
+	return p.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params": map[string]string{
+			"sessionId": sid,
+		},
+	})
+}
+
+func (p *ACPProcess) RespondPermission(rawID json.RawMessage, optionID string) error {
+	if len(rawID) == 0 {
+		return errors.New("missing permission request id")
+	}
+	var outcome map[string]any
+	if optionID == "" {
+		outcome = map[string]any{"outcome": "cancelled"}
+	} else {
+		outcome = map[string]any{"outcome": "selected", "optionId": optionID}
+	}
+	return p.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      json.RawMessage(rawID),
+		"result": map[string]any{
+			"outcome": outcome,
+		},
+	})
+}
+
+func (p *ACPProcess) call(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	id := p.nextID.Add(1)
+	ch := make(chan rpcResponse, 1)
+
+	p.pendingMu.Lock()
+	p.pending[id] = ch
+	p.pendingMu.Unlock()
+
+	defer func() {
+		p.pendingMu.Lock()
+		delete(p.pending, id)
+		p.pendingMu.Unlock()
+	}()
+
+	err := p.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, os.ErrClosed
+		}
+		if resp.Error != nil {
+			return nil, fmt.Errorf("acp %s: %s (code %d)", method, resp.Error.Message, resp.Error.Code)
+		}
+		return resp.Result, nil
+	case <-p.done:
+		return nil, os.ErrClosed
+	case <-timer.C:
+		return nil, fmt.Errorf("acp %s timed out", method)
+	}
+}
+
+func (p *ACPProcess) writeJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, err = p.stdin.Write(b)
+	return err
+}
+
+func (p *ACPProcess) readStderr() {
+	scanner := bufio.NewScanner(p.stderr)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line != "" && strings.Contains(strings.ToLower(line), "error") {
+			p.emit(ACPEvent{Type: "log", Text: line})
+		}
+	}
+}
+
+func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
+	defer close(p.done)
+
+	scanner := bufio.NewScanner(p.stdout)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var msg rpcMessage
+		if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			continue
+		}
+
+		// Response to our request.
+		if msg.Method == "" && len(msg.ID) > 0 {
+			var id int64
+			if json.Unmarshal(msg.ID, &id) == nil {
+				p.pendingMu.Lock()
+				ch, ok := p.pending[id]
+				p.pendingMu.Unlock()
+				if ok {
+					ch <- rpcResponse{Result: msg.Result, Error: msg.Error}
+				}
+			}
+			continue
+		}
+
+		// Notification from agent.
+		if msg.Method == "session/update" {
+			p.handleSessionUpdate(msg.Params)
+			continue
+		}
+
+		// Agent asking user for permission.
+		if msg.Method == "session/request_permission" && len(msg.ID) > 0 {
+			p.handlePermissionRequest(msg.ID, msg.Params)
+			continue
+		}
+	}
+
+	waitErr := p.cmd.Wait()
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+
+	p.pendingMu.Lock()
+	for id, ch := range p.pending {
+		close(ch)
+		delete(p.pending, id)
+	}
+	p.pendingMu.Unlock()
+
+	p.mu.Lock()
+	p.flushLocked()
+	p.closed = true
+	for ch := range p.subscribers {
+		close(ch)
+		delete(p.subscribers, ch)
+	}
+	p.mu.Unlock()
+
+	m.mu.Lock()
+	if cur, ok := m.procs[p.id]; ok && cur == p {
+		delete(m.procs, p.id)
+	}
+	m.mu.Unlock()
+
+	if onExit != nil {
+		onExit(exitCode, waitErr)
+	}
+}
+
+func (p *ACPProcess) handleSessionUpdate(params json.RawMessage) {
+	var env struct {
+		Update struct {
+			SessionUpdate string `json:"sessionUpdate"`
+			ToolCallID    string `json:"toolCallId"`
+			Title         string `json:"title"`
+			Status        string `json:"status"`
+			Content       struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"update"`
+	}
+	if err := json.Unmarshal(params, &env); err != nil {
+		return
+	}
+	u := env.Update
+	switch u.SessionUpdate {
+	case "agent_message_chunk":
+		if u.Content.Text != "" {
+			p.emit(ACPEvent{Type: "assistant_chunk", Text: u.Content.Text})
+		}
+	case "agent_thought_chunk":
+		if u.Content.Text != "" {
+			p.emit(ACPEvent{Type: "thought_chunk", Text: u.Content.Text})
+		}
+	case "tool_call", "tool_call_update":
+		p.emit(ACPEvent{
+			Type:   "tool_call",
+			ID:     u.ToolCallID,
+			Title:  u.Title,
+			Status: u.Status,
+		})
+	}
+}
+
+func (p *ACPProcess) PermissionMode() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return NormalizePermissionMode(p.permissionMode)
+}
+
+func (p *ACPProcess) SetPermissionMode(mode string) {
+	norm := NormalizePermissionMode(mode)
+	p.mu.Lock()
+	p.permissionMode = norm
+	p.mu.Unlock()
+	p.emit(ACPEvent{Type: "meta", CurrentPermissionMode: norm})
+}
+
+func (p *ACPProcess) handlePermissionRequest(rawID, params json.RawMessage) {
+	var req struct {
+		ToolCall struct {
+			Title string `json:"title"`
+			Kind  string `json:"kind"`
+		} `json:"toolCall"`
+		Options []ACPPermissionOption `json:"options"`
+	}
+	if err := json.Unmarshal(params, &req); err != nil {
+		return
+	}
+	title := req.ToolCall.Title
+	if title == "" {
+		title = "Tool permission required"
+	}
+	rawCopy := append(json.RawMessage(nil), rawID...)
+	mode := p.PermissionMode()
+	if shouldAutoApprove(mode, req.ToolCall.Kind, title) {
+		if opt, ok := pickAllowOption(req.Options, mode); ok {
+			if err := p.RespondPermission(rawCopy, opt.OptionID); err == nil {
+				p.emit(ACPEvent{
+					Type:    "permission_request",
+					RawID:   rawCopy,
+					Title:   title,
+					Status:  "auto_approved",
+					Text:    opt.Name,
+					Options: req.Options,
+				})
+				return
+			}
+		}
+	}
+	p.emit(ACPEvent{
+		Type:    "permission_request",
+		RawID:   rawCopy,
+		Title:   title,
+		Options: req.Options,
+	})
+}
+
+func shouldAutoApprove(mode, toolKind, title string) bool {
+	kind := strings.ToLower(strings.TrimSpace(toolKind))
+	lower := strings.ToLower(title)
+
+	switch NormalizePermissionMode(mode) {
+	case PermissionFullAccess:
+		return true
+	case PermissionAutoAcceptEdits:
+		if kind == "edit" {
+			return true
+		}
+		if kind == "execute" || kind == "delete" || kind == "move" {
+			return false
+		}
+		return isEditActionTitle(lower)
+	case PermissionAuto:
+		if kind == "read" || kind == "search" || kind == "edit" || kind == "think" || kind == "fetch" {
+			return true
+		}
+		if isDangerousActionTitle(lower) {
+			return false
+		}
+		if kind == "delete" {
+			return false
+		}
+		return isEditActionTitle(lower) || isSafeActionTitle(lower)
+	default:
+		return false
+	}
+}
+
+func isEditActionTitle(lower string) bool {
+	if isDangerousActionTitle(lower) {
+		return false
+	}
+	for _, blocked := range []string{"run ", "exec ", "shell", "bash", "command", "delete", "remove", "rm "} {
+		if strings.Contains(lower, blocked) {
+			return false
+		}
+	}
+	for _, kw := range []string{"edit", "write", "create file", "patch", "modify", "update file", "replace", "apply diff"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeActionTitle(lower string) bool {
+	for _, kw := range []string{"read", "view", "list", "search", "grep", "find", "glob", "inspect", "cat ", "ls ", "git status", "git diff", "git log"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDangerousActionTitle(lower string) bool {
+	for _, kw := range []string{"rm -rf", "sudo ", "mkfs", "dd if=", "chmod 777", "git push --force", "git reset --hard", "drop table", "curl | sh", "wget | sh"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func pickAllowOption(options []ACPPermissionOption, mode string) (ACPPermissionOption, bool) {
+	preferAlways := NormalizePermissionMode(mode) == PermissionFullAccess
+	var allowOnce, allowAlways, allowFallback *ACPPermissionOption
+	for i := range options {
+		opt := &options[i]
+		kind := strings.ToLower(opt.Kind)
+		name := strings.ToLower(opt.Name)
+		if strings.Contains(kind, "reject") || strings.Contains(kind, "deny") || strings.Contains(kind, "cancel") {
+			continue
+		}
+		if strings.Contains(kind, "allow_always") {
+			if allowAlways == nil {
+				allowAlways = opt
+			}
+			continue
+		}
+		if strings.Contains(kind, "allow_once") {
+			if allowOnce == nil {
+				allowOnce = opt
+			}
+			continue
+		}
+		if strings.Contains(kind, "allow") {
+			if allowFallback == nil {
+				allowFallback = opt
+			}
+			continue
+		}
+		if allowFallback == nil &&
+			!strings.Contains(name, "deny") &&
+			!strings.Contains(name, "reject") &&
+			!strings.Contains(name, "cancel") &&
+			(strings.Contains(name, "allow") || strings.Contains(name, "approve") || strings.Contains(name, "accept") || strings.Contains(name, "yes")) {
+			allowFallback = opt
+		}
+	}
+	if preferAlways && allowAlways != nil {
+		return *allowAlways, true
+	}
+	if allowOnce != nil {
+		return *allowOnce, true
+	}
+	if allowAlways != nil {
+		return *allowAlways, true
+	}
+	if allowFallback != nil {
+		return *allowFallback, true
+	}
+	return ACPPermissionOption{}, false
+}
+
+func (p *ACPProcess) flushLocked() {
+	if p.onPersist == nil {
+		p.pendingAssistant.Reset()
+		p.pendingThought.Reset()
+		return
+	}
+	if p.pendingThought.Len() > 0 {
+		p.onPersist(p.id, ACPEvent{Type: "thought_chunk", Text: p.pendingThought.String()})
+		p.pendingThought.Reset()
+	}
+	if p.pendingAssistant.Len() > 0 {
+		p.onPersist(p.id, ACPEvent{Type: "assistant_chunk", Text: p.pendingAssistant.String()})
+		p.pendingAssistant.Reset()
+	}
+}
+
+func (p *ACPProcess) emit(ev ACPEvent) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.events = append(p.events, ev)
+	if len(p.events) > maxACPEvents {
+		p.events = append([]ACPEvent(nil), p.events[len(p.events)-maxACPEvents:]...)
+	}
+
+	if p.onPersist != nil {
+		switch ev.Type {
+		case "assistant_chunk":
+			if p.pendingThought.Len() > 0 {
+				p.onPersist(p.id, ACPEvent{Type: "thought_chunk", Text: p.pendingThought.String()})
+				p.pendingThought.Reset()
+			}
+			p.pendingAssistant.WriteString(ev.Text)
+		case "thought_chunk":
+			if p.pendingAssistant.Len() > 0 {
+				p.onPersist(p.id, ACPEvent{Type: "assistant_chunk", Text: p.pendingAssistant.String()})
+				p.pendingAssistant.Reset()
+			}
+			p.pendingThought.WriteString(ev.Text)
+		case "user", "tool_call", "permission_request", "error":
+			p.flushLocked()
+			p.onPersist(p.id, ev)
+		case "turn_done":
+			p.flushLocked()
+		}
+	}
+
+	for ch := range p.subscribers {
+		select {
+		case ch <- ev:
+		default:
+			// Drop slow consumer event rather than blocking reader loop.
+		}
+	}
+}
+
+func (p *ACPProcess) Subscribe() ([]ACPEvent, <-chan ACPEvent, func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	snapshot := append([]ACPEvent(nil), p.events...)
+	ch := make(chan ACPEvent, 64)
+	if p.closed {
+		close(ch)
+		return snapshot, ch, func() {}
+	}
+	p.subscribers[ch] = struct{}{}
+
+	unsubscribe := func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if _, ok := p.subscribers[ch]; ok {
+			delete(p.subscribers, ch)
+			close(ch)
+		}
+	}
+	return snapshot, ch, unsubscribe
+}
+
+func (p *ACPProcess) Close() error {
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	pid := 0
+	if p.cmd != nil && p.cmd.Process != nil {
+		pid = p.cmd.Process.Pid
+	}
+	p.mu.Unlock()
+
+	if alreadyClosed {
+		return nil
+	}
+
+	_ = p.stdin.Close()
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	}
+
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+		if pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+		<-p.done
+	}
+	return nil
+}

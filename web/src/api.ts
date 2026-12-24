@@ -1,0 +1,189 @@
+import type {
+  ACPEvent,
+  ACPOption,
+  ACPStatus,
+  CreateSessionRequest,
+  CreateWorkspaceRequest,
+  IDEInfo,
+  Session,
+  SessionDiffResponse,
+  SessionFileResponse,
+  SessionFilesResponse,
+  UploadedAttachment,
+  Workspace,
+} from './types/api';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    ...init,
+  });
+
+  if (!res.ok) {
+    let msg = `${res.status} ${res.statusText}`;
+    try {
+      const body = (await res.json()) as { error?: string };
+      if (body.error) msg = body.error;
+    } catch {
+      // keep status text
+    }
+    throw new Error(msg);
+  }
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  getACPStatus: () => request<ACPStatus>('/api/acp/status'),
+  getACPModels: () =>
+    request<{ models: ACPOption[]; modes: ACPOption[]; source: string }>('/api/acp/models'),
+  startACPLogin: () =>
+    request<{ session_id: string; acp_home: string }>('/api/acp/login', {
+      method: 'POST',
+    }),
+  logoutACP: () =>
+    request<{ status: string }>('/api/acp/logout', {
+      method: 'POST',
+    }),
+  pickFolder: () =>
+    request<{ path: string; cancelled: boolean }>('/api/dialog/folder', {
+      method: 'POST',
+    }),
+  uploadAttachment: async (file: File): Promise<UploadedAttachment> => {
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch('/api/attachments', { method: 'POST', body: form });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // keep status text
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as UploadedAttachment;
+  },
+  listIDEs: () => request<{ ides: IDEInfo[] }>('/api/ides'),
+  listProviders: () =>
+    request<{ providers: { id: string; name: string; command: string; installed: boolean }[] }>(
+      '/api/providers',
+    ),
+  listAccounts: () =>
+    request<{ accounts: import('./types/api').ProviderAccount[] }>('/api/accounts'),
+  startAccountLogin: (provider: string) =>
+    request<{ provider: string; session_id: string; scope_dir: string; login_cmd: string }>(
+      `/api/accounts/${encodeURIComponent(provider)}/login`,
+      { method: 'POST' },
+    ),
+  logoutAccount: (provider: string) =>
+    request<{ status: string; provider: string }>(
+      `/api/accounts/${encodeURIComponent(provider)}/logout`,
+      { method: 'POST' },
+    ),
+  listCustomProviders: () =>
+    request<{ providers: import('./types/api').CustomProvider[] }>('/api/custom-providers'),
+  createCustomProvider: (data: import('./types/api').CreateCustomProviderRequest) =>
+    request<import('./types/api').CustomProvider>('/api/custom-providers', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  fetchCustomProviderModels: (baseUrl: string, apiKey?: string) =>
+    request<{ ok: boolean; status?: number; message: string; models: string[] }>(
+      '/api/custom-providers/fetch-models',
+      {
+        method: 'POST',
+        body: JSON.stringify({ base_url: baseUrl, api_key: apiKey ?? '' }),
+      },
+    ),
+  deleteCustomProvider: (id: string) =>
+    request<void>(`/api/custom-providers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  testCustomProvider: (id: string) =>
+    request<{ ok: boolean; status?: number; message: string; models?: string[] }>(
+      `/api/custom-providers/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+  listBranches: (workspaceId: string) =>
+    request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches`),
+  startSessionShell: (id: string) =>
+    request<{ shell_id: string }>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
+      method: 'POST',
+    }),
+  createSessionPR: (id: string, title?: string, body?: string) =>
+    request<{ status: string; url: string }>(`/api/sessions/${encodeURIComponent(id)}/pr`, {
+      method: 'POST',
+      body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
+    }),
+  openInIDE: (ideId: string, path: string) =>
+    request<{ status: string; ide: string; path: string }>('/api/open', {
+      method: 'POST',
+      body: JSON.stringify({ ide_id: ideId, path }),
+    }),
+  listWorkspaces: () => request<Workspace[]>('/api/workspaces'),
+  createWorkspace: (data: CreateWorkspaceRequest) =>
+    request<Workspace>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  deleteWorkspace: (id: string) =>
+    request<void>(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  listSessions: (workspaceId?: string) =>
+    request<Session[]>(
+      workspaceId
+        ? `/api/sessions?workspace_id=${encodeURIComponent(workspaceId)}`
+        : '/api/sessions',
+    ),
+  createSession: (data: CreateSessionRequest) =>
+    request<Session>('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  resumeSession: (
+    id: string,
+    prompt?: string,
+    permissionMode?: string,
+    modelId?: string,
+    modeId?: string,
+  ) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/resume`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(prompt ? { prompt } : {}),
+        ...(permissionMode ? { permission_mode: permissionMode } : {}),
+        ...(modelId ? { model_id: modelId } : {}),
+        ...(modeId ? { mode_id: modeId } : {}),
+      }),
+    }),
+  getSessionEvents: (id: string) =>
+    request<ACPEvent[]>(`/api/sessions/${encodeURIComponent(id)}/events`),
+  getSessionDiff: (id: string) =>
+    request<SessionDiffResponse>(`/api/sessions/${encodeURIComponent(id)}/diff`),
+  listSessionFiles: (id: string, path = '') =>
+    request<SessionFilesResponse>(
+      path
+        ? `/api/sessions/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`
+        : `/api/sessions/${encodeURIComponent(id)}/files`,
+    ),
+  searchSessionFiles: (id: string, query: string) =>
+    request<SessionFilesResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/search-files?q=${encodeURIComponent(query)}`,
+    ),
+  readSessionFile: (id: string, path: string) =>
+    request<SessionFileResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
+    ),
+  sessionFileRawUrl: (id: string, path: string) =>
+    `/api/sessions/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`,
+  mergeSession: (id: string, message?: string, cleanup = false) =>
+    request<{ status: string }>(`/api/sessions/${encodeURIComponent(id)}/merge`, {
+      method: 'POST',
+      body: JSON.stringify({ message: message ?? '', cleanup }),
+    }),
+  deleteSession: (id: string) =>
+    request<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+};

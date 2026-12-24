@@ -1,0 +1,466 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Archive,
+  ChevronRight,
+  Folder,
+  FolderOpen,
+  FolderPlus,
+  PanelLeftClose,
+  Pin,
+  Search,
+  Settings,
+  SquarePen,
+  Trash2,
+  UserRound,
+} from 'lucide-react';
+import { LiteCodeLogo } from '../components/LiteCodeLogo';
+import { AntigravityMark, ProviderMark } from '../components/ModelPickerPopover';
+import { Button } from '../components/ui/button';
+import { Kbd } from '../components/ui/input';
+import { cn, relativeTime } from '../lib/utils';
+import type { ACPStatus, Session, SessionStatus, Workspace } from '../types/api';
+
+interface ThreadSidebarProps {
+  workspaces: Workspace[];
+  sessions: Session[];
+  workingSessionIds?: Record<string, boolean>;
+  selectedSessionId: string | null;
+  selectedWorkspaceId: string | null;
+  acpStatus: ACPStatus | null;
+  pinnedIds: string[];
+  archivedIds: string[];
+  onTogglePin: (id: string) => void;
+  onToggleArchive: (id: string) => void;
+  onSelectSession: (session: Session) => void;
+  onNewThread: (workspaceId?: string) => void;
+  onDeleteSession: (id: string) => Promise<void>;
+  onOpenAddRepo: () => void;
+  onOpenAccount: () => void;
+  onOpenSettings: () => void;
+  onCollapse: () => void;
+}
+
+const dotClass: Record<SessionStatus, string> = {
+  running: 'bg-info animate-pulse',
+  idle: 'bg-muted-foreground/50',
+  completed: 'bg-success',
+  error: 'bg-destructive',
+};
+
+const MOD_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl ';
+
+interface Group {
+  id: string;
+  name: string;
+  threads: Session[];
+}
+
+export function ThreadSidebar({
+  workspaces,
+  sessions,
+  workingSessionIds = {},
+  selectedSessionId,
+  selectedWorkspaceId,
+  acpStatus,
+  pinnedIds,
+  archivedIds,
+  onTogglePin,
+  onToggleArchive,
+  onSelectSession,
+  onNewThread,
+  onDeleteSession,
+  onOpenAddRepo,
+  onOpenAccount,
+  onOpenSettings,
+  onCollapse,
+}: ThreadSidebarProps) {
+  const [query, setQuery] = useState('');
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [showArchived, setShowArchived] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        searchRef.current?.focus();
+      }
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
+  const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
+  const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
+  const workspaceNames = useMemo(
+    () => new Map(workspaces.map((w) => [w.id, w.name])),
+    [workspaces],
+  );
+
+  const { groups, pinnedThreads, archivedThreads } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const match = (s: Session) =>
+      !q ||
+      s.title.toLowerCase().includes(q) ||
+      s.branch_name.toLowerCase().includes(q) ||
+      s.agent_command.toLowerCase().includes(q);
+
+    const pinned = sessions.filter((s) => pinnedSet.has(s.id) && !archivedSet.has(s.id) && match(s));
+    const archived = sessions.filter((s) => archivedSet.has(s.id) && match(s));
+
+    const known = new Set(workspaces.map((w) => w.id));
+    const list: Group[] = workspaces.map((w) => ({
+      id: w.id,
+      name: w.name,
+      threads: sessions.filter(
+        (s) => s.workspace_id === w.id && !archivedSet.has(s.id) && (match(s) || w.name.toLowerCase().includes(q)),
+      ),
+    }));
+    const orphans = sessions.filter((s) => !known.has(s.workspace_id) && !archivedSet.has(s.id) && match(s));
+    if (orphans.length > 0) list.push({ id: '__orphans', name: 'Unknown repository', threads: orphans });
+    return {
+      groups: q ? list.filter((g) => g.threads.length > 0) : list,
+      pinnedThreads: pinned,
+      archivedThreads: archived,
+    };
+  }, [workspaces, sessions, query, pinnedSet, archivedSet]);
+
+  function toggle(id: string) {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  return (
+    <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+      {/* Brand */}
+      <div className="flex h-11 items-center justify-between px-3">
+        <div className="flex items-center gap-2">
+          <LiteCodeLogo className="size-5" />
+          <span className="text-[13px] font-semibold tracking-tight">LiteCode</span>
+          <span className="rounded border border-border px-1 font-mono text-[9px] uppercase text-muted-foreground">
+            alpha
+          </span>
+        </div>
+        <div className="flex items-center">
+          <Button variant="ghost" size="icon-sm" title="New thread" onClick={() => onNewThread()}>
+            <SquarePen className="size-4" />
+          </Button>
+          <Button variant="ghost" size="icon-sm" title="Hide sidebar" onClick={onCollapse}>
+            <PanelLeftClose className="size-4" />
+          </Button>
+        </div>
+      </div>
+
+      {/* Search */}
+      <div className="px-2 pb-2">
+        <label className="flex h-8 items-center gap-2 rounded-md border border-transparent bg-sidebar-accent/60 px-2.5 text-muted-foreground focus-within:border-border">
+          <Search className="size-3.5 shrink-0" />
+          <input
+            ref={searchRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search threads"
+            className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+          />
+          <Kbd>{MOD_KEY}K</Kbd>
+        </label>
+      </div>
+
+      <div className="flex-1 overflow-y-auto px-2 pb-2">
+        {pinnedThreads.length > 0 && (
+          <div className="mb-1">
+            <SectionLabel>
+              <span className="flex items-center gap-1.5">
+                <Pin className="size-3" />
+                Pinned
+              </span>
+              <span className="text-[10px] text-muted-foreground/70">{pinnedThreads.length}</span>
+            </SectionLabel>
+            <ul className="space-y-px">
+              {pinnedThreads.map((s) => (
+                <ThreadRow
+                  key={`pin-${s.id}`}
+                  session={s}
+                  workspaceName={workspaceNames.get(s.workspace_id)}
+                  working={workingSessionIds[s.id]}
+                  active={s.id === selectedSessionId}
+                  pinned
+                  archived={false}
+                  onTogglePin={() => onTogglePin(s.id)}
+                  onToggleArchive={() => onToggleArchive(s.id)}
+                  onSelect={() => onSelectSession(s)}
+                  onDelete={() => void onDeleteSession(s.id)}
+                />
+              ))}
+            </ul>
+          </div>
+        )}
+
+        <SectionLabel>
+          <span>Projects</span>
+          <Button variant="ghost" size="icon-xs" title="Add project" onClick={onOpenAddRepo}>
+            <FolderPlus className="size-3.5" />
+          </Button>
+        </SectionLabel>
+
+        {groups.length === 0 ? (
+          <p className="px-2 py-6 text-center text-xs text-muted-foreground">
+            {workspaces.length === 0 ? 'Add a Git repository to get started.' : 'No matching threads.'}
+          </p>
+        ) : (
+          <ul className="space-y-0.5">
+            {groups.map((g) => {
+              const isOpen = !collapsed.has(g.id) || query.trim() !== '';
+              const isActiveProject = g.id === selectedWorkspaceId;
+              return (
+                <li key={g.id}>
+                  <div
+                    className={cn(
+                      'group/project flex h-7 items-center gap-1 rounded-md pl-1 pr-1 text-[13px] hover:bg-sidebar-accent',
+                      isActiveProject && 'text-foreground',
+                    )}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggle(g.id)}
+                      className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
+                    >
+                      <ChevronRight
+                        className={cn('size-3.5 shrink-0 text-muted-foreground transition-transform', isOpen && 'rotate-90')}
+                      />
+                      {isOpen ? (
+                        <FolderOpen className="size-3.5 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <Folder className="size-3.5 shrink-0 text-muted-foreground" />
+                      )}
+                      <span className="truncate font-medium">{g.name}</span>
+                      <span className="text-[11px] text-muted-foreground/70">{g.threads.length || ''}</span>
+                    </button>
+                    {g.id !== '__orphans' && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        title={`New thread in ${g.name}`}
+                        onClick={() => onNewThread(g.id)}
+                        className="opacity-0 group-hover/project:opacity-100"
+                      >
+                        <SquarePen className="size-3.5" />
+                      </Button>
+                    )}
+                  </div>
+
+                  <div
+                    className={cn(
+                      'grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                      isOpen ? 'mb-1 grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+                    )}
+                  >
+                    <ul className="ml-3 min-h-0 space-y-px overflow-hidden border-l border-sidebar-border pl-1.5">
+                      {g.threads.length === 0 && (
+                        <li className="px-2 py-1 text-[11px] text-muted-foreground/70">No threads</li>
+                      )}
+                      {g.threads.map((s) => (
+                        <ThreadRow
+                          key={s.id}
+                          session={s}
+                          workspaceName={g.name}
+                          working={workingSessionIds[s.id]}
+                          active={s.id === selectedSessionId}
+                          pinned={pinnedSet.has(s.id)}
+                          archived={false}
+                          onTogglePin={() => onTogglePin(s.id)}
+                          onToggleArchive={() => onToggleArchive(s.id)}
+                          onSelect={() => onSelectSession(s)}
+                          onDelete={() => void onDeleteSession(s.id)}
+                        />
+                      ))}
+                    </ul>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {archivedThreads.length > 0 && (
+          <div className="mt-2 border-t border-sidebar-border pt-1">
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-muted-foreground hover:bg-sidebar-accent hover:text-foreground"
+            >
+              <ChevronRight className={cn('size-3 transition-transform', showArchived && 'rotate-90')} />
+              <Archive className="size-3" />
+              <span>Archived</span>
+              <span className="ml-auto text-[10px] text-muted-foreground/70">{archivedThreads.length}</span>
+            </button>
+            {showArchived && (
+              <ul className="mt-0.5 space-y-px">
+                {archivedThreads.map((s) => (
+                  <ThreadRow
+                    key={`arch-${s.id}`}
+                    session={s}
+                    workspaceName={workspaceNames.get(s.workspace_id)}
+                    working={workingSessionIds[s.id]}
+                    active={s.id === selectedSessionId}
+                    pinned={pinnedSet.has(s.id)}
+                    archived
+                    onTogglePin={() => onTogglePin(s.id)}
+                    onToggleArchive={() => onToggleArchive(s.id)}
+                    onSelect={() => onSelectSession(s)}
+                    onDelete={() => void onDeleteSession(s.id)}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-between gap-1 border-t border-sidebar-border p-2">
+        <Button variant="ghost" size="sm" onClick={onOpenAccount} title="Isolated ACP account" className="min-w-0">
+          <span className="relative">
+            <UserRound className="size-3.5" />
+            <span
+              className={cn(
+                'absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar',
+                acpStatus?.authenticated ? 'bg-success' : 'bg-warning',
+              )}
+            />
+          </span>
+          <span className="truncate">{acpStatus?.authenticated ? 'ACP account' : 'Sign in to ACP'}</span>
+        </Button>
+        <Button variant="ghost" size="icon-sm" title="Settings" onClick={onOpenSettings}>
+          <Settings className="size-4" />
+        </Button>
+      </div>
+    </aside>
+  );
+}
+
+function SectionLabel({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex h-7 items-center justify-between px-2 pt-1 text-[11px] font-medium text-muted-foreground">
+      {children}
+    </div>
+  );
+}
+
+function renderAgentIcon(command: string) {
+  const cmd = command.trim().toLowerCase();
+  if (cmd.startsWith('agy')) return <AntigravityMark className="size-3.5" />;
+  if (cmd.startsWith('omp')) return <ProviderMark mark="Om" />;
+  if (cmd.startsWith('codex')) return <ProviderMark mark="Cx" />;
+  if (cmd.startsWith('claude')) return <ProviderMark mark="Cl" />;
+  if (cmd.startsWith('opencode')) return <ProviderMark mark="Oc" />;
+  return <ProviderMark provider="terminal" />;
+}
+
+function ThreadRow({
+  session,
+  workspaceName,
+  working,
+  active,
+  pinned,
+  archived,
+  onTogglePin,
+  onToggleArchive,
+  onSelect,
+  onDelete,
+}: {
+  session: Session;
+  workspaceName?: string;
+  working?: boolean;
+  active: boolean;
+  pinned: boolean;
+  archived: boolean;
+  onTogglePin: () => void;
+  onToggleArchive: () => void;
+  onSelect: () => void;
+  onDelete: () => void;
+}) {
+  const isWorking = working !== undefined ? working : session.status === 'running';
+  const statusLabel = isWorking
+    ? 'Working'
+    : session.status === 'error'
+      ? 'Error'
+      : 'Idle';
+  const statusDot = isWorking
+    ? dotClass.running
+    : session.status === 'error'
+      ? dotClass.error
+      : dotClass.idle;
+
+  return (
+    <li
+      className={cn(
+        'group/thread relative rounded-lg transition-colors',
+        active
+          ? 'bg-sidebar-accent text-foreground'
+          : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
+      )}
+    >
+      <button
+        type="button"
+        onClick={onSelect}
+        title={`${session.branch_name} · ${session.agent_command}`}
+        className="flex w-full min-w-0 cursor-pointer flex-col gap-0.5 px-2.5 py-2 text-left"
+      >
+        <div className="flex w-full items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span className={cn('size-1.5 shrink-0 rounded-full', statusDot)} />
+          <span className="truncate">{workspaceName || session.branch_name}</span>
+          <span className="ml-auto shrink-0 tabular-nums text-[10.5px] text-muted-foreground/75 group-hover/thread:invisible">
+            {relativeTime(session.created_at)}
+          </span>
+        </div>
+        <span
+          className={cn(
+            'truncate text-[13px] leading-snug',
+            active ? 'font-semibold text-foreground' : 'font-normal text-foreground/90',
+          )}
+        >
+          {session.title || session.branch_name}
+        </span>
+        <div className="flex w-full items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground/80">
+          <span className="truncate">{statusLabel}</span>
+          <span className="shrink-0" title={session.agent_command}>
+            {renderAgentIcon(session.agent_command)}
+          </span>
+        </div>
+      </button>
+      <div className="absolute right-1.5 top-1.5 hidden items-center rounded bg-sidebar-accent/90 group-hover/thread:flex">
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          title={pinned ? 'Unpin thread' : 'Pin thread'}
+          onClick={onTogglePin}
+          className={cn(pinned && 'text-warning')}
+        >
+          <Pin className={cn('size-3', pinned && 'fill-current')} />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          title={archived ? 'Unarchive thread' : 'Archive thread'}
+          onClick={onToggleArchive}
+        >
+          <Archive className="size-3" />
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-xs"
+          title="Delete thread & worktree"
+          onClick={onDelete}
+          className="hover:text-destructive"
+        >
+          <Trash2 className="size-3" />
+        </Button>
+      </div>
+    </li>
+  );
+}

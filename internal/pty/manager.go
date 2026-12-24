@@ -1,0 +1,275 @@
+package pty
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sync"
+	"syscall"
+	"time"
+
+	creackpty "github.com/creack/pty"
+)
+
+const maxScrollbackBytes = 256 * 1024 // 256 KB per session keeps memory bounded.
+
+var ErrNotFound = errors.New("pty session not found")
+
+type ExitHandler func(exitCode int, err error)
+
+type Process struct {
+	id   string
+	cmd  *exec.Cmd
+	ptmx *os.File
+
+	mu          sync.Mutex
+	scrollback  []byte
+	subscribers map[chan []byte]struct{}
+	closed      bool
+	done        chan struct{}
+}
+
+type Manager struct {
+	mu    sync.RWMutex
+	procs map[string]*Process
+}
+
+func NewManager() *Manager {
+	return &Manager{
+		procs: make(map[string]*Process),
+	}
+}
+
+func (m *Manager) Start(sessionID, workDir, command string, onExit ExitHandler) (*Process, error) {
+	return m.StartWithEnv(sessionID, workDir, command, nil, onExit)
+}
+
+func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string, onExit ExitHandler) (*Process, error) {
+	if command == "" {
+		return nil, errors.New("agent command is required")
+	}
+
+	m.mu.Lock()
+	if _, exists := m.procs[sessionID]; exists {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("session %s already running", sessionID)
+	}
+
+	cmd := exec.Command("/bin/sh", "-c", command)
+	cmd.Dir = workDir
+	if len(env) > 0 {
+		cmd.Env = append(env, "TERM=xterm-256color")
+	} else {
+		cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	}
+
+	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{Rows: 24, Cols: 80})
+	if err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("start pty: %w", err)
+	}
+
+	proc := &Process{
+		id:          sessionID,
+		cmd:         cmd,
+		ptmx:        ptmx,
+		subscribers: make(map[chan []byte]struct{}),
+		done:        make(chan struct{}),
+	}
+	m.procs[sessionID] = proc
+	m.mu.Unlock()
+
+	go m.readLoop(proc, onExit)
+	return proc, nil
+}
+
+func (m *Manager) Get(sessionID string) (*Process, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	p, ok := m.procs[sessionID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	return p, nil
+}
+
+func (m *Manager) Stop(sessionID string) error {
+	m.mu.Lock()
+	proc, ok := m.procs[sessionID]
+	if ok {
+		delete(m.procs, sessionID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return proc.Close()
+}
+
+func (m *Manager) CloseAll() {
+	m.mu.Lock()
+	procs := make([]*Process, 0, len(m.procs))
+	for id, p := range m.procs {
+		procs = append(procs, p)
+		delete(m.procs, id)
+	}
+	m.mu.Unlock()
+
+	for _, p := range procs {
+		_ = p.Close()
+	}
+}
+
+func (m *Manager) readLoop(p *Process, onExit ExitHandler) {
+	defer close(p.done)
+
+	buf := make([]byte, 4096)
+	for {
+		n, err := p.ptmx.Read(buf)
+		if n > 0 {
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			p.broadcast(chunk)
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrClosed) {
+				// On Linux, reading from PTY master after slave exit often returns EIO.
+				if !errors.Is(err, syscall.EIO) {
+					p.broadcast([]byte("\r\n[pty read error: " + err.Error() + "]\r\n"))
+				}
+			}
+			break
+		}
+	}
+
+	waitErr := p.cmd.Wait()
+	exitCode := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+
+	p.mu.Lock()
+	p.closed = true
+	for ch := range p.subscribers {
+		close(ch)
+		delete(p.subscribers, ch)
+	}
+	_ = p.ptmx.Close()
+	p.mu.Unlock()
+
+	m.mu.Lock()
+	if current, ok := m.procs[p.id]; ok && current == p {
+		delete(m.procs, p.id)
+	}
+	m.mu.Unlock()
+
+	if onExit != nil {
+		onExit(exitCode, waitErr)
+	}
+}
+
+func (p *Process) broadcast(chunk []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.scrollback = append(p.scrollback, chunk...)
+	if len(p.scrollback) > maxScrollbackBytes {
+		p.scrollback = append([]byte(nil), p.scrollback[len(p.scrollback)-maxScrollbackBytes:]...)
+	}
+
+	for ch := range p.subscribers {
+		select {
+		case ch <- chunk:
+		default:
+			// Drop chunk for slow consumer rather than blocking the PTY reader.
+		}
+	}
+}
+
+func (p *Process) Subscribe() ([]byte, <-chan []byte, func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	snapshot := append([]byte(nil), p.scrollback...)
+	ch := make(chan []byte, 64)
+	if p.closed {
+		close(ch)
+		return snapshot, ch, func() {}
+	}
+	p.subscribers[ch] = struct{}{}
+
+	unsubscribe := func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if _, ok := p.subscribers[ch]; ok {
+			delete(p.subscribers, ch)
+			close(ch)
+		}
+	}
+	return snapshot, ch, unsubscribe
+}
+
+func (p *Process) Write(data []byte) (int, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	ptmx := p.ptmx
+	p.mu.Unlock()
+	return ptmx.Write(data)
+}
+
+func (p *Process) Resize(rows, cols uint16) error {
+	if rows == 0 || cols == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return os.ErrClosed
+	}
+	ptmx := p.ptmx
+	p.mu.Unlock()
+	return creackpty.Setsize(ptmx, &creackpty.Winsize{Rows: rows, Cols: cols})
+}
+
+func (p *Process) Close() error {
+	p.mu.Lock()
+	alreadyClosed := p.closed
+	pid := 0
+	if p.cmd != nil && p.cmd.Process != nil {
+		pid = p.cmd.Process.Pid
+	}
+	ptmx := p.ptmx
+	p.mu.Unlock()
+
+	if alreadyClosed {
+		return nil
+	}
+
+	if pid > 0 {
+		// Kill the entire process group created by Setsid.
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+	}
+	if ptmx != nil {
+		_ = ptmx.Close()
+	}
+
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+		if pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+		<-p.done
+	}
+	return nil
+}

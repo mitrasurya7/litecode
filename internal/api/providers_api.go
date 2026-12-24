@@ -1,0 +1,229 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"litecode/internal/db"
+)
+
+type customProviderView struct {
+	ID         string    `json:"id"`
+	Name       string    `json:"name"`
+	BaseURL    string    `json:"base_url"`
+	Model      string    `json:"model"`
+	HasAPIKey  bool      `json:"has_api_key"`
+	APIKeyHint string    `json:"api_key_hint"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+func toCustomProviderView(p db.CustomProvider) customProviderView {
+	return customProviderView{
+		ID:         p.ID,
+		Name:       p.Name,
+		BaseURL:    p.BaseURL,
+		Model:      p.Model,
+		HasAPIKey:  p.APIKey != "",
+		APIKeyHint: maskAPIKey(p.APIKey),
+		CreatedAt:  p.CreatedAt,
+	}
+}
+
+func maskAPIKey(key string) string {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return ""
+	}
+	if len(k) <= 6 {
+		return "••••"
+	}
+	return k[:3] + "••••" + k[len(k)-4:]
+}
+
+func validateBaseURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", errors.New("invalid base_url")
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", errors.New("base_url must be an http:// or https:// URL")
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+type createCustomProviderRequest struct {
+	Name    string `json:"name"`
+	BaseURL string `json:"base_url"`
+	APIKey  string `json:"api_key"`
+	Model   string `json:"model"`
+}
+
+func (s *Server) handleListCustomProviders(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListCustomProviders(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]customProviderView, 0, len(list))
+	for _, p := range list {
+		out = append(out, toCustomProviderView(p))
+	}
+	writeJSON(w, http.StatusOK, map[string][]customProviderView{"providers": out})
+}
+
+func (s *Server) handleCreateCustomProvider(w http.ResponseWriter, r *http.Request) {
+	var req createCustomProviderRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	model := strings.TrimSpace(req.Model)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	baseURL, err := validateBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	id := newID()
+	created, err := s.store.CreateCustomProvider(r.Context(), db.CustomProvider{
+		ID:      id,
+		Name:    name,
+		BaseURL: baseURL,
+		APIKey:  strings.TrimSpace(req.APIKey),
+		Model:   model,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, toCustomProviderView(created))
+}
+
+func (s *Server) handleDeleteCustomProvider(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeleteCustomProvider(r.Context(), id); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type fetchModelsResult struct {
+	OK      bool     `json:"ok"`
+	Status  int      `json:"status,omitempty"`
+	Message string   `json:"message"`
+	Models  []string `json:"models"`
+}
+
+func fetchModelsFromEndpoint(ctx context.Context, rawBaseURL, apiKey string) fetchModelsResult {
+	baseURL, err := validateBaseURL(rawBaseURL)
+	if err != nil {
+		return fetchModelsResult{OK: false, Message: err.Error(), Models: []string{}}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	endpoint := baseURL + "/models"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fetchModelsResult{OK: false, Message: err.Error(), Models: []string{}}
+	}
+	if key := strings.TrimSpace(apiKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fetchModelsResult{OK: false, Message: err.Error(), Models: []string{}}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fetchModelsResult{
+			OK:      false,
+			Status:  resp.StatusCode,
+			Message: fmt.Sprintf("HTTP %d from %s", resp.StatusCode, endpoint),
+			Models:  []string{},
+		}
+	}
+
+	var parsed struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	models := make([]string, 0)
+	seen := make(map[string]struct{})
+	if json.Unmarshal(body, &parsed) == nil {
+		for _, m := range parsed.Data {
+			id := strings.TrimSpace(m.ID)
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			models = append(models, id)
+			if len(models) >= 200 {
+				break
+			}
+		}
+	}
+	sort.Strings(models)
+
+	return fetchModelsResult{
+		OK:      true,
+		Status:  resp.StatusCode,
+		Message: fmt.Sprintf("Connected (%d models)", len(models)),
+		Models:  models,
+	}
+}
+
+func (s *Server) handleFetchCustomProviderModels(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BaseURL string `json:"base_url"`
+		APIKey  string `json:"api_key"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	res := fetchModelsFromEndpoint(r.Context(), req.BaseURL, req.APIKey)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleTestCustomProvider(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	p, err := s.store.GetCustomProvider(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, fetchModelsFromEndpoint(r.Context(), p.BaseURL, p.APIKey))
+}

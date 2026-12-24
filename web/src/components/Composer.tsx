@@ -1,0 +1,529 @@
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
+import {
+  ArrowUp,
+  AtSign,
+  FileCode2,
+  ListChecks,
+  Loader2,
+  Paperclip,
+  Sparkles,
+  Square,
+  Terminal,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import { fileIconColor } from '../lib/highlight';
+import { cn } from '../lib/utils';
+import type { FileEntry, UploadedAttachment } from '../types/api';
+import { Button } from './ui/button';
+import { Separator } from './ui/input';
+
+export function formatPromptWithAttachments(prompt: string, attachments: UploadedAttachment[]): string {
+  const text = prompt.trim();
+  if (attachments.length === 0) return text;
+  const lines = attachments.map((a) => `[Attached image "${a.name}": ${a.path}]`);
+  return text ? `${text}\n\n${lines.join('\n')}` : lines.join('\n');
+}
+
+interface Suggestion {
+  key: string;
+  label: string;
+  hint: string;
+  insert: string;
+  kind: 'command' | 'skill' | 'file';
+}
+
+const SLASH_COMMANDS: Suggestion[] = [
+  { key: '/plan', label: '/plan', hint: 'Propose a step-by-step plan before editing', insert: '/plan ', kind: 'command' },
+  { key: '/goal', label: '/goal', hint: 'Run thoroughly until the goal is fully achieved', insert: '/goal ', kind: 'command' },
+  { key: '/compact', label: '/compact', hint: 'Compact or summarize conversation context', insert: '/compact ', kind: 'command' },
+  { key: '/review', label: '/review', hint: 'Review changes and surface bugs or risks', insert: '/review ', kind: 'command' },
+  { key: '/browser', label: '/browser', hint: 'Web browsing or UI inspection task', insert: '/browser ', kind: 'command' },
+  { key: '/schedule', label: '/schedule', hint: 'Run a task on a schedule or timer', insert: '/schedule ', kind: 'command' },
+  { key: '/teamwork', label: '/teamwork', hint: 'Coordinate multiple agents on a large task', insert: '/teamwork ', kind: 'command' },
+  { key: '/boost', label: '/boost', hint: 'Deep reasoning and rigorous verification', insert: '/boost ', kind: 'command' },
+  { key: '/learn', label: '/learn', hint: 'Persist a convention or correction for later', insert: '/learn ', kind: 'command' },
+  { key: '/usage', label: '/usage', hint: 'Show token/model usage and quota info', insert: '/usage', kind: 'command' },
+  { key: '/grill-me', label: '/grill-me', hint: 'Align on design decisions via quick Q&A', insert: '/grill-me ', kind: 'command' },
+  { key: '/help', label: '/help', hint: 'Show available commands and tips', insert: '/help', kind: 'command' },
+];
+
+const BUILTIN_MENTIONS: Suggestion[] = [
+  { key: '@skill:code-review', label: '@code-review', hint: 'Skill — review diff & edge cases', insert: '@code-review ', kind: 'skill' },
+  { key: '@skill:git-diff', label: '@diff', hint: 'Context — current uncommitted diff', insert: '@diff ', kind: 'skill' },
+  { key: '@skill:branch', label: '@branch', hint: 'Context — active worktree branch', insert: '@branch ', kind: 'skill' },
+  { key: '@skill:terminal', label: '@terminal', hint: 'Context — recent terminal output', insert: '@terminal ', kind: 'skill' },
+  { key: '@skill:tests', label: '@tests', hint: 'Skill — run & analyze project tests', insert: '@tests ', kind: 'skill' },
+  { key: '@skill:docs', label: '@docs', hint: 'Context — project docs & AGENTS.md', insert: '@docs ', kind: 'skill' },
+];
+
+interface TriggerMatch {
+  kind: 'slash' | 'at';
+  query: string;
+  start: number;
+  end: number;
+}
+
+function detectTrigger(text: string, cursor: number): TriggerMatch | null {
+  const before = text.slice(0, cursor);
+  const m = /(^|\s)([/@])([^\s/@]*)$/.exec(before);
+  if (!m) return null;
+  const symbol = m[2];
+  const query = m[3] ?? '';
+  const start = before.length - symbol.length - query.length;
+  return {
+    kind: symbol === '/' ? 'slash' : 'at',
+    query,
+    start,
+    end: cursor,
+  };
+}
+
+interface ComposerProps {
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  placeholder: string;
+  /** Enables @file search against the active session worktree. */
+  sessionId?: string;
+  attachments?: UploadedAttachment[];
+  onAttachmentsChange?: (next: UploadedAttachment[]) => void;
+  disabled?: boolean;
+  /** Agent is working: show the stop button instead of send. */
+  busy?: boolean;
+  onStop?: () => void;
+  submitting?: boolean;
+  canSubmit?: boolean;
+  rows?: number;
+  /** Controls rendered after the built-in attach button (model picker, access, ...). */
+  toolbar?: ReactNode;
+  /** Controls pinned to the right edge before the send button (keeps right-aligned popovers stable). */
+  toolbarRight?: ReactNode;
+  className?: string;
+}
+
+/** Shared prompt box used by the new-thread screen and the chat follow-up. */
+export function Composer({
+  value,
+  onChange,
+  onSubmit,
+  placeholder,
+  sessionId,
+  attachments = [],
+  onAttachmentsChange,
+  disabled,
+  busy,
+  onStop,
+  submitting,
+  canSubmit = true,
+  rows = 2,
+  toolbar,
+  toolbarRight,
+  className,
+}: ComposerProps) {
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [cursor, setCursor] = useState(0);
+  const [dismissedAt, setDismissedAt] = useState<number | null>(null);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [fileResults, setFileResults] = useState<FileEntry[]>([]);
+  const [searchingFiles, setSearchingFiles] = useState(false);
+  const [planMode, setPlanMode] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [attachError, setAttachError] = useState<string | null>(null);
+
+  const trigger = useMemo(() => {
+    if (disabled) return null;
+    const t = detectTrigger(value, cursor);
+    if (!t || t.start === dismissedAt) return null;
+    return t;
+  }, [value, cursor, disabled, dismissedAt]);
+
+  // Fetch worktree files for @ mentions when inside an active session.
+  useEffect(() => {
+    if (!trigger || trigger.kind !== 'at' || !sessionId) {
+      setFileResults([]);
+      setSearchingFiles(false);
+      return;
+    }
+    let cancelled = false;
+    setSearchingFiles(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchSessionFiles(sessionId, trigger.query)
+        .then((res) => {
+          if (!cancelled) setFileResults(res.entries ?? []);
+        })
+        .catch(() => {
+          if (!cancelled) setFileResults([]);
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingFiles(false);
+        });
+    }, 100);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [trigger?.kind, trigger?.query, sessionId]);
+
+  const suggestions = useMemo<Suggestion[]>(() => {
+    if (!trigger) return [];
+    const q = trigger.query.toLowerCase();
+    if (trigger.kind === 'slash') {
+      return SLASH_COMMANDS.filter(
+        (c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q),
+      );
+    }
+    const skills = BUILTIN_MENTIONS.filter(
+      (s) => !q || s.label.toLowerCase().includes(q) || s.hint.toLowerCase().includes(q),
+    );
+    const files: Suggestion[] = fileResults.map((f) => ({
+      key: `file:${f.path}`,
+      label: f.path,
+      hint: f.is_dir ? 'Folder' : 'File',
+      insert: `@${f.path} `,
+      kind: 'file',
+    }));
+    return [...skills, ...files];
+  }, [trigger, fileResults]);
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [trigger?.kind, trigger?.query]);
+
+  function applySuggestion(s: Suggestion) {
+    if (!trigger) return;
+    const next = value.slice(0, trigger.start) + s.insert + value.slice(trigger.end);
+    const nextCursor = trigger.start + s.insert.length;
+    onChange(next);
+    setCursor(nextCursor);
+    setDismissedAt(trigger.start);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCursor, nextCursor);
+      }
+    });
+  }
+
+  function insertTrigger(symbol: '/' | '@') {
+    const el = textareaRef.current;
+    const pos = el?.selectionStart ?? value.length;
+    const needsSpace = pos > 0 && !/\s/.test(value[pos - 1]);
+    const insert = (needsSpace ? ' ' : '') + symbol;
+    const next = value.slice(0, pos) + insert + value.slice(pos);
+    const nextCursor = pos + insert.length;
+    onChange(next);
+    setCursor(nextCursor);
+    setDismissedAt(null);
+    requestAnimationFrame(() => {
+      el?.focus();
+      el?.setSelectionRange(nextCursor, nextCursor);
+    });
+  }
+
+  function togglePlanMode() {
+    setPlanMode((prev) => {
+      const next = !prev;
+      const trimmed = value.trimStart();
+      if (next && !trimmed.startsWith('/plan ')) {
+        onChange(`/plan ${value}`);
+      } else if (!next && value.startsWith('/plan ')) {
+        onChange(value.slice(6));
+      }
+      textareaRef.current?.focus();
+      return next;
+    });
+  }
+
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+
+  async function uploadImageFiles(files: File[]) {
+    if (!onAttachmentsChange || files.length === 0) return;
+    setAttachError(null);
+    setUploadingCount((c) => c + files.length);
+    for (const file of files) {
+      try {
+        const uploaded = await api.uploadAttachment(file);
+        onAttachmentsChange([...attachmentsRef.current, uploaded]);
+      } catch (err) {
+        setAttachError(err instanceof Error ? err.message : 'Failed to upload image');
+      } finally {
+        setUploadingCount((c) => Math.max(0, c - 1));
+      }
+    }
+  }
+
+  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+    if (!onAttachmentsChange) return;
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const images: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) {
+          const ext = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+          const named =
+            file.name && file.name !== 'image.png'
+              ? file
+              : new File([file], `pasted-${Date.now()}.${ext}`, { type: file.type });
+          images.push(named);
+        }
+      }
+    }
+    if (images.length > 0) {
+      e.preventDefault();
+      void uploadImageFiles(images);
+    }
+  }
+
+  function handleAttachFiles(files: FileList | null) {
+    if (!files || files.length === 0) return;
+    const all = Array.from(files);
+    const images = all.filter((f) => f.type.startsWith('image/'));
+    const others = all.filter((f) => !f.type.startsWith('image/'));
+    if (images.length > 0 && onAttachmentsChange) {
+      void uploadImageFiles(images);
+    }
+    const textFiles = onAttachmentsChange ? others : all;
+    if (textFiles.length > 0) {
+      const refs = textFiles.map((f) => `@${f.name}`).join(' ');
+      const sep = value.length > 0 && !/\s$/.test(value) ? ' ' : '';
+      onChange(`${value}${sep}${refs} `);
+    }
+    textareaRef.current?.focus();
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  }
+
+  const effectiveCanSubmit =
+    (canSubmit || attachments.length > 0) && uploadingCount === 0;
+
+  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (trigger && suggestions.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveIdx((i) => (i + 1) % suggestions.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        const picked = suggestions[activeIdx] ?? suggestions[0];
+        const typedToken = value.slice(trigger.start, trigger.end);
+        // If the user typed an exact standalone command (e.g. "/usage") and hit Enter, send it.
+        if (e.key === 'Enter' && !e.shiftKey && trigger.kind === 'slash' && typedToken === picked.label) {
+          setDismissedAt(trigger.start);
+          if (effectiveCanSubmit && !submitting) {
+            e.preventDefault();
+            onSubmit();
+          }
+          return;
+        }
+        e.preventDefault();
+        applySuggestion(picked);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setDismissedAt(trigger.start);
+        return;
+      }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      if (effectiveCanSubmit && !submitting) onSubmit();
+    }
+  }
+
+  const syncCursor = () => {
+    const pos = textareaRef.current?.selectionStart ?? value.length;
+    setCursor(pos);
+    setDismissedAt(null);
+  };
+
+  return (
+    <div className={cn('relative', className)}>
+      {trigger && (suggestions.length > 0 || searchingFiles) && (
+        <div
+          role="listbox"
+          className="absolute bottom-full left-0 z-50 mb-2 max-h-64 w-full max-w-[460px] overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
+        >
+          <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+            <span>{trigger.kind === 'slash' ? 'Commands' : 'Skills & Files'}</span>
+            {searchingFiles && <Loader2 className="size-3 animate-spin" />}
+          </div>
+          {suggestions.map((s, i) => {
+            const active = i === activeIdx;
+            return (
+              <button
+                key={s.key}
+                type="button"
+                role="option"
+                aria-selected={active}
+                onMouseEnter={() => setActiveIdx(i)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySuggestion(s);
+                }}
+                className={cn(
+                  'flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs',
+                  active ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
+                )}
+              >
+                {s.kind === 'command' ? (
+                  <Terminal className="size-3.5 shrink-0 text-violet-300" />
+                ) : s.kind === 'skill' ? (
+                  <Sparkles className="size-3.5 shrink-0 text-amber-300" />
+                ) : (
+                  <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(s.label))} />
+                )}
+                <span className="shrink-0 font-mono text-[11.5px] font-medium">{s.label}</span>
+                <span className="ml-auto truncate text-[11px] text-muted-foreground">{s.hint}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (effectiveCanSubmit && !submitting) onSubmit();
+        }}
+        className={cn(
+          'rounded-xl border border-input bg-card shadow-xs transition-colors focus-within:border-ring/60',
+          disabled && 'opacity-60',
+        )}
+      >
+        {(attachments.length > 0 || uploadingCount > 0 || attachError) && (
+          <div className="flex flex-wrap items-center gap-2 px-3 pt-2.5">
+            {attachments.map((att) => (
+              <div
+                key={att.id}
+                className="group relative flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 p-1 pr-2 text-[11px]"
+                title={att.name}
+              >
+                <img
+                  src={att.url}
+                  alt={att.name}
+                  className="size-8 rounded object-cover"
+                />
+                <span className="max-w-[120px] truncate text-muted-foreground">{att.name}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${att.name}`}
+                  onClick={() => onAttachmentsChange?.(attachments.filter((x) => x.id !== att.id))}
+                  className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="size-3" />
+                </button>
+              </div>
+            ))}
+            {uploadingCount > 0 && (
+              <div className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 text-[11px] text-muted-foreground">
+                <Loader2 className="size-3.5 animate-spin" />
+                Uploading image…
+              </div>
+            )}
+            {attachError && <span className="text-[11px] text-destructive">{attachError}</span>}
+          </div>
+        )}
+        <textarea
+          ref={textareaRef}
+          rows={rows}
+          value={value}
+          disabled={disabled}
+          onPaste={handlePaste}
+          onChange={(e) => {
+            onChange(e.target.value);
+            setCursor(e.target.selectionStart ?? e.target.value.length);
+            setDismissedAt(null);
+          }}
+          onClick={syncCursor}
+          onKeyUp={(e) => {
+            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) syncCursor();
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder={placeholder}
+          className="block max-h-60 min-h-12 w-full resize-none bg-transparent px-3.5 pt-3 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        />
+        <div className="flex items-center gap-1 px-2 pb-2 pt-1">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(e) => handleAttachFiles(e.target.files)}
+          />
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            title="Attach file reference"
+            disabled={disabled}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            <Paperclip className="size-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            title="Slash commands (/)"
+            disabled={disabled}
+            onClick={() => insertTrigger('/')}
+          >
+            <span className="font-mono text-xs font-semibold">/</span>
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            title="Mention skill or file (@)"
+            disabled={disabled}
+            onClick={() => insertTrigger('@')}
+          >
+            <AtSign className="size-3.5" />
+          </Button>
+          {toolbar}
+          <Separator vertical className="mx-0.5" />
+          <Button
+            variant="ghost"
+            size="xs"
+            title="Plan mode: prefixes prompt with /plan"
+            disabled={disabled}
+            aria-pressed={planMode}
+            onClick={togglePlanMode}
+            className={cn(planMode && 'bg-accent text-foreground')}
+          >
+            <ListChecks className="size-3.5" />
+            Plan
+          </Button>
+
+          <div className="ml-auto flex items-center gap-1">
+            {toolbarRight}
+            {busy ? (
+              <Button variant="secondary" size="icon-sm" title="Stop" onClick={onStop} className="rounded-full">
+                <Square className="size-3 fill-current" />
+              </Button>
+            ) : (
+              <Button
+                type="submit"
+                size="icon-sm"
+                title="Send (Enter)"
+                disabled={disabled || submitting || !effectiveCanSubmit}
+                className="rounded-full"
+              >
+                {submitting ? <Loader2 className="size-4 animate-spin" /> : <ArrowUp className="size-4" />}
+              </Button>
+            )}
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}

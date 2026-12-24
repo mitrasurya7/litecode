@@ -1,0 +1,339 @@
+package api
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"litecode/internal/db"
+	"litecode/internal/git"
+	"litecode/internal/pty"
+)
+
+type ProviderInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Command   string `json:"command"`
+	Installed bool   `json:"installed"`
+}
+
+type ProviderAccount struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Command      string `json:"command"`
+	GlobalConfig string `json:"global_config"`
+	ScopeDir     string `json:"scope_dir"`
+	LoginCmd     string `json:"login_cmd"`
+	LoginLabel   string `json:"login_label"`
+	Installed    bool   `json:"installed"`
+	Authenticated bool  `json:"authenticated"`
+	LoginRunning bool   `json:"login_running"`
+}
+
+type providerDef struct {
+	id           string
+	name         string
+	cmd          string
+	globalConfig string
+	stateSubdir  string
+	loginCmd     string
+	loginLabel   string
+}
+
+var knownProviders = []providerDef{
+	{"agy", "Antigravity (agy)", "agy", "~/.gemini", ".gemini", "agy acp --login", "Google"},
+	{"omp", "OMP (Oh My Pi)", "omp", "~/.omp", ".omp", "omp", "OMP"},
+	{"codex", "Codex", "codex", "~/.codex", ".codex", "codex login", "OpenAI"},
+	{"claude", "Claude Code", "claude", "~/.claude", ".claude", "claude login", "Anthropic"},
+	{"opencode", "OpenCode", "opencode", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode"},
+}
+
+func findProvider(id string) (providerDef, bool) {
+	for _, p := range knownProviders {
+		if p.id == id {
+			return p, true
+		}
+	}
+	return providerDef{}, false
+}
+
+func findProviderByCommand(cmd string) (providerDef, bool) {
+	fields := strings.Fields(strings.TrimSpace(cmd))
+	if len(fields) == 0 {
+		return providerDef{}, false
+	}
+	bin := filepath.Base(fields[0])
+	for _, p := range knownProviders {
+		if bin == p.cmd {
+			return p, true
+		}
+	}
+	return providerDef{}, false
+}
+
+func (s *Server) accountScopeDir(p providerDef) string {
+	// Keep Antigravity's existing ~/.litecode/acp-home so current users stay signed in.
+	if p.id == "agy" {
+		return s.acpMgr.Home()
+	}
+	return filepath.Join(filepath.Dir(s.acpMgr.Home()), "accounts", p.id)
+}
+
+func accountLoginSessionID(providerID string) string {
+	if providerID == "agy" {
+		return acpLoginSessionID
+	}
+	return "account-login-" + providerID
+}
+
+func hasDirEntries(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == "log" || name == "logs" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request) {
+	out := make([]ProviderInfo, 0, len(knownProviders))
+	for _, p := range knownProviders {
+		_, err := exec.LookPath(p.cmd)
+		out = append(out, ProviderInfo{
+			ID:        p.id,
+			Name:      p.name,
+			Command:   p.cmd,
+			Installed: err == nil,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string][]ProviderInfo{"providers": out})
+}
+
+func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
+	out := make([]ProviderAccount, 0, len(knownProviders))
+	for _, p := range knownProviders {
+		scopeDir := s.accountScopeDir(p)
+		_, lookErr := exec.LookPath(p.cmd)
+		_, loginActiveErr := s.ptyMgr.Get(accountLoginSessionID(p.id))
+		auth := false
+		if p.id == "agy" {
+			auth = hasACPAuthData(scopeDir)
+		} else if p.id == "omp" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				auth = hasDirEntries(filepath.Join(home, p.stateSubdir))
+			}
+		} else {
+			auth = hasDirEntries(filepath.Join(scopeDir, p.stateSubdir))
+		}
+		out = append(out, ProviderAccount{
+			ID:            p.id,
+			Name:          p.name,
+			Command:       p.cmd,
+			GlobalConfig:  p.globalConfig,
+			ScopeDir:      scopeDir,
+			LoginCmd:      p.loginCmd,
+			LoginLabel:    p.loginLabel,
+			Installed:     lookErr == nil,
+			Authenticated: auth,
+			LoginRunning:  loginActiveErr == nil,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string][]ProviderAccount{"accounts": out})
+}
+
+func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "provider")
+	p, ok := findProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown provider")
+		return
+	}
+	if _, err := exec.LookPath(p.cmd); err != nil {
+		writeError(w, http.StatusNotFound, p.cmd+" CLI not found on PATH")
+		return
+	}
+	scopeDir := s.accountScopeDir(p)
+	if err := os.MkdirAll(scopeDir, 0o700); err != nil {
+		writeError(w, http.StatusInternalServerError, "create account scope: "+err.Error())
+		return
+	}
+	sessionID := accountLoginSessionID(p.id)
+	_ = s.ptyMgr.Stop(sessionID)
+	var env []string
+	if p.id != "omp" {
+		env = pty.ACPEnv(scopeDir)
+	}
+	if _, err := s.ptyMgr.StartWithEnv(sessionID, scopeDir, p.loginCmd, env, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "start login: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"provider":   p.id,
+		"session_id": sessionID,
+		"scope_dir":  scopeDir,
+		"login_cmd":  p.loginCmd,
+	})
+}
+
+func (s *Server) handleAccountLogout(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "provider")
+	p, ok := findProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown provider")
+		return
+	}
+	if p.id == "omp" {
+		writeError(w, http.StatusBadRequest, "omp uses global ~/.omp credentials; manage login directly in omp")
+		return
+	}
+	_ = s.ptyMgr.Stop(accountLoginSessionID(p.id))
+	target := filepath.Join(s.accountScopeDir(p), p.stateSubdir)
+	if err := os.RemoveAll(target); err != nil {
+		writeError(w, http.StatusInternalServerError, "clear isolated account state: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out", "provider": p.id})
+}
+
+func (s *Server) handleWorkspaceBranches(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	ws, err := s.store.GetWorkspace(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "branch", "--format=%(refname:short)")
+	cmd.Dir = ws.RepoPath
+	out, err := cmd.Output()
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string][]string{"branches": {"HEAD"}})
+		return
+	}
+
+	branches := []string{"HEAD"}
+	seen := map[string]bool{"HEAD": true}
+	for _, line := range strings.Split(string(out), "\n") {
+		b := strings.TrimSpace(line)
+		if b != "" && !seen[b] {
+			seen[b] = true
+			branches = append(branches, b)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string][]string{"branches": branches})
+}
+
+func (s *Server) handleSessionShellStart(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	shellID := "shell-" + id
+	if _, err := s.ptyMgr.Get(shellID); err == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"shell_id": shellID})
+		return
+	}
+	if _, err := s.ptyMgr.Start(shellID, root, "sh", func(int, error) {}); err != nil {
+		writeError(w, http.StatusInternalServerError, "start shell: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"shell_id": shellID})
+}
+
+type createPRRequest struct {
+	Title string `json:"title"`
+	Body  string `json:"body"`
+}
+
+func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if _, err := exec.LookPath("gh"); err != nil {
+		writeError(w, http.StatusFailedDependency, "GitHub CLI (gh) is not installed on PATH")
+		return
+	}
+
+	var req createPRRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		title = sess.Title
+	}
+	if title == "" {
+		title = sess.BranchName
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+
+	// Stage and commit any uncommitted worktree changes first.
+	if status, _ := git.Status(ctx, sess.WorktreePath); strings.TrimSpace(status) != "" {
+		if out, err := runGitIn(ctx, sess.WorktreePath, "add", "-A"); err != nil {
+			writeError(w, http.StatusConflict, "git add failed: "+strings.TrimSpace(string(out)))
+			return
+		}
+		if out, err := runGitIn(ctx, sess.WorktreePath, "commit", "-m", title); err != nil {
+			writeError(w, http.StatusConflict, "git commit failed: "+strings.TrimSpace(string(out)))
+			return
+		}
+	}
+
+	if out, err := runGitIn(ctx, sess.WorktreePath, "push", "-u", "origin", sess.BranchName); err != nil {
+		writeError(w, http.StatusConflict, "git push failed: "+strings.TrimSpace(string(out)))
+		return
+	}
+
+	args := []string{"pr", "create", "--title", title, "--body", req.Body}
+	cmd := exec.CommandContext(ctx, "gh", args...)
+	cmd.Dir = sess.WorktreePath
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		writeError(w, http.StatusConflict, "gh pr create failed: "+strings.TrimSpace(string(out)))
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "created",
+		"url":    strings.TrimSpace(string(out)),
+	})
+}
+
+func runGitIn(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "git", args...)
+	cmd.Dir = dir
+	return cmd.CombinedOutput()
+}

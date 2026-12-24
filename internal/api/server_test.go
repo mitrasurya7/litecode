@@ -1,0 +1,379 @@
+package api
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"litecode/internal/db"
+	"litecode/internal/pty"
+)
+
+func initRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("config", "user.email", "test@litecode.local")
+	runGit("config", "user.name", "LiteCode Test")
+	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+	return dir
+}
+
+func TestEndToEndWorkspaceSessionStreamDiffMergeDelete(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := initRepo(t)
+
+	// 1. Register workspace
+	body, _ := json.Marshal(map[string]string{
+		"name":      "demo",
+		"repo_path": repoDir,
+	})
+	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", resp.StatusCode, err)
+	}
+	var ws db.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&ws); err != nil {
+		t.Fatalf("decode workspace: %v", err)
+	}
+	resp.Body.Close()
+
+	// 2. Create session that edits app.txt inside its worktree and prints a marker
+	sessReq, _ := json.Marshal(map[string]string{
+		"workspace_id":  ws.ID,
+		"title":         "update app.txt",
+		"agent_command": "echo 'v2' >> app.txt && echo AGENT_DONE && sleep 5",
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", resp.StatusCode, err)
+	}
+	var sess db.Session
+	if err := json.NewDecoder(resp.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	resp.Body.Close()
+
+	// 3. Stream PTY output via WebSocket
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/sessions/" + sess.ID + "/stream"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+
+	var output strings.Builder
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	for !strings.Contains(output.String(), "AGENT_DONE") {
+		_, msg, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("ws read: %v (output=%q)", err, output.String())
+		}
+		output.Write(msg)
+	}
+	conn.Close()
+
+	// 4. Inspect diff
+	resp, err = http.Get(srv.URL + "/api/sessions/" + sess.ID + "/diff")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET diff: status=%v err=%v", resp.StatusCode, err)
+	}
+	var diffResp map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&diffResp)
+	resp.Body.Close()
+	if !strings.Contains(diffResp["diff"], "+v2") {
+		t.Fatalf("expected +v2 in diff, got %q", diffResp["diff"])
+	}
+
+	// 5. Merge changes into main repo
+	resp, err = http.Post(srv.URL+"/api/sessions/"+sess.ID+"/merge", "application/json", bytes.NewBufferString(`{"message":"apply v2"}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST merge: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	merged, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
+	if err != nil || string(merged) != "v1\nv2\n" {
+		t.Fatalf("expected merged file v1\\nv2\\n, got %q (err=%v)", string(merged), err)
+	}
+
+	// 6. Delete session and verify worktree cleanup
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID, nil)
+	resp, err = http.DefaultClient.Do(delReq)
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE session: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	if _, err := os.Stat(sess.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree removed, err=%v", err)
+	}
+}
+
+func TestMergeWithCleanupRemovesWorktreeAndSession(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := initRepo(t)
+
+	wsBody, _ := json.Marshal(map[string]string{"name": "demo", "repo_path": repoDir})
+	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(wsBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", resp.StatusCode, err)
+	}
+	var ws db.Workspace
+	_ = json.NewDecoder(resp.Body).Decode(&ws)
+	resp.Body.Close()
+
+	sessBody, _ := json.Marshal(map[string]string{
+		"workspace_id":  ws.ID,
+		"title":         "cleanup test",
+		"agent_command": "echo 'v3' >> app.txt",
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", resp.StatusCode, err)
+	}
+	var sess db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&sess)
+	resp.Body.Close()
+
+	// Wait briefly for the shell command to finish writing.
+	time.Sleep(150 * time.Millisecond)
+
+	resp, err = http.Post(
+		srv.URL+"/api/sessions/"+sess.ID+"/merge",
+		"application/json",
+		bytes.NewBufferString(`{"message":"apply v3","cleanup":true}`),
+	)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST merge cleanup: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	merged, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
+	if err != nil || string(merged) != "v1\nv3\n" {
+		t.Fatalf("expected v1\\nv3\\n, got %q (err=%v)", string(merged), err)
+	}
+	if _, err := os.Stat(sess.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected worktree removed after merge cleanup, err=%v", err)
+	}
+	resp, err = http.Get(srv.URL + "/api/sessions/" + sess.ID)
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 after merge cleanup, got status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+}
+
+func TestParallelSessionsAcrossWorkspaces(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	createWS := func(name string) db.Workspace {
+		t.Helper()
+		repoDir := initRepo(t)
+		body, _ := json.Marshal(map[string]string{"name": name, "repo_path": repoDir})
+		resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("POST /api/workspaces %s: status=%v err=%v", name, resp.StatusCode, err)
+		}
+		defer resp.Body.Close()
+		var ws db.Workspace
+		_ = json.NewDecoder(resp.Body).Decode(&ws)
+		return ws
+	}
+
+	ws1 := createWS("repo-a")
+	ws2 := createWS("repo-b")
+
+	type job struct {
+		wsID   string
+		marker string
+	}
+	jobs := []job{
+		{ws1.ID, "JOB_A1"},
+		{ws1.ID, "JOB_A2"},
+		{ws2.ID, "JOB_B1"},
+	}
+
+	errCh := make(chan error, len(jobs))
+	for _, j := range jobs {
+		go func(j job) {
+			body, _ := json.Marshal(map[string]string{
+				"workspace_id":  j.wsID,
+				"title":         j.marker,
+				"agent_command": "echo " + j.marker + " && sleep 1",
+			})
+			resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(body))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			var sess db.Session
+			_ = json.NewDecoder(resp.Body).Decode(&sess)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusCreated {
+				errCh <- http.ErrAbortHandler
+				return
+			}
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/sessions/" + sess.ID + "/stream"
+			conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer conn.Close()
+
+			var out strings.Builder
+			_ = conn.SetReadDeadline(time.Now().Add(4 * time.Second))
+			for !strings.Contains(out.String(), j.marker) {
+				_, msg, err := conn.ReadMessage()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				out.Write(msg)
+			}
+
+			delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID, nil)
+			delResp, err := http.DefaultClient.Do(delReq)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			delResp.Body.Close()
+			errCh <- nil
+		}(j)
+	}
+
+	for range jobs {
+		if err := <-errCh; err != nil {
+			t.Fatalf("parallel session failed: %v", err)
+		}
+	}
+}
+
+func TestBuildAgentCommandQuoting(t *testing.T) {
+	got := buildAgentCommand("agy --sandbox", "fix user's login bug")
+	want := "agy --sandbox -i 'fix user'\"'\"'s login bug'"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if unchanged := buildAgentCommand("sh", "hello"); unchanged != "sh" {
+		t.Fatalf("expected non-agy command unchanged, got %q", unchanged)
+	}
+	if gotCodex := buildAgentCommand("codex", "fix bug"); gotCodex != "codex 'fix bug'" {
+		t.Fatalf("expected codex command with quoted prompt, got %q", gotCodex)
+	}
+	if gotClaude := buildAgentCommand("claude", "fix it's test"); gotClaude != "claude 'fix it'\"'\"'s test'" {
+		t.Fatalf("expected claude command with quoted prompt, got %q", gotClaude)
+	}
+	if p, ok := findProviderByCommand("/usr/local/bin/codex --model o3"); !ok || p.id != "codex" {
+		t.Fatalf("expected codex provider match, got %+v ok=%v", p, ok)
+	}
+	if p, ok := findProviderByCommand("claude"); !ok || p.id != "claude" {
+		t.Fatalf("expected claude provider match, got %+v ok=%v", p, ok)
+	}
+	if _, ok := findProviderByCommand("bash"); ok {
+		t.Fatal("expected bash not to match any provider")
+	}
+}
+
+func TestBuildResumeContextPreservesMultilineOrder(t *testing.T) {
+	raw := []string{
+		`{"type":"user","text":"halo"}`,
+		`{"type":"assistant_chunk","text":"Halo!\n"}`,
+		`{"type":"assistant_chunk","text":"Ada yang bisa dibantu?"}`,
+		`{"type":"user","text":"kamu model apa"}`,
+		`{"type":"assistant_chunk","text":"Saya Gemini."}`,
+	}
+	got := buildResumeContext(raw, 4000)
+	wantSub := "User: halo\nAssistant: Halo!\nAda yang bisa dibantu?\nUser: kamu model apa\nAssistant: Saya Gemini."
+	if !strings.Contains(got, wantSub) {
+		t.Fatalf("unexpected resume context:\n%s", got)
+	}
+}
+
+func TestCreateWorkspaceInitGit(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	plainDir := t.TempDir()
+
+	// Without init_git -> 400 friendly error
+	body, _ := json.Marshal(map[string]any{"name": "plain", "repo_path": plainDir})
+	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST /api/workspaces: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-git dir, got %d", resp.StatusCode)
+	}
+
+	// With init_git -> 201 and valid HEAD
+	body, _ = json.Marshal(map[string]any{"name": "plain", "repo_path": plainDir, "init_git": true})
+	resp, err = http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces init_git: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+}

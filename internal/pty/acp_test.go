@@ -1,0 +1,323 @@
+package pty
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestIsACPCommand(t *testing.T) {
+	if !IsACPCommand("agy acp --stdio --sandbox") {
+		t.Fatal("expected true for agy acp --stdio --sandbox")
+	}
+	if !IsACPCommand("agy acp") {
+		t.Fatal("expected true for agy acp")
+	}
+	if !IsACPCommand("omp --mode=acp") {
+		t.Fatal("expected true for omp --mode=acp")
+	}
+	if !IsACPCommand("omp --mode acp") {
+		t.Fatal("expected true for omp --mode acp")
+	}
+	if IsACPCommand("omp --mode=text") {
+		t.Fatal("expected false for omp --mode=text")
+	}
+	if IsACPCommand("omp --mode") {
+		t.Fatal("expected false for omp --mode")
+	}
+	if IsACPCommand("agy --sandbox") {
+		t.Fatal("expected false for agy --sandbox")
+	}
+	if IsACPCommand("sh") {
+		t.Fatal("expected false for sh")
+	}
+}
+
+func TestACPManagerConfigOptionsHandshake(t *testing.T) {
+	mock := `import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-omp"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId":"sess-omp-1",
+            "configOptions":[
+                {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]},
+                {"id":"model","category":"model","currentValue":"m1","options":[{"value":"m1","name":"Model 1","description":"First"}]}
+            ]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_config_option":
+        params = msg.get("params", {})
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "configOptions":[{"id":params.get("configId"),"category":"model","currentValue":params.get("value"),"options":[]}]
+        }}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_model":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"Unknown ACP ext method: session/set_model"}}) + "\n")
+        sys.stdout.flush()
+`
+	script := filepath.Join(t.TempDir(), "mock_omp_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	defer mgr.CloseAll()
+
+	proc, err := mgr.Start("omp-test", t.TempDir(), "python3 "+script, "", nil)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	_, ch, unsub := proc.Subscribe()
+	defer unsub()
+
+	deadline := time.After(5 * time.Second)
+	var gotModel, gotMode bool
+	for !(gotModel && gotMode) {
+		select {
+		case ev := <-ch:
+			if ev.Type == "meta" && len(ev.Models) == 1 && ev.Models[0].ID == "m1" && ev.CurrentModel == "m1" {
+				gotModel = true
+			}
+			if ev.Type == "meta" && len(ev.Modes) == 2 && ev.CurrentMode == "default" {
+				gotMode = true
+			}
+			if ev.Type == "error" {
+				t.Fatalf("unexpected error: %s", ev.Text)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for configOptions meta (gotModel=%v gotMode=%v)", gotModel, gotMode)
+		}
+	}
+	if err := proc.SetModel("m2"); err != nil {
+		t.Fatalf("SetModel via configOptions failed: %v", err)
+	}
+}
+
+func TestACPManagerHandshakePromptAndStream(t *testing.T) {
+	// Tiny mock ACP server written in Python (no external deps).
+	mock := `import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0",
+            "id":mid,
+            "result":{
+                "sessionId":"mock-sess-1",
+                "models":{
+                    "currentModelId":"model-a",
+                    "availableModels":[{"modelId":"model-a","name":"Model A"},{"modelId":"model-b","name":"Model B"}]
+                },
+                "modes":{
+                    "currentModeId":"auto",
+                    "availableModes":[{"id":"auto","name":"Auto"},{"id":"plan","name":"Plan"}]
+                }
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_model":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_mode":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"read main.go","status":"completed"}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"mock-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello from mock ACP"}}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+`
+	dir := t.TempDir()
+	script := filepath.Join(dir, "mock_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o755); err != nil {
+		t.Fatalf("write mock: %v", err)
+	}
+
+	mgr := NewACPManager()
+	defer mgr.CloseAll()
+
+	proc, err := mgr.Start("acp-1", dir, "python3 "+script, "hi", nil)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	snapshot, ch, unsub := proc.Subscribe()
+	defer unsub()
+
+	var assistant strings.Builder
+	sawTool := false
+	sawDone := false
+	sawMeta := false
+
+	process := func(ev ACPEvent) {
+		switch ev.Type {
+		case "meta":
+			if len(ev.Models) == 2 && ev.CurrentModel == "model-a" && len(ev.Modes) == 2 && ev.CurrentMode == "auto" {
+				sawMeta = true
+			}
+		case "assistant_chunk":
+			assistant.WriteString(ev.Text)
+		case "tool_call":
+			if ev.Title == "read main.go" && ev.Status == "completed" {
+				sawTool = true
+			}
+		case "turn_done":
+			sawDone = true
+		}
+	}
+
+	for _, ev := range snapshot {
+		process(ev)
+	}
+
+	timeout := time.After(4 * time.Second)
+	for !sawDone {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("channel closed early, assistant=%q", assistant.String())
+			}
+			process(ev)
+		case <-timeout:
+			t.Fatalf("timed out waiting for ACP turn_done, assistant=%q tool=%v", assistant.String(), sawTool)
+		}
+	}
+
+	if assistant.String() != "Hello from mock ACP" {
+		t.Fatalf("unexpected assistant output: %q", assistant.String())
+	}
+	if !sawTool {
+		t.Fatal("expected to receive tool_call event")
+	}
+	if !sawMeta {
+		t.Fatal("expected to receive meta event with models and modes")
+	}
+	if err := proc.SetModel("model-b"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if err := proc.SetMode("plan"); err != nil {
+		t.Fatalf("SetMode: %v", err)
+	}
+
+	if err := mgr.Stop("acp-1"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestACPEnvIsolation(t *testing.T) {
+	home := t.TempDir()
+	env := ACPEnv(home)
+	wantHome := "HOME=" + home
+	wantCfg := "XDG_CONFIG_HOME=" + filepath.Join(home, ".config")
+	wantData := "XDG_DATA_HOME=" + filepath.Join(home, ".local", "share")
+
+	foundHome, foundCfg, foundData := false, false, false
+	for _, kv := range env {
+		switch kv {
+		case wantHome:
+			foundHome = true
+		case wantCfg:
+			foundCfg = true
+		case wantData:
+			foundData = true
+		}
+	}
+	if !foundHome || !foundCfg || !foundData {
+		t.Fatalf("missing isolated env vars: home=%v cfg=%v data=%v", foundHome, foundCfg, foundData)
+	}
+}
+
+func TestNormalizePermissionMode(t *testing.T) {
+	cases := map[string]string{
+		"":                  PermissionApprovalRequired,
+		"unknown":           PermissionApprovalRequired,
+		"approval-required": PermissionApprovalRequired,
+		"auto-accept-edits": PermissionAutoAcceptEdits,
+		"AUTO":              PermissionAuto,
+		"full-access":       PermissionFullAccess,
+	}
+	for in, want := range cases {
+		if got := NormalizePermissionMode(in); got != want {
+			t.Fatalf("NormalizePermissionMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestShouldAutoApprove(t *testing.T) {
+	// Approval required never auto-approves.
+	if shouldAutoApprove(PermissionApprovalRequired, "edit", "Edit main.go") {
+		t.Fatal("approval-required should not auto-approve edits")
+	}
+
+	// Auto-accept edits approves edits, rejects shell/read/delete.
+	if !shouldAutoApprove(PermissionAutoAcceptEdits, "edit", "Edit main.go") {
+		t.Fatal("auto-accept-edits should approve edit kind")
+	}
+	if !shouldAutoApprove(PermissionAutoAcceptEdits, "", "Write src/app.ts") {
+		t.Fatal("auto-accept-edits should approve write title")
+	}
+	if shouldAutoApprove(PermissionAutoAcceptEdits, "execute", "Run npm test") {
+		t.Fatal("auto-accept-edits should not approve execute kind")
+	}
+	if shouldAutoApprove(PermissionAutoAcceptEdits, "", "Run shell command") {
+		t.Fatal("auto-accept-edits should not approve shell command title")
+	}
+
+	// Auto approves edits and safe reads, rejects dangerous commands and deletes.
+	if !shouldAutoApprove(PermissionAuto, "read", "Read config.json") {
+		t.Fatal("auto should approve read kind")
+	}
+	if !shouldAutoApprove(PermissionAuto, "edit", "Edit app.go") {
+		t.Fatal("auto should approve edit kind")
+	}
+	if !shouldAutoApprove(PermissionAuto, "", "git status") {
+		t.Fatal("auto should approve git status")
+	}
+	if shouldAutoApprove(PermissionAuto, "", "rm -rf /tmp/foo") {
+		t.Fatal("auto should reject rm -rf")
+	}
+	if shouldAutoApprove(PermissionAuto, "delete", "Delete file") {
+		t.Fatal("auto should reject delete kind")
+	}
+
+	// Full access approves everything.
+	if !shouldAutoApprove(PermissionFullAccess, "execute", "rm -rf /tmp/foo") {
+		t.Fatal("full-access should approve all actions")
+	}
+}
+
+func TestPickAllowOption(t *testing.T) {
+	opts := []ACPPermissionOption{
+		{OptionID: "reject", Name: "Reject", Kind: "reject_once"},
+		{OptionID: "once", Name: "Allow once", Kind: "allow_once"},
+		{OptionID: "always", Name: "Allow always", Kind: "allow_always"},
+	}
+
+	got, ok := pickAllowOption(opts, PermissionAutoAcceptEdits)
+	if !ok || got.OptionID != "once" {
+		t.Fatalf("expected allow_once for auto-accept-edits, got %+v (ok=%v)", got, ok)
+	}
+
+	got, ok = pickAllowOption(opts, PermissionFullAccess)
+	if !ok || got.OptionID != "always" {
+		t.Fatalf("expected allow_always for full-access, got %+v (ok=%v)", got, ok)
+	}
+
+	_, ok = pickAllowOption([]ACPPermissionOption{{OptionID: "r", Name: "Deny", Kind: "reject_once"}}, PermissionFullAccess)
+	if ok {
+		t.Fatal("expected no allow option when only reject is present")
+	}
+}

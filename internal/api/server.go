@@ -1,0 +1,1045 @@
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/gorilla/websocket"
+
+	"litecode/internal/db"
+	"litecode/internal/git"
+	"litecode/internal/pty"
+)
+
+type Server struct {
+	store    *db.Store
+	ptyMgr   *pty.Manager
+	acpMgr   *pty.ACPManager
+	router   chi.Router
+	upgrader websocket.Upgrader
+}
+
+func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
+	acpMgr := pty.NewACPManager()
+	acpMgr.SetPersistHandler(func(sessionID string, ev pty.ACPEvent) {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = store.AppendSessionEvent(ctx, sessionID, string(raw))
+	})
+
+	s := &Server{
+		store:  store,
+		ptyMgr: ptyMgr,
+		acpMgr: acpMgr,
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 4096,
+			CheckOrigin:     allowLocalOrigin,
+		},
+	}
+
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(localCORS)
+
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/health", s.handleHealth)
+		r.Post("/dialog/folder", s.handlePickFolder)
+		r.Post("/attachments", s.handleUploadAttachment)
+		r.Get("/attachments/{name}", s.handleGetAttachment)
+		r.Get("/ides", s.handleListIDEs)
+		r.Post("/open", s.handleOpenInIDE)
+		r.Get("/providers", s.handleListProviders)
+		r.Get("/accounts", s.handleListAccounts)
+		r.Post("/accounts/{provider}/login", s.handleAccountLogin)
+		r.Post("/accounts/{provider}/logout", s.handleAccountLogout)
+		r.Get("/custom-providers", s.handleListCustomProviders)
+		r.Post("/custom-providers", s.handleCreateCustomProvider)
+		r.Post("/custom-providers/fetch-models", s.handleFetchCustomProviderModels)
+		r.Delete("/custom-providers/{id}", s.handleDeleteCustomProvider)
+		r.Post("/custom-providers/{id}/test", s.handleTestCustomProvider)
+
+		r.Get("/acp/status", s.handleACPStatus)
+		r.Get("/acp/models", s.handleACPModels)
+		r.Post("/acp/login", s.handleACPLogin)
+		r.Post("/acp/logout", s.handleACPLogout)
+
+		r.Get("/workspaces", s.handleListWorkspaces)
+		r.Post("/workspaces", s.handleCreateWorkspace)
+		r.Get("/workspaces/{id}/branches", s.handleWorkspaceBranches)
+		r.Delete("/workspaces/{id}", s.handleDeleteWorkspace)
+
+		r.Get("/sessions", s.handleListSessions)
+		r.Post("/sessions", s.handleCreateSession)
+		r.Get("/sessions/{id}", s.handleGetSession)
+		r.Get("/sessions/{id}/events", s.handleSessionEvents)
+		r.Get("/sessions/{id}/stream", s.handleSessionStream)
+		r.Post("/sessions/{id}/resume", s.handleResumeSession)
+		r.Get("/sessions/{id}/diff", s.handleSessionDiff)
+		r.Post("/sessions/{id}/pr", s.handleSessionCreatePR)
+		r.Post("/sessions/{id}/shell", s.handleSessionShellStart)
+		r.Get("/sessions/{id}/files", s.handleSessionFiles)
+		r.Get("/sessions/{id}/search-files", s.handleSessionSearchFiles)
+		r.Get("/sessions/{id}/file", s.handleSessionFile)
+		r.Get("/sessions/{id}/file/raw", s.handleSessionFileRaw)
+		r.Post("/sessions/{id}/merge", s.handleSessionMerge)
+		r.Delete("/sessions/{id}", s.handleDeleteSession)
+	})
+
+	if staticHandler != nil {
+		r.Handle("/*", staticHandler)
+	} else {
+		r.Get("/", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]string{
+				"service": "litecode",
+				"status":  "running",
+			})
+		})
+	}
+
+	s.router = r
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.router.ServeHTTP(w, r)
+}
+
+func (s *Server) Close() {
+	if s.acpMgr != nil {
+		s.acpMgr.CloseAll()
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
+	path, cancelled, err := pickFolder(r.Context())
+	if errors.Is(err, errNoFolderDialog) {
+		writeError(w, http.StatusNotImplemented, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":      path,
+		"cancelled": cancelled,
+	})
+}
+
+const acpLoginSessionID = "acp-login"
+
+// hasACPAuthData checks whether LiteCode's isolated ACP home has any non-log
+// state written inside .gemini/ without ever reading credential file contents.
+func hasACPAuthData(acpHome string) bool {
+	root := filepath.Join(acpHome, ".gemini", "antigravity-cli")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if name == "log" || name == "logs" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (s *Server) handleACPStatus(w http.ResponseWriter, _ *http.Request) {
+	home := s.acpMgr.Home()
+	_, lookErr := exec.LookPath("agy")
+	_, loginActiveErr := s.ptyMgr.Get(acpLoginSessionID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"acp_home":      home,
+		"installed":     lookErr == nil,
+		"authenticated": hasACPAuthData(home),
+		"login_running": loginActiveErr == nil,
+	})
+}
+
+func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
+	models, modes := s.acpMgr.CachedMeta()
+	if len(models) > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models": models,
+			"modes":  modes,
+			"source": "acp_live",
+		})
+		return
+	}
+
+	if _, err := exec.LookPath("agy"); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models": []pty.ACPOption{},
+			"modes":  []pty.ACPOption{},
+			"source": "none",
+		})
+		return
+	}
+
+	home := s.acpMgr.Home()
+	_ = os.MkdirAll(home, 0o700)
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "agy", "models")
+	cmd.Env = pty.ACPEnv(home)
+	out, err := cmd.Output()
+	if err == nil {
+		parsed := parseAgyModelsOutput(string(out))
+		if len(parsed) > 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"models": parsed,
+				"modes":  modes,
+				"source": "agy_models",
+			})
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": []pty.ACPOption{},
+		"modes":  modes,
+		"source": "none",
+	})
+}
+
+func parseAgyModelsOutput(raw string) []pty.ACPOption {
+	lines := strings.Split(raw, "\n")
+	out := make([]pty.ACPOption, 0)
+	seen := make(map[string]struct{})
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		// Skip log lines or table headers.
+		if strings.HasPrefix(line, "I") && len(line) > 5 && line[1] >= '0' && line[1] <= '9' {
+			continue
+		}
+		if strings.HasPrefix(line, "E") && len(line) > 5 && line[1] >= '0' && line[1] <= '9' {
+			continue
+		}
+		if strings.HasPrefix(lower, "available models") || strings.HasPrefix(lower, "model") && strings.Contains(lower, "description") {
+			continue
+		}
+		if strings.HasPrefix(line, "---") || strings.HasPrefix(line, "===") {
+			continue
+		}
+		// Strip bullet prefixes like "* " or "- ".
+		line = strings.TrimLeft(line, "*-• ")
+		if line == "" {
+			continue
+		}
+		id := line
+		name := line
+		if parts := strings.SplitN(line, "  ", 2); len(parts) == 2 {
+			id = strings.TrimSpace(parts[0])
+			name = strings.TrimSpace(parts[1])
+		} else if parts := strings.SplitN(line, "\t", 2); len(parts) == 2 {
+			id = strings.TrimSpace(parts[0])
+			name = strings.TrimSpace(parts[1])
+		}
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, pty.ACPOption{ID: id, Name: name})
+	}
+	return out
+}
+
+func (s *Server) handleACPLogin(w http.ResponseWriter, _ *http.Request) {
+	if _, err := exec.LookPath("agy"); err != nil {
+		writeError(w, http.StatusNotFound, "agy CLI not found on PATH")
+		return
+	}
+	home := s.acpMgr.Home()
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		writeError(w, http.StatusInternalServerError, "create acp home: "+err.Error())
+		return
+	}
+	_ = s.ptyMgr.Stop(acpLoginSessionID)
+	if _, err := s.ptyMgr.StartWithEnv(acpLoginSessionID, home, "agy acp --login", pty.ACPEnv(home), nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "start acp login: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"session_id": acpLoginSessionID,
+		"acp_home":   home,
+	})
+}
+
+func (s *Server) handleACPLogout(w http.ResponseWriter, _ *http.Request) {
+	_ = s.ptyMgr.Stop(acpLoginSessionID)
+	geminiDir := filepath.Join(s.acpMgr.Home(), ".gemini")
+	if err := os.RemoveAll(geminiDir); err != nil {
+		writeError(w, http.StatusInternalServerError, "clear isolated acp state: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
+	list, err := s.store.ListWorkspaces(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+type createWorkspaceRequest struct {
+	Name     string `json:"name"`
+	RepoPath string `json:"repo_path"`
+	InitGit  bool   `json:"init_git,omitempty"`
+}
+
+func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
+	var req createWorkspaceRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	req.RepoPath = strings.TrimSpace(req.RepoPath)
+	if req.RepoPath == "" {
+		writeError(w, http.StatusBadRequest, "repo_path is required")
+		return
+	}
+	absPath, err := filepath.Abs(req.RepoPath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid repo_path: "+err.Error())
+		return
+	}
+	if err := git.ValidateRepo(r.Context(), absPath); err != nil {
+		if !req.InitGit {
+			writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
+			return
+		}
+		if out, initErr := runGitIn(r.Context(), absPath, "init"); initErr != nil {
+			writeError(w, http.StatusBadRequest, "git init failed: "+strings.TrimSpace(string(out)))
+			return
+		}
+		// Empty initial commit gives git worktree a valid HEAD without staging untracked files (like .env).
+		if out, commitErr := runGitIn(r.Context(), absPath, "-c", "user.name=LiteCode", "-c", "user.email=litecode@local", "commit", "--allow-empty", "-m", "chore: initial commit"); commitErr != nil {
+			writeError(w, http.StatusBadRequest, "initial commit failed: "+strings.TrimSpace(string(out)))
+			return
+		}
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = filepath.Base(absPath)
+	}
+
+	ws, err := s.store.CreateWorkspace(r.Context(), db.Workspace{
+		ID:       newID(),
+		Name:     name,
+		RepoPath: absPath,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, ws)
+}
+
+func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	ws, err := s.store.GetWorkspace(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	sessions, err := s.store.ListSessions(r.Context(), ws.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, sess := range sessions {
+		_ = s.ptyMgr.Stop(sess.ID)
+		_ = s.acpMgr.Stop(sess.ID)
+		_ = git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName)
+	}
+
+	if err := s.store.DeleteWorkspace(r.Context(), ws.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	workspaceID := r.URL.Query().Get("workspace_id")
+	list, err := s.store.ListSessions(r.Context(), workspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+type createSessionRequest struct {
+	WorkspaceID    string `json:"workspace_id"`
+	Title          string `json:"title"`
+	AgentCommand   string `json:"agent_command"`
+	Prompt         string `json:"prompt"`
+	ModelID        string `json:"model_id"`
+	ModeID         string `json:"mode_id"`
+	PermissionMode string `json:"permission_mode"`
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req createSessionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.WorkspaceID = strings.TrimSpace(req.WorkspaceID)
+	req.AgentCommand = strings.TrimSpace(req.AgentCommand)
+	req.Prompt = strings.TrimSpace(req.Prompt)
+	if req.WorkspaceID == "" || req.AgentCommand == "" {
+		writeError(w, http.StatusBadRequest, "workspace_id and agent_command are required")
+		return
+	}
+
+	ws, err := s.store.GetWorkspace(r.Context(), req.WorkspaceID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	title := strings.TrimSpace(req.Title)
+	if title == "" && req.Prompt != "" {
+		firstLine := strings.SplitN(req.Prompt, "\n", 2)[0]
+		if len(firstLine) > 64 {
+			firstLine = firstLine[:61] + "..."
+		}
+		title = firstLine
+	}
+
+	launchCmd := buildAgentCommand(req.AgentCommand, req.Prompt)
+
+	id := newID()
+	branchName := "litecode/" + id
+	worktreePath := filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
+
+	if err := git.WorktreeAdd(r.Context(), ws.RepoPath, worktreePath, branchName); err != nil {
+		writeError(w, http.StatusInternalServerError, "create worktree: "+err.Error())
+		return
+	}
+
+	sess, err := s.store.CreateSession(r.Context(), db.Session{
+		ID:           id,
+		WorkspaceID:  ws.ID,
+		Title:        title,
+		BranchName:   branchName,
+		WorktreePath: worktreePath,
+		AgentCommand: req.AgentCommand,
+		Status:       "running",
+	})
+	if err != nil {
+		_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	onExit := s.sessionOnExit(id)
+
+	if pty.IsACPCommand(req.AgentCommand) {
+		opts := pty.ACPStartOptions{
+			InitialPrompt:  req.Prompt,
+			InitialModel:   req.ModelID,
+			InitialMode:    req.ModeID,
+			PermissionMode: req.PermissionMode,
+		}
+		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, req.AgentCommand, opts, onExit); err != nil {
+			_ = s.store.DeleteSession(r.Context(), id)
+			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			writeError(w, http.StatusInternalServerError, "start acp agent: "+err.Error())
+			return
+		}
+	} else {
+		var startErr error
+		if p, ok := findProviderByCommand(req.AgentCommand); ok {
+			// Wrap provider CLIs in their isolated account scope so global user configs stay untouched.
+			scopeDir := s.accountScopeDir(p)
+			if err := os.MkdirAll(scopeDir, 0o700); err != nil {
+				_ = s.store.DeleteSession(r.Context(), id)
+				_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+				writeError(w, http.StatusInternalServerError, "create account scope: "+err.Error())
+				return
+			}
+			_, startErr = s.ptyMgr.StartWithEnv(id, worktreePath, launchCmd, pty.ACPEnv(scopeDir), onExit)
+		} else {
+			_, startErr = s.ptyMgr.Start(id, worktreePath, launchCmd, onExit)
+		}
+		if startErr != nil {
+			_ = s.store.DeleteSession(r.Context(), id)
+			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			writeError(w, http.StatusInternalServerError, "start agent: "+startErr.Error())
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) sessionOnExit(id string) pty.ExitHandler {
+	return func(exitCode int, _ error) {
+		status := "completed"
+		if exitCode != 0 {
+			status = "error"
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.store.UpdateSessionStatus(ctx, id, status)
+	}
+}
+
+type resumeSessionRequest struct {
+	Prompt         string `json:"prompt,omitempty"`
+	ModelID        string `json:"model_id,omitempty"`
+	ModeID         string `json:"mode_id,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+}
+
+func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !pty.IsACPCommand(sess.AgentCommand) {
+		writeError(w, http.StatusBadRequest, "only ACP sessions can be resumed")
+		return
+	}
+
+	var req resumeSessionRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+	}
+
+	if proc, err := s.acpMgr.Get(id); err == nil {
+		if p := strings.TrimSpace(req.Prompt); p != "" {
+			if err := proc.Prompt(p); err != nil {
+				writeError(w, http.StatusConflict, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, sess)
+		return
+	}
+
+	if _, err := os.Stat(sess.WorktreePath); err != nil {
+		writeError(w, http.StatusGone, "session worktree no longer exists")
+		return
+	}
+
+	var ctxPrefix string
+	if rawEvents, err := s.store.ListSessionEvents(r.Context(), id); err == nil && len(rawEvents) > 0 {
+		ctxPrefix = buildResumeContext(rawEvents, 4000)
+	}
+
+	if err := s.store.UpdateSessionStatus(r.Context(), id, "running"); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess.Status = "running"
+
+	opts := pty.ACPStartOptions{
+		InitialPrompt:  req.Prompt,
+		InitialModel:   req.ModelID,
+		InitialMode:    req.ModeID,
+		PermissionMode: req.PermissionMode,
+		ContextPrefix:  ctxPrefix,
+	}
+	if _, err := s.acpMgr.StartWithOptions(id, sess.WorktreePath, sess.AgentCommand, opts, s.sessionOnExit(id)); err != nil {
+		_ = s.store.UpdateSessionStatus(r.Context(), id, "error")
+		writeError(w, http.StatusInternalServerError, "resume acp agent: "+err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func buildResumeContext(rawEvents []string, maxChars int) string {
+	type turn struct {
+		role string
+		text string
+	}
+	var turns []turn
+	for _, raw := range rawEvents {
+		var ev pty.ACPEvent
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "user":
+			if t := strings.TrimSpace(ev.Text); t != "" {
+				turns = append(turns, turn{role: "User", text: t})
+			}
+		case "assistant_chunk":
+			if ev.Text == "" {
+				continue
+			}
+			if len(turns) > 0 && turns[len(turns)-1].role == "Assistant" {
+				turns[len(turns)-1].text += ev.Text
+			} else {
+				turns = append(turns, turn{role: "Assistant", text: ev.Text})
+			}
+		}
+	}
+	if len(turns) == 0 {
+		return ""
+	}
+	var selected []string
+	total := 0
+	for i := len(turns) - 1; i >= 0; i-- {
+		entry := turns[i].role + ": " + strings.TrimSpace(turns[i].text)
+		if total+len(entry) > maxChars && len(selected) > 0 {
+			break
+		}
+		selected = append(selected, entry)
+		total += len(entry) + 1
+	}
+	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+		selected[i], selected[j] = selected[j], selected[i]
+	}
+	return "Previous conversation context (continue seamlessly from here):\n" +
+		strings.Join(selected, "\n") +
+		"\n\nLatest user message:\n"
+}
+
+// buildAgentCommand safely attaches an initial prompt for supported interactive CLIs (e.g. agy).
+func buildAgentCommand(baseCmd, prompt string) string {
+	if prompt == "" {
+		return baseCmd
+	}
+	base := strings.TrimSpace(baseCmd)
+	fields := strings.Fields(base)
+	if len(fields) == 0 {
+		return baseCmd
+	}
+	bin := filepath.Base(fields[0])
+	if bin == "agy" && !strings.Contains(base, " -i ") && !strings.Contains(base, " --prompt-interactive") {
+		return base + " -i " + shellSingleQuote(prompt)
+	}
+	if (bin == "codex" || bin == "claude") && len(fields) == 1 {
+		return base + " " + shellSingleQuote(prompt)
+	}
+	return base
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, err := s.store.GetSession(r.Context(), id); errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	rawList, err := s.store.ListSessionEvents(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	events := make([]json.RawMessage, 0, len(rawList))
+	for _, raw := range rawList {
+		events = append(events, json.RawMessage(raw))
+	}
+	writeJSON(w, http.StatusOK, events)
+}
+
+type wsClientMessage struct {
+	Type     string          `json:"type"`
+	Data     string          `json:"data,omitempty"`
+	Text     string          `json:"text,omitempty"`
+	Rows     uint16          `json:"rows,omitempty"`
+	Cols     uint16          `json:"cols,omitempty"`
+	RawID    json.RawMessage `json:"raw_id,omitempty"`
+	OptionID string          `json:"option_id,omitempty"`
+	ModelID        string          `json:"model_id,omitempty"`
+	ModeID         string          `json:"mode_id,omitempty"`
+	PermissionMode string          `json:"permission_mode,omitempty"`
+}
+
+func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if acpProc, err := s.acpMgr.Get(id); err == nil {
+		s.streamACP(w, r, acpProc)
+		return
+	}
+
+	proc, err := s.ptyMgr.Get(id)
+	if errors.Is(err, pty.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "active session stream not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	snapshot, ch, unsub := proc.Subscribe()
+	defer unsub()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		if len(snapshot) > 0 {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, snapshot); err != nil {
+				return
+			}
+		}
+		for chunk := range ch {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteMessage(websocket.TextMessage, chunk); err != nil {
+				return
+			}
+		}
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session ended"),
+			time.Now().Add(2*time.Second),
+		)
+	}()
+
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var ctrl wsClientMessage
+		if json.Unmarshal(payload, &ctrl) == nil && ctrl.Type != "" {
+			switch ctrl.Type {
+			case "resize":
+				_ = proc.Resize(ctrl.Rows, ctrl.Cols)
+				continue
+			case "input":
+				_, _ = proc.Write([]byte(ctrl.Data))
+				continue
+			}
+		}
+		_, _ = proc.Write(payload)
+	}
+
+	unsub()
+	<-writeDone
+}
+
+func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, proc *pty.ACPProcess) {
+	conn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	snapshot, ch, unsub := proc.Subscribe()
+	defer unsub()
+
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		for _, ev := range snapshot {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteJSON(ev); err != nil {
+				return
+			}
+		}
+		for ev := range ch {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteJSON(ev); err != nil {
+				return
+			}
+		}
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session ended"),
+			time.Now().Add(2*time.Second),
+		)
+	}()
+
+	for {
+		_, payload, err := conn.ReadMessage()
+		if err != nil {
+			break
+		}
+		var ctrl wsClientMessage
+		if json.Unmarshal(payload, &ctrl) != nil {
+			continue
+		}
+		switch ctrl.Type {
+		case "prompt":
+			if err := proc.Prompt(ctrl.Text); err != nil {
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: err.Error()})
+			}
+		case "permission_response":
+			_ = proc.RespondPermission(ctrl.RawID, ctrl.OptionID)
+		case "set_model":
+			if err := proc.SetModel(ctrl.ModelID); err != nil {
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: "set model: " + err.Error()})
+			}
+		case "set_mode":
+			if err := proc.SetMode(ctrl.ModeID); err != nil {
+				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: "set mode: " + err.Error()})
+			}
+		case "set_permission_mode":
+			proc.SetPermissionMode(ctrl.PermissionMode)
+		case "cancel":
+			_ = proc.Cancel()
+		}
+	}
+
+	unsub()
+	<-writeDone
+}
+
+func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	diff, err := git.Diff(r.Context(), sess.WorktreePath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	status, err := git.Status(r.Context(), sess.WorktreePath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{
+		"session_id":  sess.ID,
+		"branch_name": sess.BranchName,
+		"diff":        diff,
+		"status":      status,
+	})
+}
+
+type mergeSessionRequest struct {
+	Message string `json:"message"`
+	Cleanup bool   `json:"cleanup"`
+}
+
+func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req mergeSessionRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+	}
+
+	_ = s.ptyMgr.Stop(sess.ID)
+	_ = s.ptyMgr.Stop("shell-" + sess.ID)
+	_ = s.acpMgr.Stop(sess.ID)
+	if err := git.CommitAndMerge(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName, req.Message); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	if err := s.store.UpdateSessionStatus(r.Context(), sess.ID, "completed"); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if req.Cleanup {
+		if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
+			writeError(w, http.StatusInternalServerError, "merged, but cleanup failed: "+err.Error())
+			return
+		}
+		if err := s.store.DeleteSession(r.Context(), sess.ID); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "merged_and_cleaned"})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "merged"})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	_ = s.ptyMgr.Stop(sess.ID)
+	_ = s.ptyMgr.Stop("shell-" + sess.ID)
+	_ = s.acpMgr.Stop(sess.ID)
+	if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
+		writeError(w, http.StatusInternalServerError, "cleanup worktree: "+err.Error())
+		return
+	}
+	if err := s.store.DeleteSession(r.Context(), sess.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	dec := json.NewDecoder(r.Body)
+	return dec.Decode(dst)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func newID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func allowLocalOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+func localCORS(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" && allowLocalOrigin(r) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		}
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

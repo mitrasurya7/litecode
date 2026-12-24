@@ -1,0 +1,15 @@
+# LiteCode local runtime & worktrees
+.litecode/
+
+# Build outputs
+bin/
+web/dist/
+
+# Frontend dependencies
+web/node_modules/
+
+# Environment & local files
+.env
+.env.*
+*.log
+.DS_Store

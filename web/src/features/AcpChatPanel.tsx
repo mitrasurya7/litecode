@@ -1,0 +1,1097 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  Brain,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  CircleAlert,
+  Copy,
+  Eye,
+  FilePenLine,
+  Hammer,
+  Loader2,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+  Wrench,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { api } from '../api';
+import { Composer, formatPromptWithAttachments } from '../components/Composer';
+import { MarkdownMessage } from '../components/MarkdownMessage';
+import { ModelPickerPopover } from '../components/ModelPickerPopover';
+import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
+import { QuestionCard, parseQuestions } from '../components/QuestionCard';
+import { Button } from '../components/ui/button';
+import { cn } from '../lib/utils';
+import type { ACPEvent, ACPOption, ACPPermissionOption, PermissionMode, Session, UploadedAttachment } from '../types/api';
+
+interface AcpChatPanelProps {
+  session: Session;
+  acpModels?: ACPOption[];
+  workspacePath?: string;
+  defaultPermissionMode?: PermissionMode;
+  onPermissionModeChange?: (mode: PermissionMode) => void;
+  onOpenFile?: (path: string) => void;
+  onWorkingChange?: (working: boolean) => void;
+  onTurnDone?: (durationSec: number | null) => void;
+  onStreamClosed: () => void;
+}
+
+type ChatItem =
+  | { kind: 'user'; key: string; text: string }
+  | { kind: 'worktime'; key: string; seconds: number }
+  | { kind: 'assistant'; key: string; text: string }
+  | { kind: 'thought'; key: string; text: string }
+  | { kind: 'tool'; key: string; id: string; title: string; status: string }
+  | {
+      kind: 'permission';
+      key: string;
+      rawId: unknown;
+      title: string;
+      options: ACPPermissionOption[];
+      resolved?: string;
+    }
+  | { kind: 'error'; key: string; text: string };
+
+function applyEvent(items: ChatItem[], ev: ACPEvent, seq: number): ChatItem[] {
+  const key = `${ev.type}-${seq}`;
+  switch (ev.type) {
+    case 'user':
+      return [...items, { kind: 'user', key, text: ev.text ?? '' }];
+    case 'assistant_chunk': {
+      const last = items[items.length - 1];
+      if (last && last.kind === 'assistant') {
+        const next = items.slice(0, -1);
+        next.push({ ...last, text: last.text + (ev.text ?? '') });
+        return next;
+      }
+      return [...items, { kind: 'assistant', key, text: ev.text ?? '' }];
+    }
+    case 'thought_chunk': {
+      const last = items[items.length - 1];
+      if (last && last.kind === 'thought') {
+        const next = items.slice(0, -1);
+        next.push({ ...last, text: last.text + (ev.text ?? '') });
+        return next;
+      }
+      return [...items, { kind: 'thought', key, text: ev.text ?? '' }];
+    }
+    case 'tool_call': {
+      const id = ev.id ?? key;
+      const idx = items.findIndex((it) => it.kind === 'tool' && it.id === id);
+      if (idx >= 0) {
+        const existing = items[idx] as Extract<ChatItem, { kind: 'tool' }>;
+        const copy = items.slice();
+        copy[idx] = {
+          ...existing,
+          title: ev.title || existing.title,
+          status: ev.status || existing.status,
+        };
+        return copy;
+      }
+      return [
+        ...items,
+        {
+          kind: 'tool',
+          key,
+          id,
+          title: ev.title || 'Tool call',
+          status: ev.status || 'in_progress',
+        },
+      ];
+    }
+    case 'permission_request':
+      return [
+        ...items,
+        {
+          kind: 'permission',
+          key,
+          rawId: ev.raw_id,
+          title: ev.title || 'Permission requested',
+          options: ev.options ?? [],
+          resolved:
+            ev.status === 'auto_approved'
+              ? `${ev.text || 'Allowed'} (auto)`
+              : undefined,
+        },
+      ];
+      case 'error':
+      return [...items, { kind: 'error', key, text: ev.text ?? 'Unknown error' }];
+    default:
+      return items;
+  }
+}
+
+function settleTools(items: ChatItem[], nextStatus: string): ChatItem[] {
+  let changed = false;
+  const out = items.map((it) => {
+    if (it.kind === 'tool' && (it.status === 'in_progress' || it.status === 'pending')) {
+      changed = true;
+      return { ...it, status: nextStatus };
+    }
+    return it;
+  });
+  return changed ? out : items;
+}
+
+function formatDuration(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return rem === 0 ? `${m}m` : `${m}m ${rem}s`;
+}
+
+interface TurnEntry {
+  key: string;
+  prompt: string;
+  reply: string;
+}
+
+function parseUserMessage(raw: string): { text: string; images: { name: string; url: string }[] } {
+  const images: { name: string; url: string }[] = [];
+  const re = /\[Attached image "([^"]+)":\s*([^\]]+)\]/g;
+  const text = raw
+    .replace(re, (_match, name: string, rawPath: string) => {
+      const filename = rawPath.trim().split(/[\\/]/).pop() ?? '';
+      if (filename) {
+        images.push({ name, url: `/api/attachments/${encodeURIComponent(filename)}` });
+      }
+      return '';
+    })
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return { text, images };
+}
+
+function extractTurns(items: ChatItem[]): TurnEntry[] {
+  const turns: TurnEntry[] = [];
+  for (const it of items) {
+    if (it.kind === 'user') {
+      turns.push({ key: it.key, prompt: parseUserMessage(it.text).text, reply: '' });
+    } else if (it.kind === 'assistant' && turns.length > 0 && !turns[turns.length - 1].reply) {
+      turns[turns.length - 1].reply = it.text.replace(/\s+/g, ' ').trim();
+    }
+  }
+  return turns;
+}
+
+function insertWorktimeAfterLastUser(items: ChatItem[], key: string, seconds: number): ChatItem[] {
+  let lastUserIdx = -1;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === 'user') {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  if (lastUserIdx < 0) {
+    return items;
+  }
+  const next = items.slice();
+  if (next[lastUserIdx + 1]?.kind === 'worktime') {
+    next[lastUserIdx + 1] = { kind: 'worktime', key, seconds };
+    return next;
+  }
+  next.splice(lastUserIdx + 1, 0, { kind: 'worktime', key, seconds });
+  return next;
+}
+
+export function AcpChatPanel({
+  session,
+  acpModels = [],
+  workspacePath,
+  defaultPermissionMode = 'approval-required',
+  onPermissionModeChange,
+  onOpenFile,
+  onWorkingChange,
+  onTurnDone,
+  onStreamClosed,
+}: AcpChatPanelProps) {
+  const [items, setItems] = useState<ChatItem[]>([]);
+  const [models, setModels] = useState<ACPOption[]>([]);
+  const [currentModel, setCurrentModel] = useState<string>('');
+  const [modes, setModes] = useState<ACPOption[]>([]);
+  const [currentMode, setCurrentMode] = useState<string>('');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
+  const [agentStatus, setAgentStatus] = useState<string>(
+    session.status === 'running' ? 'initializing' : session.status,
+  );
+  const [connState, setConnState] = useState<'connecting' | 'open' | 'closed'>('connecting');
+  const [resuming, setResuming] = useState(false);
+  const [resumeTick, setResumeTick] = useState(0);
+  const [prompt, setPrompt] = useState('');
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const [hoveredTurn, setHoveredTurn] = useState<{ idx: number; top: number } | null>(null);
+  const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ name: string; url: string } | null>(null);
+  const [lightboxZoomed, setLightboxZoomed] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const railWrapRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const turnRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const seqRef = useRef(0);
+  const turnStartRef = useRef<number | null>(null);
+  const lastSessionIdRef = useRef<string | null>(null);
+  const forceConnectRef = useRef(false);
+  const onStreamClosedRef = useRef(onStreamClosed);
+  onStreamClosedRef.current = onStreamClosed;
+  const onWorkingChangeRef = useRef(onWorkingChange);
+  onWorkingChangeRef.current = onWorkingChange;
+  const onTurnDoneRef = useRef(onTurnDone);
+  onTurnDoneRef.current = onTurnDone;
+
+  useEffect(() => {
+    const sessionChanged = lastSessionIdRef.current !== session.id;
+    if (sessionChanged) {
+      lastSessionIdRef.current = session.id;
+      forceConnectRef.current = false;
+      setItems([]);
+      seqRef.current = 0;
+    }
+
+    let cancelled = false;
+
+    const loadPersistedHistory = async () => {
+      try {
+        const events = await api.getSessionEvents(session.id);
+        if (cancelled) return;
+        let next: ChatItem[] = [];
+        for (const ev of events) {
+          next = applyEvent(next, ev, ++seqRef.current);
+        }
+        setItems(settleTools(next, 'completed'));
+      } catch {
+        // leave empty if history cannot be fetched
+      }
+    };
+
+    if (session.status !== 'running' && !forceConnectRef.current) {
+      setAgentStatus(session.status);
+      setConnState('closed');
+      if (sessionChanged) void loadPersistedHistory();
+      return () => {
+        cancelled = true;
+      };
+    }
+    forceConnectRef.current = false;
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
+    setConnState('connecting');
+
+    let opened = false;
+    const ws = new WebSocket(url);
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      opened = true;
+      setConnState('open');
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data !== 'string') return;
+      let ev: ACPEvent;
+      try {
+        ev = JSON.parse(e.data) as ACPEvent;
+      } catch {
+        return;
+      }
+      if (ev.type === 'status' && ev.status) {
+        if (ev.status === 'thinking' && turnStartRef.current === null) {
+          turnStartRef.current = Date.now();
+          setElapsedSec(0);
+        }
+        setAgentStatus(ev.status);
+        return;
+      }
+      if (ev.type === 'meta') {
+        if (ev.models && ev.models.length > 0) setModels(ev.models);
+        if (ev.current_model) setCurrentModel(ev.current_model);
+        if (ev.modes && ev.modes.length > 0) setModes(ev.modes);
+        if (ev.current_mode) setCurrentMode(ev.current_mode);
+        if (ev.current_permission_mode) setPermissionMode(ev.current_permission_mode);
+        return;
+      }
+      if (ev.type === 'turn_done') {
+        const finalSec =
+          turnStartRef.current !== null
+            ? Math.max(1, Math.round((Date.now() - turnStartRef.current) / 1000))
+            : null;
+        turnStartRef.current = null;
+        setAgentStatus('ready');
+        const wtKey = `worktime-${++seqRef.current}`;
+        setItems((prev) => {
+          const settled = settleTools(prev, 'completed');
+          return finalSec !== null ? insertWorktimeAfterLastUser(settled, wtKey, finalSec) : settled;
+        });
+        onTurnDoneRef.current?.(finalSec);
+        return;
+      }
+      const seq = ++seqRef.current;
+      setItems((prev) => applyEvent(prev, ev, seq));
+    };
+    ws.onclose = () => {
+      if (wsRef.current === ws) wsRef.current = null;
+      setConnState('closed');
+      if (!opened && sessionChanged) {
+        // Live stream not available (e.g. server restarted) — show persisted history.
+        void loadPersistedHistory();
+      }
+      onStreamClosedRef.current();
+    };
+
+    return () => {
+      cancelled = true;
+      wsRef.current = null;
+      ws.close();
+    };
+  }, [session.id, session.status, resumeTick]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [items, agentStatus]);
+
+  async function sendText(text: string, rawPrompt = text, prevAttachments: UploadedAttachment[] = []) {
+    if (!text || resuming) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'prompt', text }));
+      setPrompt('');
+      setAttachments([]);
+      return;
+    }
+
+    // Session was paused/closed or server restarted — resume seamlessly on the same thread.
+    setResuming(true);
+    setAgentStatus('initializing');
+    setPrompt('');
+    setAttachments([]);
+    try {
+      await api.resumeSession(
+        session.id,
+        text,
+        permissionMode,
+        currentModel || undefined,
+        currentMode || undefined,
+      );
+      forceConnectRef.current = true;
+      setResumeTick((t) => t + 1);
+      onStreamClosedRef.current();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to resume session';
+      const seq = ++seqRef.current;
+      setItems((prev) => [...prev, { kind: 'error', key: `resume-err-${seq}`, text: msg }]);
+      setAgentStatus(session.status);
+      setPrompt(rawPrompt);
+      setAttachments(prevAttachments);
+    } finally {
+      setResuming(false);
+    }
+  }
+
+  async function sendPrompt() {
+    const rawPrompt = prompt;
+    const prevAttachments = attachments;
+    const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
+    await sendText(text, rawPrompt, prevAttachments);
+  }
+
+  function handlePermission(itemKey: string, rawId: unknown, optionId: string, label: string) {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(
+      JSON.stringify({ type: 'permission_response', raw_id: rawId, option_id: optionId }),
+    );
+    const rejected = !optionId || /deny|reject|cancel/i.test(label);
+    setItems((prev) => {
+      const target = prev.find((it) => it.kind === 'permission' && it.key === itemKey);
+      const targetTitle = target?.kind === 'permission' ? target.title : '';
+      return prev.map((it) => {
+        if (it.kind === 'permission' && it.key === itemKey) return { ...it, resolved: label };
+        if (rejected && targetTitle && it.kind === 'tool' && it.title === targetTitle && it.status === 'in_progress') {
+          return { ...it, status: 'failed' };
+        }
+        return it;
+      });
+    });
+  }
+
+  function handleCancel() {
+    if (wsRef.current?.readyState !== WebSocket.OPEN) return;
+    wsRef.current.send(JSON.stringify({ type: 'cancel' }));
+  }
+
+  function handleModelChange(modelId: string) {
+    setCurrentModel(modelId);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'set_model', model_id: modelId }));
+    }
+  }
+
+  function handleModeChange(modeId: string) {
+    setCurrentMode(modeId);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'set_mode', mode_id: modeId }));
+    }
+  }
+
+  function handlePermissionModeChange(mode: PermissionMode) {
+    setPermissionMode(mode);
+    onPermissionModeChange?.(mode);
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify({ type: 'set_permission_mode', permission_mode: mode }));
+    }
+  }
+
+  const isBusy = agentStatus === 'thinking' || agentStatus === 'initializing';
+  const isWorking = isBusy && connState === 'open';
+  const lastUserKey = (() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i].kind === 'user') return items[i].key;
+    }
+    return null;
+  })();
+
+  useEffect(() => {
+    onWorkingChangeRef.current?.(isWorking);
+  }, [isWorking, session.id]);
+
+  useEffect(() => {
+    if (!isWorking || agentStatus !== 'thinking') return;
+    if (turnStartRef.current === null) turnStartRef.current = Date.now();
+    const update = () => {
+      if (turnStartRef.current !== null) {
+        setElapsedSec(Math.max(0, Math.floor((Date.now() - turnStartRef.current) / 1000)));
+      }
+    };
+    update();
+    const id = window.setInterval(update, 1000);
+    return () => window.clearInterval(id);
+  }, [isWorking, agentStatus]);
+
+  const pendingApprovalTitles = new Set(
+    items
+      .filter((it): it is Extract<ChatItem, { kind: 'permission' }> => it.kind === 'permission' && !it.resolved)
+      .map((it) => it.title),
+  );
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLightboxImage(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [lightboxImage]);
+
+  const blocks = groupActivity(items);
+  const turns = extractTurns(items);
+  const lastBlock = blocks[blocks.length - 1];
+
+  function updateActiveTurn() {
+    const container = scrollRef.current;
+    if (!container || turns.length === 0) return;
+    const top = container.getBoundingClientRect().top + 80;
+    let current = turns[0].key;
+    for (const t of turns) {
+      const el = turnRefs.current.get(t.key);
+      if (el && el.getBoundingClientRect().top <= top) {
+        current = t.key;
+      }
+    }
+    setActiveTurnKey(current);
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div ref={railWrapRef} className="relative min-h-0 flex-1">
+        {turns.length > 0 && (
+          <>
+            <nav
+              aria-label="Conversation outline"
+              onMouseLeave={() => setHoveredTurn(null)}
+              onScroll={() => setHoveredTurn(null)}
+              className="absolute left-2.5 top-1/2 z-20 hidden max-h-[70%] -translate-y-1/2 flex-col gap-0.5 overflow-y-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:flex"
+            >
+              {turns.map((turn, idx) => {
+                const hoveredIdx = hoveredTurn?.idx ?? null;
+                const isActive = turn.key === (activeTurnKey ?? lastUserKey);
+                const dist = hoveredIdx !== null ? Math.abs(idx - hoveredIdx) : 99;
+                const barClass =
+                  dist === 0
+                    ? 'w-4 bg-foreground'
+                    : dist === 1
+                      ? 'w-3 bg-muted-foreground/75'
+                      : dist === 2
+                        ? 'w-2.5 bg-muted-foreground/55'
+                        : isActive
+                          ? 'w-2.5 bg-foreground/80'
+                          : 'w-2 bg-muted-foreground/40';
+                return (
+                  <button
+                    key={turn.key}
+                    type="button"
+                    aria-label={`Jump to prompt: ${turn.prompt.slice(0, 60)}`}
+                    onMouseEnter={(e) => {
+                      const wrapTop = railWrapRef.current?.getBoundingClientRect().top ?? 0;
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      setHoveredTurn({ idx, top: rect.top - wrapTop + rect.height / 2 });
+                    }}
+                    onClick={() => {
+                      turnRefs.current.get(turn.key)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      setActiveTurnKey(turn.key);
+                    }}
+                    className="flex h-2.5 w-6 shrink-0 cursor-pointer items-center"
+                  >
+                    <span className={cn('h-[2px] rounded-full transition-all duration-150', barClass)} />
+                  </button>
+                );
+              })}
+            </nav>
+            {hoveredTurn && turns[hoveredTurn.idx] && (
+              <div
+                style={{ top: hoveredTurn.top }}
+                className="pointer-events-none absolute left-10 z-30 hidden w-[280px] -translate-y-1/2 rounded-xl border border-border bg-popover p-3 text-left shadow-xl md:block"
+              >
+                <div className="line-clamp-1 text-[12.5px] font-semibold text-foreground">
+                  {turns[hoveredTurn.idx].prompt || 'Image attachment'}
+                </div>
+                {turns[hoveredTurn.idx].reply && (
+                  <p className="mt-1 line-clamp-3 text-[11.5px] leading-snug text-muted-foreground">
+                    {turns[hoveredTurn.idx].reply}
+                  </p>
+                )}
+              </div>
+            )}
+          </>
+        )}
+        <div
+          ref={scrollRef}
+          onScroll={updateActiveTurn}
+          className="h-full overflow-y-auto px-4 py-6"
+        >
+        <div className="mx-auto flex max-w-[768px] flex-col gap-5">
+          {items.length === 0 && (
+            <p className="py-16 text-center text-[13px] text-muted-foreground">
+              {agentStatus === 'initializing'
+                ? 'Starting Antigravity ACP session…'
+                : connState === 'open'
+                  ? 'Connected. Send a message to start.'
+                  : `Session ended (${session.status}).`}
+            </p>
+          )}
+
+          {blocks.map((block) => {
+            if (block.kind === 'activity') {
+              const isLive =
+                isWorking &&
+                connState === 'open' &&
+                block.seconds === null &&
+                block.key === lastBlock?.key;
+              return (
+                <ActivityGroup
+                  key={block.key}
+                  seconds={block.seconds}
+                  items={block.items}
+                  isLive={isLive}
+                  elapsedSec={elapsedSec}
+                  isBusy={isBusy && connState === 'open'}
+                  pendingApprovalTitles={pendingApprovalTitles}
+                />
+              );
+            }
+            const item = block;
+            if (item.kind === 'user') {
+              const { text: userText, images: userImages } = parseUserMessage(item.text);
+              const showLiveWorktime =
+                isWorking &&
+                agentStatus === 'thinking' &&
+                item.key === lastUserKey &&
+                !(lastBlock?.kind === 'activity' && lastBlock.seconds === null);
+              return (
+                <div
+                  key={item.key}
+                  ref={(el) => {
+                    if (el) turnRefs.current.set(item.key, el);
+                    else turnRefs.current.delete(item.key);
+                  }}
+                  className="flex scroll-mt-4 flex-col gap-3"
+                >
+                  <div className="group flex flex-col items-end gap-1.5">
+                    {userImages.length > 0 && (
+                      <div className="flex max-w-[85%] flex-wrap justify-end gap-2">
+                        {userImages.map((img, i) => (
+                          <button
+                            key={`${img.url}-${i}`}
+                            type="button"
+                            onClick={() => {
+                              setLightboxZoomed(false);
+                              setLightboxImage(img);
+                            }}
+                            title={`Zoom ${img.name}`}
+                            className="cursor-zoom-in overflow-hidden rounded-xl border border-border bg-secondary/40 transition-opacity hover:opacity-90"
+                          >
+                            <img
+                              src={img.url}
+                              alt={img.name}
+                              loading="lazy"
+                              className="max-h-56 max-w-xs object-cover"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    {userText && (
+                      <div className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-md border border-border bg-secondary px-4 py-2.5 text-sm leading-relaxed">
+                        {userText}
+                      </div>
+                    )}
+                    <CopyButton text={userText || item.text} />
+                  </div>
+                  {showLiveWorktime && (
+                    <div className="flex items-center gap-2 border-b border-border/70 pb-2 text-xs text-muted-foreground">
+                      <Loader2 className="size-3 animate-spin" />
+                      <span>Working for {formatDuration(elapsedSec)}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+            if (item.kind === 'assistant') {
+              const isLastAssistant =
+                !isBusy && lastBlock?.kind === 'assistant' && lastBlock.key === item.key;
+              const questions = isLastAssistant ? parseQuestions(item.text) : [];
+              return (
+                <div key={item.key} className="group flex flex-col gap-1">
+                  <MarkdownMessage
+                    text={item.text}
+                    basePaths={[session.worktree_path, workspacePath ?? ''].filter(Boolean)}
+                    onOpenFile={onOpenFile}
+                  />
+                  {questions.length > 0 && (
+                    <QuestionCard
+                      key={`${item.key}-q`}
+                      questions={questions}
+                      disabled={resuming}
+                      onSubmit={(answer) => void sendText(answer)}
+                    />
+                  )}
+                  <CopyButton text={item.text} />
+                </div>
+              );
+            }
+            if (item.kind === 'permission') {
+              return (
+                <div key={item.key} className="rounded-lg border border-warning/30 bg-warning/5 p-3.5 text-xs">
+                  <div className="flex items-center gap-2 font-medium text-warning">
+                    <ShieldAlert className="size-4" />
+                    Approval required
+                  </div>
+                  <p className="mt-1.5 font-mono text-[11.5px] text-foreground/90">{item.title}</p>
+                  {item.resolved ? (
+                    <p className="mt-2 text-[11px] text-muted-foreground">Selected: {item.resolved}</p>
+                  ) : (
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {item.options.map((opt) => (
+                        <Button
+                          key={opt.optionId}
+                          size="sm"
+                          variant={opt.kind?.includes('reject') ? 'outline' : 'default'}
+                          onClick={() => handlePermission(item.key, item.rawId, opt.optionId, opt.name)}
+                        >
+                          {opt.name}
+                        </Button>
+                      ))}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => handlePermission(item.key, item.rawId, '', 'Cancelled')}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              );
+            }
+            if (item.kind === 'error') {
+              return (
+                <div
+                  key={item.key}
+                  className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+                >
+                  <CircleAlert className="mt-px size-3.5 shrink-0" />
+                  <span className="whitespace-pre-wrap">{item.text}</span>
+                </div>
+              );
+            }
+            return null;
+          })}
+
+          {agentStatus === 'thinking' && !lastUserKey && (
+            <div className="flex items-center gap-2 border-b border-border/70 pb-2 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" />
+              <span>Working for {formatDuration(elapsedSec)}</span>
+            </div>
+          )}
+
+          <div ref={bottomRef} />
+        </div>
+        </div>
+      </div>
+
+      <div className="px-4 pb-3">
+        <div className="mx-auto max-w-[768px]">
+          <Composer
+            value={prompt}
+            onChange={setPrompt}
+            onSubmit={() => void sendPrompt()}
+            sessionId={session.id}
+            attachments={attachments}
+            onAttachmentsChange={setAttachments}
+            disabled={resuming || connState === 'connecting'}
+            submitting={resuming}
+            canSubmit={prompt.trim() !== '' || attachments.length > 0}
+            busy={isBusy && connState === 'open'}
+            onStop={handleCancel}
+            placeholder={
+              connState === 'open'
+                ? 'Send a follow-up…'
+                : 'Send a follow-up to continue this thread…'
+            }
+            toolbar={(() => {
+              const isOMP = /^\s*omp(\s|$)/.test(session.agent_command);
+              const availableModels = models.length > 0 ? models : isOMP ? [] : acpModels;
+              if (availableModels.length === 0) return undefined;
+              return (
+                <ModelPickerPopover
+                  models={availableModels.map((m) => ({
+                    id: m.id,
+                    name: m.name,
+                    provider: 'acp',
+                    description: m.description,
+                  }))}
+                  selectedModelId={currentModel || availableModels[0]?.id || ''}
+                  onSelectModel={handleModelChange}
+                  rightLabel="Mode"
+                  rightOptions={modes}
+                  selectedRightId={currentMode}
+                  onSelectRight={handleModeChange}
+                  providerLabel={isOMP ? 'OMP (Oh My Pi)' : 'Antigravity'}
+                  providerMark={isOMP ? 'Om' : undefined}
+                />
+              );
+            })()}
+            toolbarRight={
+              <PermissionPickerPopover
+                value={permissionMode}
+                onChange={handlePermissionModeChange}
+              />
+            }
+          />
+          <div className="mt-1.5 flex items-center justify-between gap-3 px-1 text-[11px] text-muted-foreground">
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <span
+                className={cn(
+                  'size-1.5 shrink-0 rounded-full',
+                  isBusy ? 'animate-pulse bg-info' : connState === 'open' ? 'bg-success' : 'bg-muted-foreground/50',
+                )}
+              />
+              <span className="capitalize">{agentStatus}</span>
+              <span className="text-muted-foreground/50">·</span>
+              <span className="truncate font-mono">{session.agent_command}</span>
+            </span>
+            <span className="hidden shrink-0 sm:inline">Enter to send · Shift+Enter for newline</span>
+          </div>
+        </div>
+      </div>
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.name}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex flex-col bg-black/85 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-12 shrink-0 items-center justify-between gap-3 px-4 text-xs text-white/85"
+          >
+            <span className="truncate font-mono">{lightboxImage.name}</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setLightboxZoomed((v) => !v)}
+                title={lightboxZoomed ? 'Fit to screen' : 'Zoom in'}
+                className="flex size-8 cursor-pointer items-center justify-center rounded-md text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                {lightboxZoomed ? <ZoomOut className="size-4" /> : <ZoomIn className="size-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLightboxImage(null)}
+                title="Close (Esc)"
+                className="flex size-8 cursor-pointer items-center justify-center rounded-md text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+          </div>
+          <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.name}
+              onClick={(e) => {
+                e.stopPropagation();
+                setLightboxZoomed((v) => !v);
+              }}
+              className={cn(
+                'rounded-lg shadow-2xl transition-transform',
+                lightboxZoomed
+                  ? 'max-w-none cursor-zoom-out'
+                  : 'max-h-[85vh] max-w-[92vw] cursor-zoom-in object-contain',
+              )}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+type ThoughtItem = Extract<ChatItem, { kind: 'thought' }>;
+type ToolItem = Extract<ChatItem, { kind: 'tool' }>;
+type WorktimeItem = Extract<ChatItem, { kind: 'worktime' }>;
+type PermissionItem = Extract<ChatItem, { kind: 'permission' }>;
+type ActivityEntry = ThoughtItem | ToolItem | PermissionItem;
+type Block =
+  | Exclude<ChatItem, ThoughtItem | ToolItem | WorktimeItem>
+  | { kind: 'activity'; key: string; seconds: number | null; items: ActivityEntry[] };
+
+/** Collapses worktime, thoughts, tool calls, and resolved permissions into one compact collapsible activity group. */
+function groupActivity(items: ChatItem[]): Block[] {
+  const out: Block[] = [];
+  for (const it of items) {
+    if (it.kind === 'worktime') {
+      out.push({ kind: 'activity', key: it.key, seconds: it.seconds, items: [] });
+      continue;
+    }
+    const isResolvedPermission = it.kind === 'permission' && Boolean(it.resolved);
+    if (it.kind === 'thought' || it.kind === 'tool' || isResolvedPermission) {
+      const last = out[out.length - 1];
+      if (last?.kind === 'activity') last.items.push(it);
+      else out.push({ kind: 'activity', key: `activity-${it.key}`, seconds: null, items: [it] });
+      continue;
+    }
+    out.push(it);
+  }
+  return out;
+}
+
+type ToolCategory = 'command' | 'read' | 'edit' | 'other';
+
+function classifyTool(title: string): ToolCategory {
+  const t = title.trim().toLowerCase();
+  if (/^(read|view|open|inspect|get_file|read_file)\b/.test(t)) return 'read';
+  if (/^(edit|write|create|patch|replace|delete|update|modify|edit_file|write_file)\b/.test(t)) return 'edit';
+  if (/^(run|ran|bash|shell|exec|command|terminal|grep|find|ls|cat|git|go |npm |pnpm |yarn |node |python |curl )/.test(t)) {
+    return 'command';
+  }
+  return 'other';
+}
+
+function summarizeActivity(items: ActivityEntry[]): string {
+  let commands = 0;
+  let edits = 0;
+  let others = 0;
+  let thoughts = 0;
+
+  for (const it of items) {
+    if (it.kind === 'thought') {
+      thoughts++;
+      continue;
+    }
+    if (it.kind === 'permission') {
+      continue;
+    }
+    const cat = classifyTool(it.title);
+    if (cat === 'command') commands++;
+    else if (cat === 'edit') edits++;
+    else others++;
+  }
+
+  const parts: string[] = [];
+  if (commands > 0) parts.push(`Ran ${commands} ${commands === 1 ? 'command' : 'commands'}`);
+  if (edits > 0) parts.push(`changed ${edits} ${edits === 1 ? 'file' : 'files'}`);
+  if (others > 0) parts.push(`performed ${others} other ${others === 1 ? 'action' : 'actions'}`);
+
+  if (parts.length === 0) {
+    if (thoughts === 0) return 'No tool activity';
+    return thoughts === 1 ? 'Thought for 1 step' : `Thought for ${thoughts} steps`;
+  }
+  if (parts.length === 1) return parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+}
+
+function ActivityRowIcon({ item, status, spinning }: { item: ActivityEntry; status?: string; spinning: boolean }) {
+  if (status === 'failed') return <X className="size-3.5 shrink-0 text-destructive" />;
+  if (status === 'waiting') return <ShieldAlert className="size-3.5 shrink-0 text-warning" />;
+  if (spinning && (status === 'in_progress' || status === 'pending')) {
+    return <Loader2 className="size-3.5 shrink-0 animate-spin text-info" />;
+  }
+  if (item.kind === 'thought') return <Brain className="size-3.5 shrink-0 text-muted-foreground/75" />;
+  if (item.kind === 'permission') return <ShieldCheck className="size-3.5 shrink-0 text-muted-foreground/75" />;
+  const cat = classifyTool(item.title);
+  if (cat === 'command') return <Terminal className="size-3.5 shrink-0 text-muted-foreground/75" />;
+  if (cat === 'read') return <Eye className="size-3.5 shrink-0 text-muted-foreground/75" />;
+  if (cat === 'edit') return <FilePenLine className="size-3.5 shrink-0 text-muted-foreground/75" />;
+  return <Wrench className="size-3.5 shrink-0 text-muted-foreground/75" />;
+}
+
+function ActivityGroup({
+  seconds,
+  items,
+  isLive,
+  elapsedSec,
+  isBusy,
+  pendingApprovalTitles,
+}: {
+  seconds: number | null;
+  items: ActivityEntry[];
+  isLive: boolean;
+  elapsedSec: number;
+  isBusy: boolean;
+  pendingApprovalTitles: Set<string>;
+}) {
+  const [open, setOpen] = useState(isLive);
+
+  useEffect(() => {
+    if (isLive) setOpen(true);
+    else if (seconds !== null) setOpen(false);
+  }, [isLive, seconds]);
+
+  const label = isLive
+    ? `Working for ${formatDuration(elapsedSec)}`
+    : seconds !== null
+      ? `Worked for ${formatDuration(seconds)}`
+      : summarizeActivity(items);
+  const summary = summarizeActivity(items);
+  const hasDetails = items.length > 0;
+
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="flex items-center border-b border-border/70 pb-2">
+        <button
+          type="button"
+          onClick={() => hasDetails && setOpen((v) => !v)}
+          className={cn(
+            'inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-xs text-muted-foreground transition-colors',
+            hasDetails && 'cursor-pointer hover:bg-accent/60 hover:text-foreground',
+          )}
+        >
+          {isLive && <Loader2 className="size-3 animate-spin" />}
+          <span>{label}</span>
+          {hasDetails &&
+            (open ? (
+              <ChevronDown className="size-3.5 opacity-80" />
+            ) : (
+              <ChevronRight className="size-3.5 opacity-80" />
+            ))}
+        </button>
+      </div>
+
+      {open && hasDetails && (
+        <div className="flex flex-col gap-1.5 pl-1">
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Hammer className="size-3.5 shrink-0 opacity-75" />
+            <span>{summary}</span>
+          </div>
+          <div className="max-h-[260px] space-y-1 overflow-y-auto pr-2">
+            {items.map((it) => {
+              if (it.kind === 'thought') {
+                const oneLine = it.text.replace(/\s+/g, ' ').trim();
+                return (
+                  <details key={it.key} className="group/thought text-xs">
+                    <summary className="flex cursor-pointer list-none items-center gap-2 rounded px-1 py-0.5 text-muted-foreground hover:bg-accent/40 hover:text-foreground">
+                      <ActivityRowIcon item={it} spinning={false} />
+                      <span className="min-w-0 flex-1 truncate">{oneLine || 'Thinking…'}</span>
+                    </summary>
+                    <div className="mt-1 ml-6 whitespace-pre-wrap border-l border-border pl-3 text-[11.5px] leading-relaxed text-muted-foreground">
+                      {it.text}
+                    </div>
+                  </details>
+                );
+              }
+              if (it.kind === 'permission') {
+                return (
+                  <div
+                    key={it.key}
+                    title={it.title}
+                    className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground"
+                  >
+                    <ActivityRowIcon item={it} spinning={false} />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/65">
+                      {it.title}
+                    </span>
+                    <span className="shrink-0 text-[10.5px] text-muted-foreground/75">
+                      {it.resolved}
+                    </span>
+                  </div>
+                );
+              }
+
+              const awaiting =
+                (it.status === 'in_progress' || it.status === 'pending') &&
+                pendingApprovalTitles.has(it.title);
+              const displayStatus = awaiting
+                ? 'waiting'
+                : !isBusy && (it.status === 'in_progress' || it.status === 'pending')
+                  ? 'completed'
+                  : it.status;
+
+              return (
+                <div
+                  key={it.key}
+                  title={it.title}
+                  className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground"
+                >
+                  <ActivityRowIcon item={it} status={displayStatus} spinning={isBusy} />
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/75">
+                    {it.title}
+                  </span>
+                  {awaiting && (
+                    <span className="shrink-0 text-[10.5px] font-medium text-warning">
+                      Awaiting approval
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      variant="ghost"
+      size="icon-xs"
+      title="Copy"
+      className="opacity-0 group-hover:opacity-100"
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1200);
+        });
+      }}
+    >
+      {copied ? <Check className="size-3" /> : <Copy className="size-3" />}
+    </Button>
+  );
+}

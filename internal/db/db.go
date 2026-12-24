@@ -1,0 +1,373 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+var ErrNotFound = errors.New("not found")
+
+type Workspace struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	RepoPath  string    `json:"repo_path"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Session struct {
+	ID           string    `json:"id"`
+	WorkspaceID  string    `json:"workspace_id"`
+	Title        string    `json:"title"`
+	BranchName   string    `json:"branch_name"`
+	WorktreePath string    `json:"worktree_path"`
+	AgentCommand string    `json:"agent_command"`
+	Status       string    `json:"status"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+type CustomProvider struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	BaseURL   string    `json:"base_url"`
+	APIKey    string    `json:"-"`
+	Model     string    `json:"model"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create db directory: %w", err)
+			}
+		}
+	}
+
+	conn, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// SQLite handles concurrent writers best through a single serialized connection in Go.
+	conn.SetMaxOpenConns(1)
+
+	s := &Store{db: conn}
+	if err := s.migrate(); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+func (s *Store) migrate() error {
+	const schema = `
+PRAGMA foreign_keys = ON;
+PRAGMA journal_mode = WAL;
+
+CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repo_path TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    workspace_id TEXT NOT NULL,
+    title TEXT,
+    branch_name TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    agent_command TEXT NOT NULL,
+    status TEXT CHECK(status IN ('running', 'idle', 'completed', 'error')),
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS session_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_events_session_id ON session_events(session_id, id);
+
+CREATE TABLE IF NOT EXISTS custom_providers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    api_key TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`
+	if _, err := s.db.Exec(schema); err != nil {
+		return fmt.Errorf("run migrations: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) CreateWorkspace(ctx context.Context, w Workspace) (Workspace, error) {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO workspaces (id, name, repo_path) VALUES (?, ?, ?)`,
+		w.ID, w.Name, w.RepoPath,
+	)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("insert workspace: %w", err)
+	}
+	return s.GetWorkspace(ctx, w.ID)
+}
+
+func (s *Store) GetWorkspace(ctx context.Context, id string) (Workspace, error) {
+	var w Workspace
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, repo_path, created_at FROM workspaces WHERE id = ?`, id,
+	).Scan(&w.ID, &w.Name, &w.RepoPath, &w.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, ErrNotFound
+	}
+	if err != nil {
+		return Workspace{}, fmt.Errorf("get workspace: %w", err)
+	}
+	return w, nil
+}
+
+func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, repo_path, created_at FROM workspaces ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list workspaces: %w", err)
+	}
+	defer rows.Close()
+
+	workspaces := make([]Workspace, 0)
+	for rows.Next() {
+		var w Workspace
+		if err := rows.Scan(&w.ID, &w.Name, &w.RepoPath, &w.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan workspace: %w", err)
+		}
+		workspaces = append(workspaces, w)
+	}
+	return workspaces, rows.Err()
+}
+
+func (s *Store) DeleteWorkspace(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM workspaces WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete workspace: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error) {
+	if sess.Status == "" {
+		sess.Status = "idle"
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (id, workspace_id, title, branch_name, worktree_path, agent_command, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.WorkspaceID, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
+	)
+	if err != nil {
+		return Session{}, fmt.Errorf("insert session: %w", err)
+	}
+	return s.GetSession(ctx, sess.ID)
+}
+
+func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
+	var sess Session
+	var title sql.NullString
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
+		 FROM sessions WHERE id = ?`, id,
+	).Scan(
+		&sess.ID, &sess.WorkspaceID, &title, &sess.BranchName,
+		&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Session{}, ErrNotFound
+	}
+	if err != nil {
+		return Session{}, fmt.Errorf("get session: %w", err)
+	}
+	sess.Title = title.String
+	return sess, nil
+}
+
+func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if workspaceID != "" {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
+			 FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC`, workspaceID,
+		)
+	} else {
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, workspace_id, title, branch_name, worktree_path, agent_command, status, created_at
+			 FROM sessions ORDER BY created_at DESC`,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+
+	sessions := make([]Session, 0)
+	for rows.Next() {
+		var sess Session
+		var title sql.NullString
+		if err := rows.Scan(
+			&sess.ID, &sess.WorkspaceID, &title, &sess.BranchName,
+			&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan session: %w", err)
+		}
+		sess.Title = title.String
+		sessions = append(sessions, sess)
+	}
+	return sessions, rows.Err()
+}
+
+func (s *Store) UpdateSessionStatus(ctx context.Context, id, status string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ? WHERE id = ?`, status, id)
+	if err != nil {
+		return fmt.Errorf("update session status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteSession(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete session: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) MarkRunningSessionsIdle(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = 'idle' WHERE status = 'running'`)
+	if err != nil {
+		return fmt.Errorf("mark running sessions idle: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) AppendSessionEvent(ctx context.Context, sessionID, payload string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO session_events (session_id, payload) VALUES (?, ?)`,
+		sessionID, payload,
+	)
+	if err != nil {
+		return fmt.Errorf("insert session event: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) ListSessionEvents(ctx context.Context, sessionID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT payload FROM session_events WHERE session_id = ? ORDER BY id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list session events: %w", err)
+	}
+	defer rows.Close()
+
+	events := make([]string, 0)
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			return nil, fmt.Errorf("scan session event: %w", err)
+		}
+		events = append(events, payload)
+	}
+	return events, rows.Err()
+}
+
+func (s *Store) CreateCustomProvider(ctx context.Context, p CustomProvider) (CustomProvider, error) {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO custom_providers (id, name, base_url, api_key, model) VALUES (?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, p.APIKey, p.Model,
+	)
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("insert custom provider: %w", err)
+	}
+	return s.GetCustomProvider(ctx, p.ID)
+}
+
+func (s *Store) GetCustomProvider(ctx context.Context, id string) (CustomProvider, error) {
+	var p CustomProvider
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, base_url, api_key, model, created_at FROM custom_providers WHERE id = ?`,
+		id,
+	).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CustomProvider{}, ErrNotFound
+	}
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("get custom provider: %w", err)
+	}
+	return p, nil
+}
+
+func (s *Store) ListCustomProviders(ctx context.Context) ([]CustomProvider, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, base_url, api_key, model, created_at FROM custom_providers ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list custom providers: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]CustomProvider, 0)
+	for rows.Next() {
+		var p CustomProvider
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan custom provider: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteCustomProvider(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM custom_providers WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete custom provider: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
