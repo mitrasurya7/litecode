@@ -12,7 +12,7 @@ build: web
 	CGO_ENABLED=0 go build $(LDFLAGS) -o $(BINARY) $(MAIN)
 
 build-desktop: web
-	CGO_ENABLED=1 go build -tags "webkit2_41" $(LDFLAGS) -o bin/litecode-desktop ./cmd/desktop
+	CGO_ENABLED=1 go build -tags "production,webkit2_41" $(LDFLAGS) -o bin/litecode-desktop ./cmd/desktop
 
 build-deb: build-desktop
 	@rm -rf bin/deb
