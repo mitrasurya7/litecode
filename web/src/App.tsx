@@ -3,6 +3,7 @@ import {
   ArrowUpLeft,
   CheckCircle2,
   CircleAlert,
+  ExternalLink,
   FileDiff,
   Folder,
   GitBranch,
@@ -46,9 +47,11 @@ import type {
   ACPOption,
   ACPStatus,
   CreateSubagentRequest,
+  IDEInfo,
   ProviderInfo,
   Session,
   SessionStatus,
+  ShellInfo,
   Skill,
   SkillTemplate,
   Workspace,
@@ -193,6 +196,17 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerShellId, setDrawerShellId] = useState<string | null>(null);
+  const [drawerShellName, setDrawerShellName] = useState<string>('sh');
+  const [drawerShellKey, setDrawerShellKey] = useState(0);
+  const [localShells, setLocalShells] = useState<ShellInfo[]>([]);
+  const [localTerminals, setLocalTerminals] = useState<IDEInfo[]>([]);
+  const [selectedShell, setSelectedShell] = useState<string>(() => {
+    try {
+      return localStorage.getItem('litecode:preferred-shell') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [creatingPR, setCreatingPR] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [subagentParent, setSubagentParent] = useState<Session | null>(null);
@@ -300,16 +314,18 @@ export function App() {
     void loadACPStatus();
   }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
 
-  // Poll session states lightly while any session is running so background
-  // threads & sub-agents trigger approval/completion notifications promptly.
-  const hasRunningSession = sessions.some((s) => s.status === 'running');
+  // Poll session states lightly only while any session is actively working or
+  // waiting on an approval, so idle/finished threads don't keep polling.
+  const hasWorkingSession = sessions.some(
+    (s) => isSessionWorking(s, workingSessionIds) || (s.pending_approval_count ?? 0) > 0,
+  );
   useEffect(() => {
-    if (!hasRunningSession) return;
+    if (!hasWorkingSession) return;
     const timer = window.setInterval(() => {
       void loadAllSessions();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [hasRunningSession, loadAllSessions]);
+  }, [hasWorkingSession, loadAllSessions]);
 
   // Update browser tab title and notify on session completion/error/approval transitions.
   useEffect(() => {
@@ -530,6 +546,21 @@ export function App() {
     await executeDeleteSession(id);
   }
 
+  async function loadTerminalOptions() {
+    const [shellsRes, idesRes] = await Promise.allSettled([api.listShells(), api.listIDEs()]);
+    if (shellsRes.status === 'fulfilled') {
+      const list = shellsRes.value.shells ?? [];
+      setLocalShells(list);
+      if (!selectedShell) {
+        const def = list.find((s) => s.is_default) ?? list[0];
+        if (def) setSelectedShell(def.id);
+      }
+    }
+    if (idesRes.status === 'fulfilled') {
+      setLocalTerminals((idesRes.value.ides ?? []).filter((i) => i.kind === 'terminal'));
+    }
+  }
+
   async function handleToggleDrawer() {
     if (!selectedSession) return;
     if (drawerOpen) {
@@ -537,11 +568,45 @@ export function App() {
       return;
     }
     try {
-      const res = await api.startSessionShell(selectedSession.id);
+      void loadTerminalOptions();
+      const res = await api.startSessionShell(selectedSession.id, {
+        shell: selectedShell || undefined,
+      });
       setDrawerShellId(res.shell_id);
+      if (res.shell) setDrawerShellName(res.shell);
       setDrawerOpen(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to open terminal drawer');
+    }
+  }
+
+  async function handleSwitchDrawerShell(shellId: string) {
+    if (!selectedSession) return;
+    setSelectedShell(shellId);
+    try {
+      localStorage.setItem('litecode:preferred-shell', shellId);
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      const res = await api.startSessionShell(selectedSession.id, {
+        shell: shellId,
+        restart: true,
+      });
+      setDrawerShellId(res.shell_id);
+      setDrawerShellName(res.shell ?? shellId);
+      setDrawerShellKey((k) => k + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch shell');
+    }
+  }
+
+  async function handleOpenExternalTerminal(term: IDEInfo) {
+    if (!selectedSession) return;
+    try {
+      await api.openInIDE(term.id, selectedSession.worktree_path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to open ${term.name}`);
     }
   }
 
@@ -1048,20 +1113,52 @@ export function App() {
 
         {selectedSession && isAcpSession(selectedSession) && drawerOpen && drawerShellId && (
           <div className="flex h-56 shrink-0 flex-col border-t border-border">
-            <div className="flex h-7 shrink-0 items-center justify-between border-b border-border bg-card px-3 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <SquareTerminal className="size-3" />
-                Terminal
-              </span>
-              <Button variant="ghost" size="icon-xs" title="Close terminal" onClick={() => setDrawerOpen(false)}>
-                <X className="size-3" />
-              </Button>
+            <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 text-[11px] text-muted-foreground">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                  <SquareTerminal className="size-3" />
+                  Terminal
+                </span>
+                {localShells.length > 0 && (
+                  <select
+                    aria-label="Select local shell"
+                    value={selectedShell || drawerShellName}
+                    onChange={(e) => void handleSwitchDrawerShell(e.target.value)}
+                    className="h-5 rounded border border-input bg-background px-1.5 font-mono text-[10px] text-foreground outline-none"
+                  >
+                    {localShells.map((sh) => (
+                      <option key={sh.id} value={sh.id}>
+                        {sh.name}
+                        {sh.is_default ? ' (default)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+              <div className="flex items-center gap-1">
+                {localTerminals.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    className="h-5 gap-1 px-1.5 text-[10px]"
+                    title={`Open worktree in ${localTerminals[0].name}`}
+                    onClick={() => void handleOpenExternalTerminal(localTerminals[0])}
+                  >
+                    <ExternalLink className="size-3" />
+                    <span className="hidden sm:inline">{localTerminals[0].name}</span>
+                  </Button>
+                )}
+                <Button variant="ghost" size="icon-xs" title="Close terminal" onClick={() => setDrawerOpen(false)}>
+                  <X className="size-3" />
+                </Button>
+              </div>
             </div>
             <TerminalPanel
+              key={`${drawerShellId}-${drawerShellKey}`}
               session={{
                 ...selectedSession,
                 id: drawerShellId,
-                agent_command: 'sh',
+                agent_command: drawerShellName,
                 status: 'running',
               }}
               onStreamClosed={() => setDrawerOpen(false)}

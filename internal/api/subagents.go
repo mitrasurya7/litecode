@@ -212,10 +212,6 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if strings.TrimSpace(req.Title) == "" && prompt != "" {
-		go s.autoGenerateSessionTitle(id, worktreePath, agentCmd, prompt)
-	}
-
 	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusCreated, sess)
 }

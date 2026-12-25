@@ -71,6 +71,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/attachments", s.handleUploadAttachment)
 		r.Get("/attachments/{name}", s.handleGetAttachment)
 		r.Get("/ides", s.handleListIDEs)
+		r.Get("/shells", s.handleListShells)
 		r.Post("/open", s.handleOpenInIDE)
 		r.Get("/providers", s.handleListProviders)
 		r.Get("/accounts", s.handleListAccounts)
@@ -786,18 +787,16 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if strings.TrimSpace(req.Title) == "" && req.Prompt != "" {
-		go s.autoGenerateSessionTitle(id, worktreePath, req.AgentCommand, req.Prompt)
-	}
-
 	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusCreated, sess)
 }
 
 func (s *Server) sessionOnExit(id string) pty.ExitHandler {
-	return func(exitCode int, _ error) {
+	return func(exitCode int, err error) {
 		status := "completed"
-		if exitCode != 0 {
+		if errors.Is(err, pty.ErrIdleClosed) {
+			status = "idle"
+		} else if exitCode != 0 {
 			status = "error"
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

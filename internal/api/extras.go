@@ -302,22 +302,156 @@ func (s *Server) handleWorkspaceBranches(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string][]string{"branches": branches})
 }
 
+type ShellInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	IsDefault bool   `json:"is_default"`
+}
+
+func detectShells() []ShellInfo {
+	envShell := strings.TrimSpace(os.Getenv("SHELL"))
+	envShellBase := ""
+	if envShell != "" {
+		envShellBase = filepath.Base(envShell)
+	}
+
+	candidates := make([]string, 0, 8)
+	if envShell != "" {
+		candidates = append(candidates, envShell)
+	}
+	if data, err := os.ReadFile("/etc/shells"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			candidates = append(candidates, line)
+		}
+	}
+	for _, fallback := range []string{"bash", "zsh", "fish", "sh"} {
+		if p, err := exec.LookPath(fallback); err == nil {
+			candidates = append(candidates, p)
+		}
+	}
+
+	seen := make(map[string]bool)
+	shells := make([]ShellInfo, 0, 6)
+	hasDefault := false
+	for _, c := range candidates {
+		base := filepath.Base(c)
+		if base == "" || base == "rbash" || base == "nologin" || base == "false" || seen[base] {
+			continue
+		}
+		info, err := os.Stat(c)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		seen[base] = true
+		isDef := envShellBase != "" && base == envShellBase
+		if isDef {
+			hasDefault = true
+		}
+		shells = append(shells, ShellInfo{
+			ID:        base,
+			Name:      base,
+			Path:      c,
+			IsDefault: isDef,
+		})
+	}
+	if !hasDefault && len(shells) > 0 {
+		for _, pref := range []string{"bash", "zsh", "fish", "sh"} {
+			for i := range shells {
+				if shells[i].ID == pref {
+					shells[i].IsDefault = true
+					hasDefault = true
+					break
+				}
+			}
+			if hasDefault {
+				break
+			}
+		}
+		if !hasDefault {
+			shells[0].IsDefault = true
+		}
+	}
+	return shells
+}
+
+func (s *Server) handleListShells(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string][]ShellInfo{"shells": detectShells()})
+}
+
+type startShellRequest struct {
+	Shell   string `json:"shell"`
+	Restart bool   `json:"restart"`
+}
+
 func (s *Server) handleSessionShellStart(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	root, ok := s.sessionWorktree(w, r)
 	if !ok {
 		return
 	}
+
+	var req startShellRequest
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+	}
+
+	shells := detectShells()
+	var chosen *ShellInfo
+	want := strings.TrimSpace(req.Shell)
+	if want != "" {
+		for i := range shells {
+			if shells[i].ID == want || shells[i].Path == want {
+				chosen = &shells[i]
+				break
+			}
+		}
+		if chosen == nil {
+			writeError(w, http.StatusBadRequest, "shell not found on this machine: "+want)
+			return
+		}
+	} else {
+		for i := range shells {
+			if shells[i].IsDefault {
+				chosen = &shells[i]
+				break
+			}
+		}
+	}
+	shellPath := "sh"
+	shellName := "sh"
+	if chosen != nil {
+		shellPath = chosen.Path
+		shellName = chosen.ID
+	}
+
 	shellID := "shell-" + id
-	if _, err := s.ptyMgr.Get(shellID); err == nil {
-		writeJSON(w, http.StatusOK, map[string]string{"shell_id": shellID})
+	if req.Restart {
+		_ = s.ptyMgr.Stop(shellID)
+	} else if _, err := s.ptyMgr.Get(shellID); err == nil {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"shell_id": shellID,
+			"shell":    shellName,
+			"path":     shellPath,
+		})
 		return
 	}
-	if _, err := s.ptyMgr.Start(shellID, root, "sh", func(int, error) {}); err != nil {
+	if _, err := s.ptyMgr.Start(shellID, root, shellPath, func(int, error) {}); err != nil {
 		writeError(w, http.StatusInternalServerError, "start shell: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"shell_id": shellID})
+	writeJSON(w, http.StatusOK, map[string]string{
+		"shell_id": shellID,
+		"shell":    shellName,
+		"path":     shellPath,
+	})
 }
 
 type createPRRequest struct {
@@ -492,47 +626,6 @@ func (s *Server) handleSessionGeneratePRTitle(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, map[string]string{
 		"title": title,
 	})
-}
-
-func (s *Server) autoGenerateSessionTitle(sessionID, workDir, agentCommand, prompt string) {
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		return
-	}
-	const maxPromptBytes = 2000
-	if len(prompt) > maxPromptBytes {
-		prompt = prompt[:maxPromptBytes] + "..."
-	}
-
-	var b strings.Builder
-	b.WriteString("Generate a very short, clean, descriptive thread title summarizing the user's request below.\n")
-	b.WriteString("Rules:\n")
-	b.WriteString("- Output ONLY the title text on a single line.\n")
-	b.WriteString("- 3 to 6 words, maximum 48 characters.\n")
-	b.WriteString("- Use Title Case, matching the language of the request.\n")
-	b.WriteString("- No quotes, no backticks, no markdown, no trailing period, no explanation.\n\n")
-	b.WriteString("Request:\n" + prompt + "\n")
-
-	cmd := agentCommand
-	if !pty.IsACPCommand(cmd) {
-		cmd = "agy acp"
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	raw, err := s.acpMgr.GenerateText(ctx, workDir, cmd, b.String())
-	if err != nil {
-		return
-	}
-	title := cleanGeneratedTitle(raw, 50)
-	if title == "" {
-		return
-	}
-
-	saveCtx, saveCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer saveCancel()
-	_ = s.store.UpdateSessionTitle(saveCtx, sessionID, title)
 }
 
 func cleanGeneratedTitle(raw string, maxLen int) string {

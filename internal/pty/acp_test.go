@@ -1,6 +1,7 @@
 package pty
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -381,5 +382,89 @@ func TestPendingApprovalTrackingAndResolve(t *testing.T) {
 	title, count = p.PendingApproval()
 	if count != 0 || title != "" {
 		t.Fatalf("expected pending approval cleared after response, got (%d, %q)", count, title)
+	}
+}
+
+func TestACPManagerIdleAutoClose(t *testing.T) {
+	mock := `import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-idle"}}) + "\n")
+        sys.stdout.flush()
+`
+	script := filepath.Join(t.TempDir(), "mock_idle_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	mgr.SetIdleTimeout(150 * time.Millisecond)
+	defer mgr.CloseAll()
+
+	exited := make(chan error, 1)
+	if _, err := mgr.Start("idle-test", t.TempDir(), "python3 "+script, "", func(code int, err error) {
+		if code != 0 {
+			exited <- errors.New("expected exit code 0 on idle close")
+			return
+		}
+		exited <- err
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	select {
+	case err := <-exited:
+		if !errors.Is(err, ErrIdleClosed) {
+			t.Fatalf("expected ErrIdleClosed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for idle ACP process auto-close")
+	}
+
+	if _, err := mgr.Get("idle-test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected idle process removed from manager, got err=%v", err)
+	}
+}
+
+func TestACPManagerHandshakeFailureCleansUpProcess(t *testing.T) {
+	mock := `import sys, json, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"boom"}}) + "\n")
+    sys.stdout.flush()
+    time.sleep(60)
+`
+	script := filepath.Join(t.TempDir(), "mock_fail_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	defer mgr.CloseAll()
+
+	exited := make(chan struct{}, 1)
+	if _, err := mgr.Start("fail-test", t.TempDir(), "python3 "+script, "", func(int, error) {
+		exited <- struct{}{}
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failed handshake process to be cleaned up")
+	}
+
+	if _, err := mgr.Get("fail-test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected failed process removed from manager, got err=%v", err)
 	}
 }

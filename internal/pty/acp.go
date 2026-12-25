@@ -17,7 +17,14 @@ import (
 	"time"
 )
 
-const maxACPEvents = 500
+const (
+	maxACPEvents          = 500
+	defaultACPIdleTimeout = 5 * time.Minute
+)
+
+// ErrIdleClosed is passed to the exit handler when an idle ACP process is
+// automatically shut down to free memory and connections.
+var ErrIdleClosed = errors.New("acp session closed due to inactivity")
 
 type ACPPermissionOption struct {
 	OptionID string `json:"optionId"`
@@ -115,6 +122,10 @@ type ACPProcess struct {
 	closed             bool
 	done               chan struct{}
 	onPersist          func(sessionID string, ev ACPEvent)
+	idleTimeout        time.Duration
+	idleTimer          *time.Timer
+	idleClosed         atomic.Bool
+	onIdleClose        func()
 }
 
 type rpcResponse struct {
@@ -137,10 +148,11 @@ type rpcMessage struct {
 }
 
 type ACPManager struct {
-	mu           sync.RWMutex
-	procs        map[string]*ACPProcess
-	acpHome      string
-	onPersist    func(sessionID string, ev ACPEvent)
+	mu                sync.RWMutex
+	procs             map[string]*ACPProcess
+	acpHome           string
+	idleTimeout       time.Duration
+	onPersist         func(sessionID string, ev ACPEvent)
 	cachedModels      []ACPOption
 	cachedModes       []ACPOption
 	cachedCodexModels []ACPOption
@@ -249,9 +261,18 @@ func ACPEnv(acpHome string) []string {
 
 func NewACPManager() *ACPManager {
 	return &ACPManager{
-		procs:   make(map[string]*ACPProcess),
-		acpHome: DefaultACPHome(),
+		procs:       make(map[string]*ACPProcess),
+		acpHome:     DefaultACPHome(),
+		idleTimeout: defaultACPIdleTimeout,
 	}
+}
+
+// SetIdleTimeout configures how long an idle ACP process stays alive after a turn
+// before being automatically closed. A non-positive duration disables auto-close.
+func (m *ACPManager) SetIdleTimeout(d time.Duration) {
+	m.mu.Lock()
+	m.idleTimeout = d
+	m.mu.Unlock()
 }
 
 func (m *ACPManager) SetHome(dir string) {
@@ -502,6 +523,8 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		subscribers:    make(map[chan ACPEvent]struct{}),
 		done:           make(chan struct{}),
 		onPersist:      m.onPersist,
+		idleTimeout:    m.idleTimeout,
+		onIdleClose:    func() { go func() { _ = m.Stop(sessionID) }() },
 	}
 	proc.initializing.Store(true)
 	m.procs[sessionID] = proc
@@ -538,6 +561,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 				prefix = "Claude init failed: "
 			}
 			proc.emit(ACPEvent{Type: "error", Text: prefix + err.Error()})
+			go func() { _ = m.Stop(sessionID) }()
 			return
 		}
 		if isAgyCommand(fields) && (len(models) > 0 || len(modes) > 0) {
@@ -560,6 +584,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 			proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
 			if err := proc.promptWithContext(p, opts.ContextPrefix); err != nil {
 				proc.emit(ACPEvent{Type: "error", Text: "Failed to send prompt: " + err.Error()})
+				proc.armIdleTimer()
 			} else if len(opts.InitialSkillFingerprints) > 0 {
 				proc.MarkSkillsInjected(opts.InitialSkillFingerprints)
 			}
@@ -568,6 +593,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		}
 		proc.initializing.Store(false)
 		proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
+		proc.armIdleTimer()
 	}()
 
 	return proc, nil
@@ -1043,6 +1069,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 		return errors.New("ACP session is still initializing")
 	}
 
+	p.stopIdleTimer()
 	p.emit(ACPEvent{Type: "user", Text: text})
 	p.busy.Store(true)
 	p.emit(ACPEvent{Type: "status", Status: "thinking"})
@@ -1078,6 +1105,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 		p.busy.Store(false)
 		p.emit(ACPEvent{Type: "turn_done"})
 		p.emit(ACPEvent{Type: "status", Status: "ready"})
+		p.armIdleTimer()
 	}()
 
 	return nil
@@ -1293,6 +1321,7 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 	}
 	p.pendingMu.Unlock()
 
+	p.stopIdleTimer()
 	p.mu.Lock()
 	p.flushLocked()
 	p.pendingApprovals = nil
@@ -1312,6 +1341,11 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 		delete(m.procs, p.id)
 	}
 	m.mu.Unlock()
+
+	if p.idleClosed.Load() {
+		exitCode = 0
+		waitErr = ErrIdleClosed
+	}
 
 	if onExit != nil {
 		onExit(exitCode, waitErr)
@@ -1500,6 +1534,7 @@ func (p *ACPProcess) handlePermissionRequest(rawID, params json.RawMessage) {
 		}
 	}
 	key := strings.TrimSpace(string(rawCopy))
+	p.stopIdleTimer()
 	p.mu.Lock()
 	if p.pendingApprovals == nil {
 		p.pendingApprovals = make(map[string]string)
@@ -1711,7 +1746,44 @@ func (p *ACPProcess) Subscribe() ([]ACPEvent, <-chan ACPEvent, func()) {
 	return snapshot, ch, unsubscribe
 }
 
+func (p *ACPProcess) stopIdleTimer() {
+	p.mu.Lock()
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *ACPProcess) armIdleTimer() {
+	if p.idleTimeout <= 0 || p.onIdleClose == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed || len(p.pendingApprovals) > 0 {
+		return
+	}
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+	}
+	p.idleTimer = time.AfterFunc(p.idleTimeout, func() {
+		if p.IsWorking() {
+			return
+		}
+		p.mu.Lock()
+		skip := p.closed || len(p.pendingApprovals) > 0
+		p.mu.Unlock()
+		if skip {
+			return
+		}
+		p.idleClosed.Store(true)
+		p.onIdleClose()
+	})
+}
+
 func (p *ACPProcess) Close() error {
+	p.stopIdleTimer()
 	p.mu.Lock()
 	alreadyClosed := p.closed
 	pid := 0

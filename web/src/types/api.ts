@@ -76,6 +76,14 @@ export interface IDEInfo {
   id: string;
   name: string;
   command: string;
+  kind?: 'ide' | 'terminal';
+}
+
+export interface ShellInfo {
+  id: string;
+  name: string;
+  path: string;
+  is_default: boolean;
 }
 
 export interface SessionDiffResponse {

@@ -156,10 +156,18 @@ export const api = {
     }),
   listBranches: (workspaceId: string) =>
     request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches`),
-  startSessionShell: (id: string) =>
-    request<{ shell_id: string }>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
-      method: 'POST',
-    }),
+  listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
+  startSessionShell: (id: string, opts?: { shell?: string; restart?: boolean }) =>
+    request<{ shell_id: string; shell?: string; path?: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/shell`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(opts?.shell ? { shell: opts.shell } : {}),
+          ...(opts?.restart ? { restart: true } : {}),
+        }),
+      },
+    ),
   getGHStatus: () =>
     request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),
   createSessionPR: (id: string, title?: string, body?: string) =>

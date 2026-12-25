@@ -1,4 +1,4 @@
-import { FolderOpen } from 'lucide-react';
+import { FolderOpen, SquareTerminal } from 'lucide-react';
 import { cn } from '../lib/utils';
 import { AntigravityMark } from './ModelPickerPopover';
 
@@ -88,6 +88,24 @@ export function IDEIcon({ id, className }: { id: string; className?: string }) {
     case 'finder':
     case 'explorer':
       return <FolderOpen className={cn(cls, 'text-muted-foreground')} />;
+
+    case 'gnome-terminal':
+    case 'konsole':
+    case 'ghostty':
+    case 'kitty':
+    case 'alacritty':
+    case 'wezterm':
+    case 'xfce4-terminal':
+    case 'tilix':
+    case 'foot':
+    case 'x-terminal-emulator':
+    case 'xterm':
+    case 'macos-terminal':
+    case 'iterm':
+    case 'wt':
+    case 'powershell':
+    case 'cmd':
+      return <SquareTerminal className={cn(cls, 'text-muted-foreground')} />;
 
     default: {
       const jb = JETBRAINS_COLORS[id];
