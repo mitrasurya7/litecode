@@ -19,6 +19,7 @@ type Workspace struct {
 	Name      string    `json:"name"`
 	RepoPath  string    `json:"repo_path"`
 	IsGitRepo bool      `json:"is_git_repo"`
+	SubRepos  []string  `json:"sub_repos,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -27,6 +28,7 @@ type Session struct {
 	WorkspaceID          string    `json:"workspace_id"`
 	ParentSessionID      string    `json:"parent_session_id,omitempty"`
 	Role                 string    `json:"role,omitempty"`
+	RepoSubpath          string    `json:"repo_subpath,omitempty"`
 	Title                string    `json:"title"`
 	BranchName           string    `json:"branch_name"`
 	WorktreePath         string    `json:"worktree_path"`
@@ -96,6 +98,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     workspace_id TEXT NOT NULL,
     parent_session_id TEXT,
     role TEXT NOT NULL DEFAULT '',
+    repo_subpath TEXT NOT NULL DEFAULT '',
     title TEXT,
     branch_name TEXT NOT NULL,
     worktree_path TEXT NOT NULL,
@@ -173,6 +176,11 @@ func (s *Store) migrateSessionColumns() error {
 			return err
 		}
 	}
+	if !cols["repo_subpath"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN repo_subpath TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -242,9 +250,9 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 		parentID = sql.NullString{String: sess.ParentSessionID, Valid: true}
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
+		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
 	)
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
@@ -254,22 +262,23 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 
 func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
 	var sess Session
-	var parentID, role, title sql.NullString
+	var parentID, role, repoSubpath, title sql.NullString
 	if err := scanner.Scan(
-		&sess.ID, &sess.WorkspaceID, &parentID, &role, &title, &sess.BranchName,
+		&sess.ID, &sess.WorkspaceID, &parentID, &role, &repoSubpath, &title, &sess.BranchName,
 		&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
 	); err != nil {
 		return Session{}, err
 	}
 	sess.ParentSessionID = parentID.String
 	sess.Role = role.String
+	sess.RepoSubpath = repoSubpath.String
 	sess.Title = title.String
 	return sess, nil
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
 		 FROM sessions WHERE id = ?`, id,
 	)
 	sess, err := scanSession(row)
@@ -289,12 +298,12 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 	)
 	if workspaceID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
 			 FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC`, workspaceID,
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
 			 FROM sessions ORDER BY created_at DESC`,
 		)
 	}
@@ -316,7 +325,7 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 
 func (s *Store) ListChildSessions(ctx context.Context, parentID string) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, workspace_id, parent_session_id, role, title, branch_name, worktree_path, agent_command, status, created_at
+		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
 		 FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC`, parentID,
 	)
 	if err != nil {

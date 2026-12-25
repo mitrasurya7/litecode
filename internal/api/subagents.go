@@ -20,6 +20,7 @@ import (
 type createSubagentRequest struct {
 	Title          string `json:"title"`
 	Role           string `json:"role"`
+	RepoSubpath    string `json:"repo_subpath,omitempty"`
 	AgentCommand   string `json:"agent_command"`
 	Prompt         string `json:"prompt"`
 	ModelID        string `json:"model_id"`
@@ -101,9 +102,19 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	targetSubpath := strings.TrimSpace(req.RepoSubpath)
+	if targetSubpath == "" {
+		targetSubpath = parent.RepoSubpath
+	}
+	originRepo, repoSubpath, err := resolveRepoSubpath(ws.RepoPath, targetSubpath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	// Sub-agents default to isolated worktrees on Git repos so parallel child tasks never collide,
-	// and share the parent directory automatically on non-Git folders.
-	isGit := git.ValidateRepo(r.Context(), ws.RepoPath) == nil
+	// and share the target directory automatically on non-Git folders.
+	isGit := git.ValidateRepo(r.Context(), originRepo) == nil
 	useWorktree := isGit
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
@@ -114,9 +125,13 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := newID()
-	branchName := parent.BranchName
-	worktreePath := parent.WorktreePath
+	branchName := ""
+	worktreePath := originRepo
 	if !useWorktree {
+		if parent.RepoSubpath == repoSubpath {
+			worktreePath = parent.WorktreePath
+			branchName = parent.BranchName
+		}
 		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
 			branchName = cur
 		} else if branchName == "" {
@@ -127,12 +142,13 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		branchName = "litecode/sub-" + id
 		worktreePath = filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
 		baseRef := ""
-		if isIsolatedWorktree(ws.RepoPath, parent.WorktreePath) &&
+		if parent.RepoSubpath == repoSubpath &&
+			isIsolatedWorktree(originRepo, parent.WorktreePath) &&
 			parent.BranchName != "" &&
 			parent.BranchName != "local" {
 			baseRef = parent.BranchName
 		}
-		if err := git.WorktreeAddFrom(r.Context(), ws.RepoPath, worktreePath, branchName, baseRef); err != nil {
+		if err := git.WorktreeAddFrom(r.Context(), originRepo, worktreePath, branchName, baseRef); err != nil {
 			writeError(w, http.StatusInternalServerError, "create sub-agent worktree: "+err.Error())
 			return
 		}
@@ -140,7 +156,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 
 	cleanupWorktree := func() {
 		if useWorktree {
-			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			_ = git.WorktreeRemove(r.Context(), originRepo, worktreePath, branchName)
 		}
 	}
 
@@ -149,6 +165,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID:     ws.ID,
 		ParentSessionID: parent.ID,
 		Role:            role,
+		RepoSubpath:     repoSubpath,
 		Title:           title,
 		BranchName:      branchName,
 		WorktreePath:    worktreePath,
@@ -162,6 +179,8 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctxPrefix := s.buildSubagentContextPrefix(r.Context(), parent, role, req.InheritContext)
+	wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+	ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
 	var skillFPs map[string]string
 	if prompt != "" {
 		var skillPrefix string

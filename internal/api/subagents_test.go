@@ -168,3 +168,125 @@ func TestSubagentLifecycleMergeToParentAndCascadeCleanup(t *testing.T) {
 		t.Fatalf("expected child worktree removed on parent delete, got err=%v", err)
 	}
 }
+
+func TestMultiRepoSubfolderWorktreeAndSubagentSpawn(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	// Create non-git parent containing two git sub-repos: web/ and api/
+	parentDir := t.TempDir()
+	webDir := filepath.Join(parentDir, "web")
+	apiDir := filepath.Join(parentDir, "api")
+	for _, dir := range []string{webDir, apiDir} {
+		src := initRepo(t)
+		if err := os.Rename(src, dir); err != nil {
+			t.Fatalf("move init repo to %s: %v", dir, err)
+		}
+	}
+
+	// 1. Register parent workspace — should detect is_git_repo=false and sub_repos=["api","web"]
+	body, _ := json.Marshal(map[string]string{
+		"name":      "polyrepo",
+		"repo_path": parentDir,
+	})
+	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", resp.StatusCode, err)
+	}
+	var ws db.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&ws); err != nil {
+		t.Fatalf("decode workspace: %v", err)
+	}
+	resp.Body.Close()
+
+	if ws.IsGitRepo {
+		t.Fatalf("expected parent workspace is_git_repo=false")
+	}
+	if len(ws.SubRepos) != 2 || ws.SubRepos[0] != "api" || ws.SubRepos[1] != "web" {
+		t.Fatalf("expected sub_repos=[api web], got %v", ws.SubRepos)
+	}
+
+	// 2. Create root planning session (non-git parent, no worktree)
+	rootReq, _ := json.Marshal(map[string]any{
+		"workspace_id":  ws.ID,
+		"title":         "Plan cross-repo feature",
+		"agent_command": "sleep 10",
+		"use_worktree":  false,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(rootReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions root: status=%v err=%v", resp.StatusCode, err)
+	}
+	var rootSess db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&rootSess)
+	resp.Body.Close()
+
+	// 3. Spawn isolated worktree sub-agent targeting subfolder "web"
+	subReq, _ := json.Marshal(map[string]any{
+		"role":          "web",
+		"repo_subpath":  "web",
+		"title":         "Update web UI",
+		"agent_command": "echo 'hello web' > ui.txt && sleep 10",
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+rootSess.ID+"/subagents", "application/json", bytes.NewReader(subReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /subagents web: status=%v err=%v", resp.StatusCode, err)
+	}
+	var webSub db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&webSub)
+	resp.Body.Close()
+
+	if webSub.RepoSubpath != "web" {
+		t.Fatalf("expected repo_subpath=web, got %q", webSub.RepoSubpath)
+	}
+	if !strings.HasPrefix(webSub.WorktreePath, filepath.Join(parentDir, ".litecode", "worktrees")) {
+		t.Fatalf("expected worktree under parent .litecode/worktrees, got %q", webSub.WorktreePath)
+	}
+
+	// Wait for ui.txt in isolated worktree
+	uiFile := filepath.Join(webSub.WorktreePath, "ui.txt")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(uiFile); err == nil {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// 4. Merge web sub-agent — should merge into parentDir/web (not parentDir) and clean worktree
+	mergeReq, _ := json.Marshal(map[string]any{"cleanup": true})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+webSub.ID+"/merge", "application/json", bytes.NewReader(mergeReq))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /merge web sub-agent: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	if _, err := os.Stat(filepath.Join(webDir, "ui.txt")); err != nil {
+		t.Fatalf("expected ui.txt merged into web repo, got err=%v", err)
+	}
+	if _, err := os.Stat(webSub.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected web sub-agent worktree removed after merge cleanup")
+	}
+
+	// 5. Reject path traversal in repo_subpath
+	badReq, _ := json.Marshal(map[string]any{
+		"workspace_id":  ws.ID,
+		"repo_subpath":  "../outside",
+		"agent_command": "sleep 1",
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(badReq))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid repo_subpath, got status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+}

@@ -280,10 +280,16 @@ func (s *Server) handleWorkspaceBranches(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	targetDir, _, err := resolveRepoSubpath(ws.RepoPath, r.URL.Query().Get("subpath"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "branch", "--format=%(refname:short)")
-	cmd.Dir = ws.RepoPath
+	cmd.Dir = targetDir
 	out, err := cmd.Output()
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string][]string{"branches": {"HEAD"}})
