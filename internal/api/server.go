@@ -116,6 +116,8 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/sessions/{id}/pr", s.handleSessionCreatePR)
 		r.Post("/sessions/{id}/pr/generate-title", s.handleSessionGeneratePRTitle)
 		r.Post("/sessions/{id}/shell", s.handleSessionShellStart)
+		r.Get("/sessions/{id}/shells", s.handleSessionShellList)
+		r.Delete("/sessions/{id}/shells/{shellId}", s.handleSessionShellStop)
 		r.Get("/sessions/{id}/files", s.handleSessionFiles)
 		r.Get("/sessions/{id}/search-files", s.handleSessionSearchFiles)
 		r.Get("/sessions/{id}/file", s.handleSessionFile)
@@ -517,7 +519,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, sess := range sessions {
 		_ = s.ptyMgr.Stop(sess.ID)
-		_ = s.ptyMgr.Stop("shell-" + sess.ID)
+		s.stopSessionShells(sess.ID)
 		_ = s.acpMgr.Stop(sess.ID)
 		if isIsolatedWorktree(ws.RepoPath, sess.WorktreePath) {
 			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName)
@@ -1126,6 +1128,10 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, proc *pty.ACP
 				return
 			}
 		}
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if err := conn.WriteJSON(pty.ACPEvent{Type: "snapshot_done"}); err != nil {
+			return
+		}
 		for ev := range ch {
 			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(ev); err != nil {
@@ -1276,7 +1282,7 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.ptyMgr.Stop(sess.ID)
-	_ = s.ptyMgr.Stop("shell-" + sess.ID)
+	s.stopSessionShells(sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
 	if err := git.CommitAndMerge(r.Context(), targetPath, sess.WorktreePath, sess.BranchName, req.Message); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
@@ -1299,7 +1305,7 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, d := range descendants {
 			_ = s.ptyMgr.Stop(d.ID)
-			_ = s.ptyMgr.Stop("shell-" + d.ID)
+			s.stopSessionShells(d.ID)
 			_ = s.acpMgr.Stop(d.ID)
 			if s.ownsWorktree(r.Context(), ws.RepoPath, d, deletingIDs) {
 				_ = git.WorktreeRemove(r.Context(), ws.RepoPath, d.WorktreePath, d.BranchName)
@@ -1350,7 +1356,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 	for _, d := range descendants {
 		_ = s.ptyMgr.Stop(d.ID)
-		_ = s.ptyMgr.Stop("shell-" + d.ID)
+		s.stopSessionShells(d.ID)
 		_ = s.acpMgr.Stop(d.ID)
 		if s.ownsWorktree(r.Context(), ws.RepoPath, d, deletingIDs) {
 			if err := git.WorktreeRemove(r.Context(), ws.RepoPath, d.WorktreePath, d.BranchName); err != nil {
@@ -1361,7 +1367,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_ = s.ptyMgr.Stop(sess.ID)
-	_ = s.ptyMgr.Stop("shell-" + sess.ID)
+	s.stopSessionShells(sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
 	if s.ownsWorktree(r.Context(), ws.RepoPath, sess, deletingIDs) {
 		if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {

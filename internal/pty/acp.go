@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +19,9 @@ import (
 )
 
 const (
-	maxACPEvents          = 500
-	defaultACPIdleTimeout = 5 * time.Minute
+	maxACPEvents           = 500
+	defaultACPIdleTimeout  = 2 * time.Minute
+	defaultMaxIdleACPProcs = 1
 )
 
 // ErrIdleClosed is passed to the exit handler when an idle ACP process is
@@ -124,8 +126,10 @@ type ACPProcess struct {
 	onPersist          func(sessionID string, ev ACPEvent)
 	idleTimeout        time.Duration
 	idleTimer          *time.Timer
+	lastActive         time.Time
 	idleClosed         atomic.Bool
 	onIdleClose        func()
+	onBecomeIdle       func()
 }
 
 type rpcResponse struct {
@@ -152,6 +156,7 @@ type ACPManager struct {
 	procs             map[string]*ACPProcess
 	acpHome           string
 	idleTimeout       time.Duration
+	maxIdle           int
 	onPersist         func(sessionID string, ev ACPEvent)
 	cachedModels      []ACPOption
 	cachedModes       []ACPOption
@@ -264,6 +269,7 @@ func NewACPManager() *ACPManager {
 		procs:       make(map[string]*ACPProcess),
 		acpHome:     DefaultACPHome(),
 		idleTimeout: defaultACPIdleTimeout,
+		maxIdle:     defaultMaxIdleACPProcs,
 	}
 }
 
@@ -272,6 +278,15 @@ func NewACPManager() *ACPManager {
 func (m *ACPManager) SetIdleTimeout(d time.Duration) {
 	m.mu.Lock()
 	m.idleTimeout = d
+	m.mu.Unlock()
+}
+
+// SetMaxIdle configures the maximum number of idle (non-working, no pending
+// approvals) ACP processes kept warm in memory. Excess idle processes are
+// evicted oldest-first when sessions start or finish a turn. Negative disables.
+func (m *ACPManager) SetMaxIdle(n int) {
+	m.mu.Lock()
+	m.maxIdle = n
 	m.mu.Unlock()
 }
 
@@ -524,11 +539,15 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		done:           make(chan struct{}),
 		onPersist:      m.onPersist,
 		idleTimeout:    m.idleTimeout,
+		lastActive:     time.Now(),
 		onIdleClose:    func() { go func() { _ = m.Stop(sessionID) }() },
+		onBecomeIdle:   func() { m.evictExcessIdle(sessionID, true) },
 	}
 	proc.initializing.Store(true)
 	m.procs[sessionID] = proc
 	m.mu.Unlock()
+
+	m.evictExcessIdle(sessionID, true)
 
 	go proc.readStderr()
 	go m.readLoop(proc, onExit)
@@ -1061,6 +1080,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 	p.mu.Lock()
 	sid := p.sessionID
 	closed := p.closed
+	p.lastActive = time.Now()
 	p.mu.Unlock()
 	if closed {
 		return os.ErrClosed
@@ -1756,30 +1776,103 @@ func (p *ACPProcess) stopIdleTimer() {
 }
 
 func (p *ACPProcess) armIdleTimer() {
-	if p.idleTimeout <= 0 || p.onIdleClose == nil {
-		return
-	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || len(p.pendingApprovals) > 0 {
+	p.lastActive = time.Now()
+	closed := p.closed
+	hasPending := len(p.pendingApprovals) > 0
+	if !closed && !hasPending && p.idleTimeout > 0 && p.onIdleClose != nil {
+		if p.idleTimer != nil {
+			p.idleTimer.Stop()
+		}
+		p.idleTimer = time.AfterFunc(p.idleTimeout, func() {
+			if p.IsWorking() {
+				return
+			}
+			p.mu.Lock()
+			skip := p.closed || len(p.pendingApprovals) > 0
+			p.mu.Unlock()
+			if skip {
+				return
+			}
+			p.idleClosed.Store(true)
+			p.onIdleClose()
+		})
+	}
+	onBecomeIdle := p.onBecomeIdle
+	p.mu.Unlock()
+
+	if !closed && !hasPending && onBecomeIdle != nil {
+		onBecomeIdle()
+	}
+}
+
+func (m *ACPManager) evictExcessIdle(keepSessionID string, reserveSlot bool) {
+	m.mu.RLock()
+	maxIdle := m.maxIdle
+	if maxIdle < 0 {
+		m.mu.RUnlock()
 		return
 	}
-	if p.idleTimer != nil {
-		p.idleTimer.Stop()
+	procs := make([]*ACPProcess, 0, len(m.procs))
+	for _, p := range m.procs {
+		procs = append(procs, p)
 	}
-	p.idleTimer = time.AfterFunc(p.idleTimeout, func() {
-		if p.IsWorking() {
-			return
+	m.mu.RUnlock()
+
+	type candidate struct {
+		proc       *ACPProcess
+		lastActive time.Time
+	}
+	candidates := make([]candidate, 0, len(procs))
+	for _, p := range procs {
+		if p.id == keepSessionID || p.IsWorking() {
+			continue
 		}
 		p.mu.Lock()
-		skip := p.closed || len(p.pendingApprovals) > 0
+		evictable := !p.closed && len(p.pendingApprovals) == 0
+		la := p.lastActive
 		p.mu.Unlock()
-		if skip {
-			return
+		if evictable {
+			candidates = append(candidates, candidate{proc: p, lastActive: la})
+		}
+	}
+
+	limit := maxIdle
+	if reserveSlot && limit > 0 {
+		limit--
+	}
+	if len(candidates) <= limit {
+		return
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].lastActive.Equal(candidates[j].lastActive) {
+			return candidates[i].lastActive.Before(candidates[j].lastActive)
+		}
+		return candidates[i].proc.id < candidates[j].proc.id
+	})
+
+	for _, c := range candidates[:len(candidates)-limit] {
+		p := c.proc
+		if p.IsWorking() {
+			continue
+		}
+		p.mu.Lock()
+		stillEvictable := !p.closed && len(p.pendingApprovals) == 0
+		p.mu.Unlock()
+		if !stillEvictable {
+			continue
 		}
 		p.idleClosed.Store(true)
-		p.onIdleClose()
-	})
+		m.mu.Lock()
+		if cur, ok := m.procs[p.id]; ok && cur == p {
+			delete(m.procs, p.id)
+		}
+		m.mu.Unlock()
+		go func(proc *ACPProcess) {
+			_ = proc.Close()
+		}(p)
+	}
 }
 
 func (p *ACPProcess) Close() error {

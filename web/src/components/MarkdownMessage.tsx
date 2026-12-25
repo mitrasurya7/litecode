@@ -1,6 +1,8 @@
-import { useState, type ReactNode } from 'react';
+import { lazy, Suspense, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { highlightLine } from '../lib/highlight';
+
+const MermaidBlock = lazy(() => import('./MermaidBlock'));
 
 export interface MarkdownMessageProps {
   text: string;
@@ -156,7 +158,7 @@ function renderInline(
 }
 
 type Block =
-  | { kind: 'code'; lang: string; content: string }
+  | { kind: 'code'; lang: string; content: string; closed: boolean }
   | { kind: 'heading'; level: number; text: string }
   | { kind: 'ul'; items: { text: string; indent: number }[] }
   | { kind: 'ol'; items: string[] }
@@ -194,7 +196,7 @@ function parseBlocks(raw: string): Block[] {
         .join('\n');
       i = closeIdx === -1 ? lines.length : closeIdx + 1;
       if (content.trim() !== '') {
-        blocks.push({ kind: 'code', lang, content });
+        blocks.push({ kind: 'code', lang, content, closed: closeIdx !== -1 });
       }
       continue;
     }
@@ -330,6 +332,13 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
       {blocks.map((b, idx) => {
         const k = `b-${idx}`;
         if (b.kind === 'code') {
+          if (b.closed && b.lang.toLowerCase() === 'mermaid') {
+            return (
+              <Suspense key={k} fallback={<CodeBlock lang={b.lang} content={b.content} />}>
+                <MermaidBlock content={b.content} />
+              </Suspense>
+            );
+          }
           return <CodeBlock key={k} lang={b.lang} content={b.content} />;
         }
         if (b.kind === 'heading') {

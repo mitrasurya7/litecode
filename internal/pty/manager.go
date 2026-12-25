@@ -30,10 +30,18 @@ var ErrNotFound = errors.New("pty session not found")
 
 type ExitHandler func(exitCode int, err error)
 
+type ProcessInfo struct {
+	ID        string
+	Command   string
+	CreatedAt time.Time
+}
+
 type Process struct {
-	id   string
-	cmd  *exec.Cmd
-	ptmx *os.File
+	id        string
+	command   string
+	createdAt time.Time
+	cmd       *exec.Cmd
+	ptmx      *os.File
 
 	mu          sync.Mutex
 	scrollback  []byte
@@ -170,6 +178,8 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 
 	proc := &Process{
 		id:          sessionID,
+		command:     command,
+		createdAt:   time.Now(),
 		cmd:         cmd,
 		ptmx:        ptmx,
 		subscribers: make(map[chan []byte]struct{}),
@@ -191,6 +201,50 @@ func (m *Manager) Get(sessionID string) (*Process, error) {
 		return nil, ErrNotFound
 	}
 	return p, nil
+}
+
+func (m *Manager) ListByPrefix(prefix string) []ProcessInfo {
+	m.mu.RLock()
+	out := make([]ProcessInfo, 0)
+	for id, p := range m.procs {
+		if strings.HasPrefix(id, prefix) {
+			out = append(out, ProcessInfo{
+				ID:        id,
+				Command:   p.command,
+				CreatedAt: p.createdAt,
+			})
+		}
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (m *Manager) StopByPrefix(prefix string) {
+	m.mu.Lock()
+	var procs []*Process
+	for id, p := range m.procs {
+		if strings.HasPrefix(id, prefix) {
+			procs = append(procs, p)
+			delete(m.procs, id)
+		}
+	}
+	for id := range m.recent {
+		if strings.HasPrefix(id, prefix) {
+			delete(m.recent, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, p := range procs {
+		_ = p.Close()
+	}
 }
 
 // RecentOutput returns buffered output from a recently exited process so

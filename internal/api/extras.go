@@ -383,8 +383,86 @@ func (s *Server) handleListShells(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]ShellInfo{"shells": detectShells()})
 }
 
+const maxShellsPerSession = 10
+
+type SessionShell struct {
+	ShellID string `json:"shell_id"`
+	Shell   string `json:"shell"`
+	Path    string `json:"path"`
+}
+
+func isSessionShellID(sessionID, shellID string) bool {
+	if sessionID == "" || shellID == "" {
+		return false
+	}
+	return shellID == "shell-"+sessionID || strings.HasPrefix(shellID, "shell-"+sessionID+"-")
+}
+
+func (s *Server) stopSessionShells(sessionID string) {
+	_ = s.ptyMgr.Stop("shell-" + sessionID)
+	s.ptyMgr.StopByPrefix("shell-" + sessionID + "-")
+}
+
+func (s *Server) listSessionShells(sessionID string) []SessionShell {
+	procs := s.ptyMgr.ListByPrefix("shell-" + sessionID + "-")
+	if legacy, err := s.ptyMgr.Get("shell-" + sessionID); err == nil && legacy != nil {
+		// Include legacy single-shell ID if present.
+		for _, p := range s.ptyMgr.ListByPrefix("shell-" + sessionID) {
+			if p.ID == "shell-"+sessionID {
+				procs = append([]pty.ProcessInfo{p}, procs...)
+				break
+			}
+		}
+	}
+	out := make([]SessionShell, 0, len(procs))
+	for _, p := range procs {
+		name := filepath.Base(strings.TrimSpace(p.Command))
+		if name == "" || name == "." || name == "/" {
+			name = "sh"
+		}
+		out = append(out, SessionShell{
+			ShellID: p.ID,
+			Shell:   name,
+			Path:    p.Command,
+		})
+	}
+	return out
+}
+
+func (s *Server) handleSessionShellList(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if _, err := s.store.GetSession(r.Context(), id); errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string][]SessionShell{"shells": s.listSessionShells(id)})
+}
+
+func (s *Server) handleSessionShellStop(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	shellID := chi.URLParam(r, "shellId")
+	if _, err := s.store.GetSession(r.Context(), id); errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !isSessionShellID(id, shellID) {
+		writeError(w, http.StatusBadRequest, "invalid shell id for session")
+		return
+	}
+	_ = s.ptyMgr.Stop(shellID)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 type startShellRequest struct {
 	Shell   string `json:"shell"`
+	ShellID string `json:"shell_id"`
+	New     bool   `json:"new"`
 	Restart bool   `json:"restart"`
 }
 
@@ -432,25 +510,52 @@ func (s *Server) handleSessionShellStart(w http.ResponseWriter, r *http.Request)
 		shellName = chosen.ID
 	}
 
-	shellID := "shell-" + id
-	if req.Restart {
+	existing := s.listSessionShells(id)
+	shellID := strings.TrimSpace(req.ShellID)
+	if shellID != "" {
+		if !isSessionShellID(id, shellID) {
+			writeError(w, http.StatusBadRequest, "invalid shell id for session")
+			return
+		}
+		if req.Restart {
+			_ = s.ptyMgr.Stop(shellID)
+		} else {
+			for _, cur := range existing {
+				if cur.ShellID == shellID {
+					writeJSON(w, http.StatusOK, cur)
+					return
+				}
+			}
+			if len(existing) >= maxShellsPerSession {
+				writeError(w, http.StatusTooManyRequests, "maximum number of terminals reached for this session")
+				return
+			}
+		}
+	} else if req.New {
+		if len(existing) >= maxShellsPerSession {
+			writeError(w, http.StatusTooManyRequests, "maximum number of terminals reached for this session")
+			return
+		}
+		shellID = "shell-" + id + "-" + newID()
+	} else if len(existing) > 0 {
+		if !req.Restart {
+			writeJSON(w, http.StatusOK, existing[0])
+			return
+		}
+		shellID = existing[0].ShellID
 		_ = s.ptyMgr.Stop(shellID)
-	} else if _, err := s.ptyMgr.Get(shellID); err == nil {
-		writeJSON(w, http.StatusOK, map[string]string{
-			"shell_id": shellID,
-			"shell":    shellName,
-			"path":     shellPath,
-		})
-		return
+	} else {
+		shellID = "shell-" + id + "-" + newID()
 	}
+
 	if _, err := s.ptyMgr.Start(shellID, root, shellPath, func(int, error) {}); err != nil {
 		writeError(w, http.StatusInternalServerError, "start shell: "+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
-		"shell_id": shellID,
-		"shell":    shellName,
-		"path":     shellPath,
+	writeJSON(w, http.StatusOK, SessionShell{
+		ShellID: shellID,
+		Shell:   shellName,
+		Path:    shellPath,
 	})
 }
 

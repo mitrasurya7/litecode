@@ -157,16 +157,27 @@ export const api = {
   listBranches: (workspaceId: string) =>
     request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches`),
   listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
-  startSessionShell: (id: string, opts?: { shell?: string; restart?: boolean }) =>
-    request<{ shell_id: string; shell?: string; path?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/shell`,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          ...(opts?.shell ? { shell: opts.shell } : {}),
-          ...(opts?.restart ? { restart: true } : {}),
-        }),
-      },
+  listSessionShells: (id: string) =>
+    request<{ shells: import('./types/api').SessionShell[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/shells`,
+    ),
+  startSessionShell: (
+    id: string,
+    opts?: { shell?: string; shell_id?: string; new?: boolean; restart?: boolean },
+  ) =>
+    request<import('./types/api').SessionShell>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(opts?.shell ? { shell: opts.shell } : {}),
+        ...(opts?.shell_id ? { shell_id: opts.shell_id } : {}),
+        ...(opts?.new ? { new: true } : {}),
+        ...(opts?.restart ? { restart: true } : {}),
+      }),
+    }),
+  stopSessionShell: (id: string, shellId: string) =>
+    request<void>(
+      `/api/sessions/${encodeURIComponent(id)}/shells/${encodeURIComponent(shellId)}`,
+      { method: 'DELETE' },
     ),
   getGHStatus: () =>
     request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),

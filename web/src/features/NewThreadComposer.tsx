@@ -22,6 +22,7 @@ interface NewThreadComposerProps {
   skills?: Skill[];
   onOpenSkills?: () => void;
   defaultModelId?: string;
+  onModelChange?: (modelId: string) => void;
   defaultBaseBranch?: string;
   defaultPermissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode) => void;
@@ -48,6 +49,7 @@ export function NewThreadComposer({
   skills = [],
   onOpenSkills,
   defaultModelId = '',
+  onModelChange,
   defaultBaseBranch = 'HEAD',
   defaultPermissionMode = 'approval-required',
   onPermissionModeChange,
@@ -65,6 +67,10 @@ export function NewThreadComposer({
   const [useWorktree, setUseWorktree] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedModelId(defaultModelId);
+  }, [defaultModelId]);
 
   const isGitRepo = selectedWorkspace?.is_git_repo !== false;
 
@@ -116,6 +122,11 @@ export function NewThreadComposer({
     : (rightOptions[0]?.id ?? '');
   const sandbox = permissionMode !== 'full-access';
   const effectiveCommand = resolveLaunchCommand(selectedModel, sandbox);
+
+  function handleModelChange(modelId: string) {
+    setSelectedModelId(modelId);
+    onModelChange?.(modelId);
+  }
 
   function handlePermissionModeChange(mode: PermissionMode) {
     setPermissionMode(mode);
@@ -193,7 +204,7 @@ export function NewThreadComposer({
                 <ModelPickerPopover
                   models={pickerModels}
                   selectedModelId={activeModelId}
-                  onSelectModel={setSelectedModelId}
+                  onSelectModel={handleModelChange}
                   rightLabel="Mode"
                   rightOptions={rightOptions}
                   selectedRightId={activeRightId}

@@ -86,6 +86,12 @@ export interface ShellInfo {
   is_default: boolean;
 }
 
+export interface SessionShell {
+  shell_id: string;
+  shell: string;
+  path: string;
+}
+
 export interface SessionDiffResponse {
   session_id: string;
   branch_name: string;
@@ -254,6 +260,7 @@ export interface ACPEvent {
     | 'permission_request'
     | 'usage'
     | 'turn_done'
+    | 'snapshot_done'
     | 'error'
     | 'log';
   id?: string;

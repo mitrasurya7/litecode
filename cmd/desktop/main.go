@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 )
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
 	addr := flag.String("addr", "127.0.0.1:0", "Internal HTTP listen address")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	flag.Parse()
@@ -85,8 +89,9 @@ func main() {
 			Handler: bootstrapHandler,
 		},
 		Linux: &linux.Options{
-			Icon:        web.IconPNG,
-			ProgramName: "LiteCode",
+			Icon:             web.IconPNG,
+			ProgramName:      "LiteCode",
+			WebviewGpuPolicy: linux.WebviewGpuPolicyNever,
 		},
 		OnShutdown: func(_ context.Context) {
 			var wg sync.WaitGroup
