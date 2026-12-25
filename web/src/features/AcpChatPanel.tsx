@@ -30,11 +30,12 @@ import { MarkdownMessage } from '../components/MarkdownMessage';
 import { ModelPickerPopover } from '../components/ModelPickerPopover';
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { QuestionCard, parseQuestions } from '../components/QuestionCard';
+import { SpawnProposalCard, parseSpawnProposals } from '../components/SpawnProposalCard';
 import { Button } from '../components/ui/button';
 import { cn } from '../lib/utils';
 import { BtwSidechat, type BtwTurn } from './BtwSidechat';
 import { ChatSelectionComment, parseQuotedUserMessage } from './ChatSelectionComment';
-import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, PermissionMode, Session, Skill, UploadedAttachment } from '../types/api';
+import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, CreateSubagentRequest, PermissionMode, Session, Skill, UploadedAttachment } from '../types/api';
 
 interface QueuedMessage {
   id: string;
@@ -50,9 +51,11 @@ interface AcpChatPanelProps {
   skills?: Skill[];
   onOpenSkills?: () => void;
   workspacePath?: string;
+  subRepos?: string[];
   defaultPermissionMode?: PermissionMode;
   onModelChange?: (modelId: string) => void;
   onPermissionModeChange?: (mode: PermissionMode) => void;
+  onSpawnProposedSubagents?: (requests: CreateSubagentRequest[]) => Promise<void>;
   onOpenFile?: (path: string) => void;
   onWorkingChange?: (working: boolean) => void;
   onTurnDone?: (durationSec: number | null) => void;
@@ -232,9 +235,11 @@ export function AcpChatPanel({
   skills = [],
   onOpenSkills,
   workspacePath,
+  subRepos,
   defaultPermissionMode = 'approval-required',
   onModelChange,
   onPermissionModeChange,
+  onSpawnProposedSubagents,
   onOpenFile,
   onWorkingChange,
   onTurnDone,
@@ -1116,16 +1121,26 @@ export function AcpChatPanel({
             if (item.kind === 'assistant') {
               const isLastAssistant =
                 !isBusy && lastBlock?.kind === 'assistant' && lastBlock.key === item.key;
-              const questions = isLastAssistant ? parseQuestions(item.text) : [];
+              const { cleanText, tasks: spawnTasks } = parseSpawnProposals(item.text, subRepos);
+              const questions = isLastAssistant && spawnTasks.length === 0 ? parseQuestions(cleanText) : [];
               return (
                 <div key={item.key} className="group flex flex-col gap-1">
-                  <div data-chat-selectable="assistant">
-                    <MarkdownMessage
-                      text={item.text}
-                      basePaths={[session.worktree_path, workspacePath ?? ''].filter(Boolean)}
-                      onOpenFile={onOpenFile}
+                  {cleanText && (
+                    <div data-chat-selectable="assistant">
+                      <MarkdownMessage
+                        text={cleanText}
+                        basePaths={[session.worktree_path, workspacePath ?? ''].filter(Boolean)}
+                        onOpenFile={onOpenFile}
+                      />
+                    </div>
+                  )}
+                  {spawnTasks.length > 0 && onSpawnProposedSubagents && (
+                    <SpawnProposalCard
+                      key={`${item.key}-spawn`}
+                      tasks={spawnTasks}
+                      onApprove={onSpawnProposedSubagents}
                     />
-                  </div>
+                  )}
                   {questions.length > 0 && (
                     <QuestionCard
                       key={`${item.key}-q`}

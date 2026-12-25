@@ -11,6 +11,7 @@ export interface Workspace {
   name: string;
   repo_path: string;
   is_git_repo?: boolean;
+  sub_repos?: string[];
   created_at: string;
 }
 
@@ -19,6 +20,7 @@ export interface Session {
   workspace_id: string;
   parent_session_id?: string;
   role?: string;
+  repo_subpath?: string;
   title: string;
   branch_name: string;
   worktree_path: string;
@@ -40,6 +42,7 @@ export interface CreateSessionRequest {
   workspace_id: string;
   parent_session_id?: string;
   role?: string;
+  repo_subpath?: string;
   title: string;
   agent_command: string;
   prompt?: string;
@@ -52,6 +55,7 @@ export interface CreateSessionRequest {
 export interface CreateSubagentRequest {
   title?: string;
   role?: string;
+  repo_subpath?: string;
   agent_command?: string;
   prompt?: string;
   model_id?: string;

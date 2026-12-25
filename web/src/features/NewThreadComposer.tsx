@@ -15,6 +15,7 @@ import type { ACPOption, PermissionMode, ProviderInfo, Skill, UploadedAttachment
 interface NewThreadComposerProps {
   workspaces: Workspace[];
   selectedWorkspace: Workspace | null;
+  selectedSubpath?: string;
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
   acpModes: ACPOption[];
@@ -27,6 +28,7 @@ interface NewThreadComposerProps {
   defaultPermissionMode?: PermissionMode;
   onPermissionModeChange?: (mode: PermissionMode) => void;
   onSelectWorkspace: (id: string) => void;
+  onSelectSubpath?: (subpath: string) => void;
   onLaunch: (
     workspaceId: string,
     prompt: string,
@@ -35,6 +37,7 @@ interface NewThreadComposerProps {
     modeId?: string,
     permissionMode?: PermissionMode,
     useWorktree?: boolean,
+    repoSubpath?: string,
   ) => Promise<void>;
   onOpenAddRepo: () => void;
 }
@@ -42,6 +45,7 @@ interface NewThreadComposerProps {
 export function NewThreadComposer({
   workspaces,
   selectedWorkspace,
+  selectedSubpath = '',
   acpModels,
   codexModels = [],
   acpModes,
@@ -54,6 +58,7 @@ export function NewThreadComposer({
   defaultPermissionMode = 'approval-required',
   onPermissionModeChange,
   onSelectWorkspace,
+  onSelectSubpath,
   onLaunch,
   onOpenAddRepo,
 }: NewThreadComposerProps) {
@@ -72,7 +77,9 @@ export function NewThreadComposer({
     setSelectedModelId(defaultModelId);
   }, [defaultModelId]);
 
-  const isGitRepo = selectedWorkspace?.is_git_repo !== false;
+  const subRepos = selectedWorkspace?.sub_repos ?? [];
+  const activeSubpath = subRepos.includes(selectedSubpath) ? selectedSubpath : '';
+  const isGitRepo = selectedWorkspace?.is_git_repo !== false || Boolean(activeSubpath);
 
   useEffect(() => {
     if (!isGitRepo && useWorktree) {
@@ -87,7 +94,7 @@ export function NewThreadComposer({
     }
     let cancelled = false;
     void api
-      .listBranches(selectedWorkspace.id)
+      .listBranches(selectedWorkspace.id, activeSubpath || undefined)
       .then((res) => {
         if (!cancelled && res.branches?.length) setBranches(res.branches);
       })
@@ -97,7 +104,7 @@ export function NewThreadComposer({
     return () => {
       cancelled = true;
     };
-  }, [selectedWorkspace?.id, isGitRepo]);
+  }, [selectedWorkspace?.id, activeSubpath, isGitRepo]);
 
   const pickerModels = useMemo(
     () => buildLaunchModels(acpModels, providers, codexModels),
@@ -154,6 +161,7 @@ export function NewThreadComposer({
         modeToSend,
         permissionMode,
         isGitRepo ? useWorktree : false,
+        activeSubpath || undefined,
       );
       setPrompt('');
       setAttachments([]);
@@ -169,15 +177,21 @@ export function NewThreadComposer({
       <div className="w-full max-w-[680px]">
         <div className="mb-6">
           <h2 className="text-xl font-semibold tracking-tight">
-            {selectedWorkspace ? `New thread in ${selectedWorkspace.name}` : 'Add a folder to begin'}
+            {selectedWorkspace
+              ? `New thread in ${selectedWorkspace.name}${activeSubpath ? ` / ${activeSubpath}` : ''}`
+              : 'Add a folder to begin'}
           </h2>
           <p className="mt-1 text-[13px] text-muted-foreground">
             {!selectedWorkspace
               ? 'Add any local folder or Git repository to start coding with agents.'
               : !isGitRepo
-                ? 'Runs directly in this local folder (Git is not required).'
+                ? subRepos.length > 0
+                  ? 'Parent folder (no Git). Pick a subfolder below for isolated worktrees, or plan here and spawn sub-agents.'
+                  : 'Runs directly in this local folder (Git is not required).'
                 : useWorktree
-                  ? 'This thread will run on its own branch inside an isolated git worktree.'
+                  ? activeSubpath
+                    ? `Isolated git worktree for ${activeSubpath} — sibling repos in ${selectedWorkspace.name} remain readable for reference.`
+                    : 'This thread will run on its own branch inside an isolated git worktree.'
                   : 'Runs directly in your local folder, or toggle Isolated worktree to branch off.'}
           </p>
         </div>
@@ -216,7 +230,22 @@ export function NewThreadComposer({
             {error && <p className="mt-2 text-xs text-destructive">{error}</p>}
 
             <div className="mt-2 flex flex-wrap items-center gap-1 text-muted-foreground">
-              <RepoSelect workspaces={workspaces} selected={selectedWorkspace} onSelect={onSelectWorkspace} onAdd={onOpenAddRepo} />
+              <RepoSelect
+                workspaces={workspaces}
+                selected={selectedWorkspace}
+                onSelect={(id) => {
+                  onSelectWorkspace(id);
+                  onSelectSubpath?.('');
+                }}
+                onAdd={onOpenAddRepo}
+              />
+              {subRepos.length > 0 && onSelectSubpath && (
+                <SubRepoSelect
+                  subRepos={subRepos}
+                  value={activeSubpath}
+                  onChange={onSelectSubpath}
+                />
+              )}
               <Button
                 variant="ghost"
                 size="xs"
@@ -371,6 +400,73 @@ function RepoSelect({
             <FolderPlus className="size-3.5" />
             Add repository…
           </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SubRepoSelect({
+  subRepos,
+  value,
+  onChange,
+}: {
+  subRepos: string[];
+  value: string;
+  onChange: (subpath: string) => void;
+}) {
+  const { open, setOpen, ref } = usePopover();
+  return (
+    <div ref={ref} className="relative">
+      <Button
+        variant="ghost"
+        size="xs"
+        onClick={() => setOpen((v) => !v)}
+        className={cn(value ? 'bg-accent/60 text-foreground' : 'text-muted-foreground hover:text-foreground')}
+        title="Target subfolder repository"
+      >
+        <span className="font-mono text-[11px]">{value ? `/ ${value}` : '/ root'}</span>
+        <ChevronDown className="size-3 text-muted-foreground" />
+      </Button>
+      {open && (
+        <div className="absolute left-0 top-full z-50 mt-1 w-48 rounded-lg border border-border bg-popover p-1 shadow-lg">
+          <button
+            type="button"
+            onClick={() => {
+              onChange('');
+              setOpen(false);
+            }}
+            className={cn(
+              'flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-xs',
+              !value ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
+            )}
+          >
+            <span className="truncate">Parent root (plan)</span>
+            {!value && <Check className="size-3.5 shrink-0" />}
+          </button>
+          <div className="my-1 h-px bg-border" />
+          {subRepos.map((sub) => {
+            const active = sub === value;
+            return (
+              <button
+                key={sub}
+                type="button"
+                onClick={() => {
+                  onChange(sub);
+                  setOpen(false);
+                }}
+                className={cn(
+                  'flex h-7 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left font-mono text-[11px]',
+                  active
+                    ? 'bg-accent text-accent-foreground'
+                    : 'text-popover-foreground hover:bg-accent/60',
+                )}
+              >
+                <span className="truncate">{sub}</span>
+                {active && <Check className="size-3.5 shrink-0" />}
+              </button>
+            );
+          })}
         </div>
       )}
     </div>

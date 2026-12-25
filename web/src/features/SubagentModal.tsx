@@ -22,6 +22,7 @@ import type {
 interface SubagentModalProps {
   parentSession: Session;
   isGitRepo?: boolean;
+  subRepos?: string[];
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
   acpModes: ACPOption[];
@@ -47,6 +48,7 @@ const ROLE_PRESETS = [
 export function SubagentModal({
   parentSession,
   isGitRepo = true,
+  subRepos = [],
   acpModels,
   codexModels = [],
   acpModes,
@@ -62,13 +64,15 @@ export function SubagentModal({
   );
 
   const [role, setRole] = useState('Implementer');
+  const [repoSubpath, setRepoSubpath] = useState(parentSession.repo_subpath ?? '');
   const [prompt, setPrompt] = useState('');
   const [selectedModelId, setSelectedModelId] = useState(() =>
     inferModelIdFromCommand(parentSession.agent_command, pickerModels, defaultModelId),
   );
   const [selectedRightId, setSelectedRightId] = useState('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
-  const [useWorktree, setUseWorktree] = useState(isGitRepo);
+  const effectiveIsGitRepo = isGitRepo || Boolean(repoSubpath);
+  const [useWorktree, setUseWorktree] = useState(effectiveIsGitRepo);
   const [inheritContext, setInheritContext] = useState(true);
   const [switchAfterSpawn, setSwitchAfterSpawn] = useState(true);
   const [submitting, setSubmitting] = useState(false);
@@ -108,12 +112,13 @@ export function SubagentModal({
         parentSession.id,
         {
           role: role.trim() || undefined,
+          repo_subpath: repoSubpath || undefined,
           agent_command: effectiveCommand,
           prompt: prompt.trim() || undefined,
           model_id: modelToSend,
           mode_id: modeToSend,
           permission_mode: permissionMode,
-          use_worktree: isGitRepo ? useWorktree : false,
+          use_worktree: effectiveIsGitRepo ? useWorktree : false,
           inherit_context: inheritContext,
         },
         switchAfterSpawn,
@@ -134,6 +139,48 @@ export function SubagentModal({
       className="max-w-lg"
     >
       <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4 p-5 text-xs">
+        {/* Target sub-repo selector when parent is a multi-repo workspace */}
+        {subRepos.length > 0 && (
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-medium text-muted-foreground">Target repository</label>
+            <div className="flex flex-wrap gap-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setRepoSubpath('');
+                  if (!isGitRepo) setUseWorktree(false);
+                }}
+                className={cn(
+                  'cursor-pointer rounded-md border px-2 py-0.5 text-[11px] transition-colors',
+                  repoSubpath === ''
+                    ? 'border-primary/40 bg-primary/15 font-medium text-foreground'
+                    : 'border-border bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground',
+                )}
+              >
+                Parent root
+              </button>
+              {subRepos.map((sub) => (
+                <button
+                  key={sub}
+                  type="button"
+                  onClick={() => {
+                    setRepoSubpath(sub);
+                    setUseWorktree(true);
+                  }}
+                  className={cn(
+                    'cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors',
+                    repoSubpath === sub
+                      ? 'border-primary/40 bg-primary/15 font-medium text-foreground'
+                      : 'border-border bg-card/60 text-muted-foreground hover:bg-accent hover:text-foreground',
+                  )}
+                >
+                  {sub}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Role presets + input */}
         <div className="space-y-1.5">
           <label className="text-[11px] font-medium text-muted-foreground">Role</label>
@@ -201,24 +248,24 @@ export function SubagentModal({
             type="button"
             variant="ghost"
             size="xs"
-            disabled={!isGitRepo}
-            onClick={() => isGitRepo && setUseWorktree((v) => !v)}
+            disabled={!effectiveIsGitRepo}
+            onClick={() => effectiveIsGitRepo && setUseWorktree((v) => !v)}
             title={
-              !isGitRepo
-                ? "Runs directly inside the parent thread's folder (Git required for isolated worktrees)"
+              !effectiveIsGitRepo
+                ? "Runs directly inside the parent thread's folder (pick a git subfolder to enable isolated worktrees)"
                 : useWorktree
-                  ? 'Creates a dedicated git worktree branched from the parent thread'
-                  : "Runs directly inside the parent thread's working directory"
+                  ? 'Creates a dedicated git worktree on a new branch'
+                  : 'Runs directly inside the target repository directory'
             }
             className={cn(
               'border',
-              isGitRepo && useWorktree
+              effectiveIsGitRepo && useWorktree
                 ? 'border-primary/30 bg-accent/60 text-foreground'
                 : 'border-border text-muted-foreground hover:text-foreground',
             )}
           >
-            {isGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
-            {isGitRepo && useWorktree ? 'Isolated worktree' : 'Share parent directory'}
+            {effectiveIsGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
+            {effectiveIsGitRepo && useWorktree ? 'Isolated worktree' : 'Share directory'}
           </Button>
 
           <Button

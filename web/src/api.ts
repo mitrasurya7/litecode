@@ -154,8 +154,10 @@ export const api = {
         enabled: opts?.enabled ?? true,
       }),
     }),
-  listBranches: (workspaceId: string) =>
-    request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches`),
+  listBranches: (workspaceId: string, subpath?: string) => {
+    const qs = subpath ? `?subpath=${encodeURIComponent(subpath)}` : '';
+    return request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches${qs}`);
+  },
   listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
   listSessionShells: (id: string) =>
     request<{ shells: import('./types/api').SessionShell[] }>(
