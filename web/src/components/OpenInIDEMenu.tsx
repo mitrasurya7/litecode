@@ -41,7 +41,10 @@ export function OpenInIDEMenu({ path, onError }: OpenInIDEMenuProps) {
     };
   }, []);
 
-  const primary = ides.find((i) => i.id === preferredId) ?? ides[0] ?? null;
+  const ideItems = ides.filter((i) => i.kind !== 'terminal');
+  const terminalItems = ides.filter((i) => i.kind === 'terminal');
+  const primary =
+    ides.find((i) => i.id === preferredId) ?? ideItems[0] ?? terminalItems[0] ?? null;
 
   async function launch(ide: IDEInfo) {
     setBusy(true);
@@ -95,27 +98,61 @@ export function OpenInIDEMenu({ path, onError }: OpenInIDEMenuProps) {
 
       {open && (
         <div className="absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg">
-          <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-            Open in
-          </div>
-          {ides.map((ide) => {
-            const active = ide.id === primary?.id;
-            return (
-              <button
-                key={ide.id}
-                type="button"
-                onClick={() => void launch(ide)}
+          {ideItems.length > 0 && (
+            <>
+              <div className="px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                Open in
+              </div>
+              {ideItems.map((ide) => {
+                const active = ide.id === primary?.id;
+                return (
+                  <button
+                    key={ide.id}
+                    type="button"
+                    onClick={() => void launch(ide)}
+                    className={cn(
+                      'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs',
+                      active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                    )}
+                  >
+                    <IDEIcon id={ide.id} />
+                    <span className="truncate">{ide.name}</span>
+                    {active && <Check className="ml-auto size-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </>
+          )}
+          {terminalItems.length > 0 && (
+            <>
+              <div
                 className={cn(
-                  'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs',
-                  active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                  'px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground',
+                  ideItems.length > 0 && 'mt-1 border-t border-border pt-1.5',
                 )}
               >
-                <IDEIcon id={ide.id} />
-                <span className="truncate">{ide.name}</span>
-                {active && <Check className="ml-auto size-3.5 shrink-0" />}
-              </button>
-            );
-          })}
+                Terminals
+              </div>
+              {terminalItems.map((ide) => {
+                const active = ide.id === primary?.id;
+                return (
+                  <button
+                    key={ide.id}
+                    type="button"
+                    onClick={() => void launch(ide)}
+                    className={cn(
+                      'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs',
+                      active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                    )}
+                  >
+                    <IDEIcon id={ide.id} />
+                    <span className="truncate">{ide.name}</span>
+                    {active && <Check className="ml-auto size-3.5 shrink-0" />}
+                  </button>
+                );
+              })}
+            </>
+          )}
         </div>
       )}
     </div>

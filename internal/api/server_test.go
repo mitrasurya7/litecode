@@ -538,3 +538,129 @@ func TestLocalSessionSkipsWorktreeAndPreservesRepo(t *testing.T) {
 		t.Fatalf("expected repoDir to remain intact after deleting local session: %v", err)
 	}
 }
+
+func TestMultipleSessionShellsLifecycle(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := initRepo(t)
+	wsBody, _ := json.Marshal(map[string]string{"name": "shells", "repo_path": repoDir})
+	wsResp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(wsBody))
+	if err != nil || wsResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", wsResp.StatusCode, err)
+	}
+	var ws db.Workspace
+	_ = json.NewDecoder(wsResp.Body).Decode(&ws)
+	wsResp.Body.Close()
+
+	useWorktree := false
+	sessBody, _ := json.Marshal(createSessionRequest{
+		WorkspaceID:  ws.ID,
+		Title:        "multi shell",
+		AgentCommand: "sh",
+		UseWorktree:  &useWorktree,
+	})
+	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil || sessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", sessResp.StatusCode, err)
+	}
+	var sess db.Session
+	_ = json.NewDecoder(sessResp.Body).Decode(&sess)
+	sessResp.Body.Close()
+
+	// Start two distinct shells for the same session.
+	startShell := func(payload string) SessionShell {
+		t.Helper()
+		resp, err := http.Post(srv.URL+"/api/sessions/"+sess.ID+"/shell", "application/json", strings.NewReader(payload))
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST shell (%s): status=%v err=%v", payload, resp.StatusCode, err)
+		}
+		defer resp.Body.Close()
+		var sh SessionShell
+		if err := json.NewDecoder(resp.Body).Decode(&sh); err != nil {
+			t.Fatalf("decode shell: %v", err)
+		}
+		return sh
+	}
+
+	sh1 := startShell(`{"new":true}`)
+	sh2 := startShell(`{"new":true}`)
+	if sh1.ShellID == "" || sh2.ShellID == "" || sh1.ShellID == sh2.ShellID {
+		t.Fatalf("expected two distinct shell IDs, got %q and %q", sh1.ShellID, sh2.ShellID)
+	}
+
+	// List returns both shells.
+	listShells := func() []SessionShell {
+		t.Helper()
+		resp, err := http.Get(srv.URL + "/api/sessions/" + sess.ID + "/shells")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET shells: status=%v err=%v", resp.StatusCode, err)
+		}
+		defer resp.Body.Close()
+		var body struct {
+			Shells []SessionShell `json:"shells"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+			t.Fatalf("decode shells: %v", err)
+		}
+		return body.Shells
+	}
+
+	if got := listShells(); len(got) != 2 {
+		t.Fatalf("expected 2 shells, got %d (%+v)", len(got), got)
+	}
+
+	// Restarting sh1 in place keeps the same shell_id and leaves sh2 running.
+	restarted := startShell(`{"shell_id":"` + sh1.ShellID + `","restart":true}`)
+	if restarted.ShellID != sh1.ShellID {
+		t.Fatalf("expected restarted shell_id %q, got %q", sh1.ShellID, restarted.ShellID)
+	}
+	if got := listShells(); len(got) != 2 {
+		t.Fatalf("expected 2 shells after restart, got %d", len(got))
+	}
+
+	// Cross-session shell deletion must be rejected.
+	badDel, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID+"/shells/shell-other-123", nil)
+	badResp, err := http.DefaultClient.Do(badDel)
+	if err != nil {
+		t.Fatalf("DELETE invalid shell: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid shell id, got %d", badResp.StatusCode)
+	}
+
+	// Deleting sh1 stops only sh1; sh2 stays alive.
+	delSh1, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID+"/shells/"+sh1.ShellID, nil)
+	delSh1Resp, err := http.DefaultClient.Do(delSh1)
+	if err != nil || delSh1Resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE sh1: status=%v err=%v", delSh1Resp.StatusCode, err)
+	}
+	delSh1Resp.Body.Close()
+
+	got := listShells()
+	if len(got) != 1 || got[0].ShellID != sh2.ShellID {
+		t.Fatalf("expected only sh2 (%q) remaining, got %+v", sh2.ShellID, got)
+	}
+
+	// Deleting the session cleans up all remaining shells.
+	delSess, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID, nil)
+	delSessResp, err := http.DefaultClient.Do(delSess)
+	if err != nil || delSessResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE session: status=%v err=%v", delSessResp.StatusCode, err)
+	}
+	delSessResp.Body.Close()
+
+	if _, err := ptyMgr.Get(sh2.ShellID); err != pty.ErrNotFound {
+		t.Fatalf("expected sh2 stopped on session delete, got err=%v", err)
+	}
+}

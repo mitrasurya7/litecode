@@ -158,10 +158,29 @@ export const api = {
     const qs = subpath ? `?subpath=${encodeURIComponent(subpath)}` : '';
     return request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches${qs}`);
   },
-  startSessionShell: (id: string) =>
-    request<{ shell_id: string }>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
+  listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
+  listSessionShells: (id: string) =>
+    request<{ shells: import('./types/api').SessionShell[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/shells`,
+    ),
+  startSessionShell: (
+    id: string,
+    opts?: { shell?: string; shell_id?: string; new?: boolean; restart?: boolean },
+  ) =>
+    request<import('./types/api').SessionShell>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
       method: 'POST',
+      body: JSON.stringify({
+        ...(opts?.shell ? { shell: opts.shell } : {}),
+        ...(opts?.shell_id ? { shell_id: opts.shell_id } : {}),
+        ...(opts?.new ? { new: true } : {}),
+        ...(opts?.restart ? { restart: true } : {}),
+      }),
     }),
+  stopSessionShell: (id: string, shellId: string) =>
+    request<void>(
+      `/api/sessions/${encodeURIComponent(id)}/shells/${encodeURIComponent(shellId)}`,
+      { method: 'DELETE' },
+    ),
   getGHStatus: () =>
     request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),
   createSessionPR: (id: string, title?: string, body?: string) =>

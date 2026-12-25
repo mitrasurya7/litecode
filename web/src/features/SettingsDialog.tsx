@@ -2,11 +2,12 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Sparkles, Sun } from 'lucide-react';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
-import { ProviderMark } from '../components/ModelPickerPopover';
+import { buildLaunchModels, ProviderMark } from '../components/ModelPickerPopover';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
+import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
 import type { ACPOption, ACPStatus, ProviderInfo, Skill } from '../types/api';
@@ -14,6 +15,7 @@ import type { ACPOption, ACPStatus, ProviderInfo, Skill } from '../types/api';
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
   acpModels: ACPOption[];
+  codexModels?: ACPOption[];
   skills: Skill[];
   skillsDir: string;
   prefs: LiteCodePrefs;
@@ -46,6 +48,7 @@ const SHORTCUTS: [string, string[]][] = [
 export function SettingsDialog({
   acpStatus,
   acpModels,
+  codexModels = [],
   skills,
   skillsDir,
   prefs,
@@ -134,6 +137,13 @@ export function SettingsDialog({
                   </Button>
                 )}
               </Field>
+              <Field label="Notification sound" hint="Play a sound when a thread finishes, fails, or needs approval.">
+                <Toggle
+                  ariaLabel="Notification sound"
+                  checked={prefs.notificationSound}
+                  onChange={(v) => onUpdatePrefs({ notificationSound: v })}
+                />
+              </Field>
               <Field label="Confirm before deleting threads" hint="Ask for confirmation before removing a worktree.">
                 <Toggle
                   checked={prefs.confirmDelete}
@@ -141,20 +151,25 @@ export function SettingsDialog({
                 />
               </Field>
               <Field label="Default model for new threads" hint="Pre-selected in the new thread composer.">
-                <select
+                <Select
+                  ariaLabel="Default model for new threads"
+                  size="default"
+                  align="right"
                   value={prefs.defaultModelId}
-                  onChange={(e) => onUpdatePrefs({ defaultModelId: e.target.value })}
-                  className="h-8 rounded-md border border-input bg-card px-2 text-xs text-foreground outline-none"
-                >
-                  <option value="">Auto (first available)</option>
-                  {acpModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.name}
-                    </option>
-                  ))}
-                  <option value="agy-tui">agy Terminal</option>
-                  <option value="shell">Shell (sh)</option>
-                </select>
+                  onValueChange={(val) => onUpdatePrefs({ defaultModelId: val })}
+                  className="max-w-[220px]"
+                  contentClassName="max-w-[280px]"
+                  options={[
+                    { value: '', label: 'Auto (first available)' },
+                    ...buildLaunchModels(acpModels, providers, codexModels)
+                      .filter((m) => m.installed !== false)
+                      .map((m) => ({
+                        value: m.id,
+                        label: m.name,
+                        hint: m.provider === 'cli' ? 'CLI' : m.provider === 'terminal' ? 'Terminal' : undefined,
+                      })),
+                  ]}
+                />
               </Field>
             </>
           )}
@@ -289,12 +304,21 @@ export function SettingsDialog({
   );
 }
 
-function Toggle({ checked, onChange }: { checked: boolean; onChange: (v: boolean) => void }) {
+function Toggle({
+  checked,
+  onChange,
+  ariaLabel,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  ariaLabel?: string;
+}) {
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
+      aria-label={ariaLabel}
       onClick={() => onChange(!checked)}
       className={cn(
         'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-transparent transition-colors',

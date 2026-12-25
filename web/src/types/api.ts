@@ -80,6 +80,20 @@ export interface IDEInfo {
   id: string;
   name: string;
   command: string;
+  kind?: 'ide' | 'terminal';
+}
+
+export interface ShellInfo {
+  id: string;
+  name: string;
+  path: string;
+  is_default: boolean;
+}
+
+export interface SessionShell {
+  shell_id: string;
+  shell: string;
+  path: string;
 }
 
 export interface SessionDiffResponse {
@@ -250,6 +264,7 @@ export interface ACPEvent {
     | 'permission_request'
     | 'usage'
     | 'turn_done'
+    | 'snapshot_done'
     | 'error'
     | 'log';
   id?: string;

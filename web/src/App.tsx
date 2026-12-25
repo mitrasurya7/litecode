@@ -3,6 +3,7 @@ import {
   ArrowUpLeft,
   CheckCircle2,
   CircleAlert,
+  ExternalLink,
   FileDiff,
   Folder,
   GitBranch,
@@ -14,6 +15,7 @@ import {
   Minimize2,
   PanelLeftOpen,
   PanelRight,
+  Plus,
   Send,
   ShieldAlert,
   Sparkles,
@@ -27,6 +29,7 @@ import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { Dialog } from './components/ui/dialog';
 import { Input, Separator } from './components/ui/input';
+import { Select } from './components/ui/select';
 import { usePrefs } from './lib/prefs';
 import { useAppLifecycle } from './hooks/useAppLifecycle';
 import { cn } from './lib/utils';
@@ -46,9 +49,12 @@ import type {
   ACPOption,
   ACPStatus,
   CreateSubagentRequest,
+  IDEInfo,
   ProviderInfo,
   Session,
+  SessionShell,
   SessionStatus,
+  ShellInfo,
   Skill,
   SkillTemplate,
   Workspace,
@@ -96,14 +102,16 @@ export function App() {
       variant: 'success' | 'error' | 'warning' = 'success',
       sessionId?: string,
     ) => {
-      try {
-        if (!notifyAudioRef.current) {
-          notifyAudioRef.current = new Audio('/notify.mp3');
+      if (prefs.notificationSound) {
+        try {
+          if (!notifyAudioRef.current) {
+            notifyAudioRef.current = new Audio('/notify.mp3');
+          }
+          notifyAudioRef.current.currentTime = 0;
+          void notifyAudioRef.current.play().catch(() => {});
+        } catch {
+          // ignore audio playback errors
         }
-        notifyAudioRef.current.currentTime = 0;
-        void notifyAudioRef.current.play().catch(() => {});
-      } catch {
-        // ignore audio playback errors
       }
 
       setToast({ id: Date.now(), title, body, variant, sessionId });
@@ -125,6 +133,7 @@ export function App() {
         const notif = new Notification(title, {
           body: cleanBody,
           icon: '/favicon.png',
+          silent: !prefs.notificationSound,
           tag: variant === 'warning' ? `litecode-approval-${sessionId ?? 'active'}` : 'litecode-agent-status',
         });
         notif.onclick = () => {
@@ -137,7 +146,7 @@ export function App() {
         };
       }
     },
-    [],
+    [prefs.notificationSound],
   );
 
   const notifyApprovalForSession = useCallback(
@@ -193,7 +202,18 @@ export function App() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [drawerShellId, setDrawerShellId] = useState<string | null>(null);
+  const [drawerShells, setDrawerShells] = useState<Array<SessionShell & { restartKey: number }>>([]);
+  const [activeShellId, setActiveShellId] = useState<string | null>(null);
+  const restartingShellIdsRef = useRef<Set<string>>(new Set());
+  const [localShells, setLocalShells] = useState<ShellInfo[]>([]);
+  const [localTerminals, setLocalTerminals] = useState<IDEInfo[]>([]);
+  const [selectedShell, setSelectedShell] = useState<string>(() => {
+    try {
+      return localStorage.getItem('litecode:preferred-shell') ?? '';
+    } catch {
+      return '';
+    }
+  });
   const [creatingPR, setCreatingPR] = useState(false);
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [subagentParent, setSubagentParent] = useState<Session | null>(null);
@@ -222,6 +242,7 @@ export function App() {
   const [bootReady, setBootReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
+  const prevWorkingRef = useRef<Map<string, boolean>>(new Map());
 
   const loadWorkspaces = useCallback(async () => {
     try {
@@ -301,16 +322,18 @@ export function App() {
     void loadACPStatus();
   }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
 
-  // Poll session states lightly while any session is running so background
-  // threads & sub-agents trigger approval/completion notifications promptly.
-  const hasRunningSession = sessions.some((s) => s.status === 'running');
+  // Poll session states lightly only while any session is actively working or
+  // waiting on an approval, so idle/finished threads don't keep polling.
+  const hasWorkingSession = sessions.some(
+    (s) => isSessionWorking(s, workingSessionIds) || (s.pending_approval_count ?? 0) > 0,
+  );
   useEffect(() => {
-    if (!hasRunningSession) return;
+    if (!hasWorkingSession) return;
     const timer = window.setInterval(() => {
       void loadAllSessions();
     }, 3000);
     return () => window.clearInterval(timer);
-  }, [hasRunningSession, loadAllSessions]);
+  }, [hasWorkingSession, loadAllSessions]);
 
   // Update browser tab title and notify on session completion/error/approval transitions.
   useEffect(() => {
@@ -328,12 +351,20 @@ export function App() {
 
     const prev = prevStatusesRef.current;
     const next = new Map<string, SessionStatus>();
+    const prevWorking = prevWorkingRef.current;
+    const nextWorking = new Map<string, boolean>();
     const prevApprovals = prevApprovalsRef.current;
     const nextApprovals = new Map<string, string>();
     for (const s of sessions) {
+      const working = isSessionWorking(s, workingSessionIds);
       next.set(s.id, s.status);
+      nextWorking.set(s.id, working);
       const oldStatus = prev.get(s.id);
-      if (oldStatus === 'running' && (s.status === 'completed' || s.status === 'error')) {
+      const wasWorking = prevWorking.get(s.id) ?? false;
+      if (
+        oldStatus === 'running' &&
+        (s.status === 'error' || (s.status === 'completed' && (!isAcpSession(s) || wasWorking)))
+      ) {
         notifyDone(
           s.status === 'error' ? 'Agent stopped with error' : 'Agent finished',
           `${s.title || s.branch_name} (${s.agent_command})`,
@@ -352,6 +383,7 @@ export function App() {
       }
     }
     prevStatusesRef.current = next;
+    prevWorkingRef.current = nextWorking;
     prevApprovalsRef.current = nextApprovals;
   }, [sessions, workingSessionIds, notifyDone, notifyApprovalForSession]);
 
@@ -446,6 +478,12 @@ export function App() {
     setActiveTab('main');
   }
 
+  useEffect(() => {
+    setDrawerOpen(false);
+    setDrawerShells([]);
+    setActiveShellId(null);
+  }, [selectedSessionId]);
+
   async function handleSpawnSubagent(
     parentId: string,
     req: CreateSubagentRequest,
@@ -457,8 +495,6 @@ export function App() {
     if (switchToSubagent) {
       setSelectedSessionId(sub.id);
       setSelectedFilePath(null);
-      setDrawerOpen(false);
-      setDrawerShellId(null);
       setActiveTab('main');
     }
     notifyDone(
@@ -519,8 +555,6 @@ export function App() {
           ? target.parent_session_id
           : null;
       setSelectedSessionId(fallbackParent);
-      setDrawerOpen(false);
-      setDrawerShellId(null);
       setActiveTab('main');
     }
   }
@@ -533,6 +567,21 @@ export function App() {
     await executeDeleteSession(id);
   }
 
+  async function loadTerminalOptions() {
+    const [shellsRes, idesRes] = await Promise.allSettled([api.listShells(), api.listIDEs()]);
+    if (shellsRes.status === 'fulfilled') {
+      const list = shellsRes.value.shells ?? [];
+      setLocalShells(list);
+      if (!selectedShell) {
+        const def = list.find((s) => s.is_default) ?? list[0];
+        if (def) setSelectedShell(def.id);
+      }
+    }
+    if (idesRes.status === 'fulfilled') {
+      setLocalTerminals((idesRes.value.ides ?? []).filter((i) => i.kind === 'terminal'));
+    }
+  }
+
   async function handleToggleDrawer() {
     if (!selectedSession) return;
     if (drawerOpen) {
@@ -540,11 +589,111 @@ export function App() {
       return;
     }
     try {
-      const res = await api.startSessionShell(selectedSession.id);
-      setDrawerShellId(res.shell_id);
+      void loadTerminalOptions();
+      const listed = await api.listSessionShells(selectedSession.id);
+      let tabs = (listed.shells ?? []).map((sh) => ({ ...sh, restartKey: 0 }));
+      if (tabs.length === 0) {
+        const created = await api.startSessionShell(selectedSession.id, {
+          shell: selectedShell || undefined,
+          new: true,
+        });
+        tabs = [{ ...created, restartKey: 0 }];
+      }
+      setDrawerShells(tabs);
+      setActiveShellId((prev) =>
+        prev && tabs.some((t) => t.shell_id === prev) ? prev : tabs[0].shell_id,
+      );
       setDrawerOpen(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to open terminal drawer');
+    }
+  }
+
+  async function handleAddDrawerShell() {
+    if (!selectedSession) return;
+    try {
+      const created = await api.startSessionShell(selectedSession.id, {
+        shell: selectedShell || undefined,
+        new: true,
+      });
+      setDrawerShells((prev) => [...prev, { ...created, restartKey: 0 }]);
+      setActiveShellId(created.shell_id);
+      setDrawerOpen(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create terminal');
+    }
+  }
+
+  function removeDrawerShellTab(shellId: string) {
+    setDrawerShells((prev) => {
+      const idx = prev.findIndex((t) => t.shell_id === shellId);
+      if (idx === -1) return prev;
+      const next = prev.filter((t) => t.shell_id !== shellId);
+      if (next.length === 0) {
+        setDrawerOpen(false);
+        setActiveShellId(null);
+      } else {
+        setActiveShellId((cur) =>
+          cur === shellId ? next[Math.min(idx, next.length - 1)].shell_id : cur,
+        );
+      }
+      return next;
+    });
+  }
+
+  async function handleCloseDrawerShell(shellId: string) {
+    if (!selectedSession) return;
+    removeDrawerShellTab(shellId);
+    try {
+      await api.stopSessionShell(selectedSession.id, shellId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to close terminal');
+    }
+  }
+
+  function handleShellStreamClosed(shellId: string) {
+    if (restartingShellIdsRef.current.has(shellId)) return;
+    removeDrawerShellTab(shellId);
+  }
+
+  async function handleSwitchDrawerShell(shellName: string) {
+    if (!selectedSession || !activeShellId) return;
+    const targetShellId = activeShellId;
+    setSelectedShell(shellName);
+    try {
+      localStorage.setItem('litecode:preferred-shell', shellName);
+    } catch {
+      // ignore storage errors
+    }
+    restartingShellIdsRef.current.add(targetShellId);
+    try {
+      const res = await api.startSessionShell(selectedSession.id, {
+        shell: shellName,
+        shell_id: targetShellId,
+        restart: true,
+      });
+      setDrawerShells((prev) =>
+        prev.map((t) =>
+          t.shell_id === targetShellId
+            ? { ...res, restartKey: t.restartKey + 1 }
+            : t,
+        ),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch shell');
+    } finally {
+      window.setTimeout(() => {
+        restartingShellIdsRef.current.delete(targetShellId);
+      }, 0);
+    }
+  }
+
+  async function handleOpenExternalTerminal(term: IDEInfo) {
+    if (!selectedSession) return;
+    try {
+      await api.openInIDE(term.id, selectedSession.worktree_path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to open ${term.name}`);
     }
   }
 
@@ -640,8 +789,6 @@ export function App() {
             setSelectedSessionId(s.id);
             setSelectedWorkspaceId(s.workspace_id);
             setSelectedFilePath(null);
-            setDrawerOpen(false);
-            setDrawerShellId(null);
             setActiveTab('main');
           }}
           onNewThread={(workspaceId, repoSubpath) => {
@@ -649,8 +796,6 @@ export function App() {
             setSelectedSubpath(repoSubpath ?? '');
             setSelectedSessionId(null);
             setSelectedFilePath(null);
-            setDrawerOpen(false);
-            setDrawerShellId(null);
             setActiveTab('main');
           }}
           onSpawnSubagent={(parent) => setSubagentParent(parent)}
@@ -926,6 +1071,14 @@ export function App() {
                   workspacePath={selectedWorkspace?.repo_path}
                   subRepos={selectedWorkspace?.sub_repos}
                   defaultPermissionMode={prefs.defaultPermissionMode}
+                  onModelChange={(modelId) => {
+                    if (
+                      acpModels.some((m) => m.id === modelId) ||
+                      codexModels.some((m) => m.id === modelId)
+                    ) {
+                      updatePrefs({ defaultModelId: modelId });
+                    }
+                  }}
                   onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
                   onSpawnProposedSubagents={async (requests) => {
                     for (let i = 0; i < requests.length; i++) {
@@ -1029,6 +1182,7 @@ export function App() {
                   void loadSkills();
                 }}
                 defaultModelId={prefs.defaultModelId}
+                onModelChange={(modelId) => updatePrefs({ defaultModelId: modelId })}
                 defaultBaseBranch={prefs.defaultBaseBranch}
                 defaultPermissionMode={prefs.defaultPermissionMode}
                 onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
@@ -1059,26 +1213,130 @@ export function App() {
           </div>
         )}
 
-        {selectedSession && isAcpSession(selectedSession) && drawerOpen && drawerShellId && (
+        {selectedSession && isAcpSession(selectedSession) && drawerOpen && drawerShells.length > 0 && (
           <div className="flex h-56 shrink-0 flex-col border-t border-border">
-            <div className="flex h-7 shrink-0 items-center justify-between border-b border-border bg-card px-3 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
-                <SquareTerminal className="size-3" />
-                Terminal
-              </span>
-              <Button variant="ghost" size="icon-xs" title="Close terminal" onClick={() => setDrawerOpen(false)}>
-                <X className="size-3" />
-              </Button>
+            <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2 text-[11px] text-muted-foreground">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Session terminals">
+                {drawerShells.map((tab, idx) => {
+                  const isActive = tab.shell_id === activeShellId;
+                  return (
+                    <div
+                      key={tab.shell_id}
+                      role="tab"
+                      aria-selected={isActive}
+                      tabIndex={isActive ? 0 : -1}
+                      onClick={() => setActiveShellId(tab.shell_id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setActiveShellId(tab.shell_id);
+                        }
+                      }}
+                      className={cn(
+                        'group inline-flex h-6 shrink-0 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-[11px] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring/40',
+                        isActive
+                          ? 'border-border bg-background text-foreground shadow-xs'
+                          : 'border-transparent text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                      )}
+                    >
+                      <SquareTerminal className="size-3 shrink-0" />
+                      <span>
+                        {tab.shell}
+                        {drawerShells.length > 1 ? ` ${idx + 1}` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Close terminal ${tab.shell} ${idx + 1}`}
+                        title="Kill terminal"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleCloseDrawerShell(tab.shell_id);
+                        }}
+                        className="rounded-sm p-0.5 text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground"
+                      >
+                        <X className="size-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="New terminal"
+                  aria-label="New terminal"
+                  onClick={() => void handleAddDrawerShell()}
+                  className="shrink-0"
+                >
+                  <Plus className="size-3.5" />
+                </Button>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {localShells.length > 0 && (
+                  <Select
+                    ariaLabel="Select local shell"
+                    label="Shell"
+                    side="top"
+                    align="right"
+                    size="xs"
+                    className="font-mono"
+                    contentClassName="font-mono"
+                    value={
+                      drawerShells.find((t) => t.shell_id === activeShellId)?.shell ||
+                      selectedShell ||
+                      localShells[0]?.id ||
+                      ''
+                    }
+                    onValueChange={(val) => void handleSwitchDrawerShell(val)}
+                    options={localShells.map((sh) => ({
+                      value: sh.id,
+                      label: sh.name,
+                      hint: sh.is_default ? 'default' : undefined,
+                    }))}
+                  />
+                )}
+                {localTerminals.length > 0 && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    title={`Open worktree in ${localTerminals[0].name}`}
+                    onClick={() => void handleOpenExternalTerminal(localTerminals[0])}
+                  >
+                    <ExternalLink className="size-3" />
+                    <span className="hidden sm:inline">{localTerminals[0].name}</span>
+                  </Button>
+                )}
+                <Separator vertical className="h-3.5" />
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="Hide terminal drawer"
+                  aria-label="Hide terminal drawer"
+                  onClick={() => setDrawerOpen(false)}
+                >
+                  <X className="size-3.5" />
+                </Button>
+              </div>
             </div>
-            <TerminalPanel
-              session={{
-                ...selectedSession,
-                id: drawerShellId,
-                agent_command: 'sh',
-                status: 'running',
-              }}
-              onStreamClosed={() => setDrawerOpen(false)}
-            />
+            {drawerShells.map((tab) => {
+              const isActive = tab.shell_id === activeShellId;
+              return (
+                <div
+                  key={`${tab.shell_id}-${tab.restartKey}`}
+                  className={isActive ? 'flex min-h-0 flex-1 flex-col' : 'hidden'}
+                >
+                  <TerminalPanel
+                    active={isActive}
+                    session={{
+                      ...selectedSession,
+                      id: tab.shell_id,
+                      agent_command: tab.shell,
+                      status: 'running',
+                    }}
+                    onStreamClosed={() => handleShellStreamClosed(tab.shell_id)}
+                  />
+                </div>
+              );
+            })}
           </div>
         )}
       </main>
@@ -1115,8 +1373,6 @@ export function App() {
             setSelectedSessionId(s.id);
             setSelectedWorkspaceId(s.workspace_id);
             setSelectedFilePath(null);
-            setDrawerOpen(false);
-            setDrawerShellId(null);
             setActiveTab('main');
           }}
           onSpawnSubagent={(parent) => setSubagentParent(parent)}
@@ -1149,6 +1405,7 @@ export function App() {
         <SettingsDialog
           acpStatus={acpStatus}
           acpModels={acpModels}
+          codexModels={codexModels}
           skills={skills}
           skillsDir={skillsDir}
           prefs={prefs}

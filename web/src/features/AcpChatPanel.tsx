@@ -53,6 +53,7 @@ interface AcpChatPanelProps {
   workspacePath?: string;
   subRepos?: string[];
   defaultPermissionMode?: PermissionMode;
+  onModelChange?: (modelId: string) => void;
   onPermissionModeChange?: (mode: PermissionMode) => void;
   onSpawnProposedSubagents?: (requests: CreateSubagentRequest[]) => Promise<void>;
   onOpenFile?: (path: string) => void;
@@ -236,6 +237,7 @@ export function AcpChatPanel({
   workspacePath,
   subRepos,
   defaultPermissionMode = 'approval-required',
+  onModelChange,
   onPermissionModeChange,
   onSpawnProposedSubagents,
   onOpenFile,
@@ -321,6 +323,7 @@ export function AcpChatPanel({
       setQueuePaused(false);
       setItems([]);
       seqRef.current = 0;
+      turnStartRef.current = null;
       btwAbortRef.current?.abort();
       btwAbortRef.current = null;
       setBtwOpen(false);
@@ -359,6 +362,7 @@ export function AcpChatPanel({
     setConnState('connecting');
 
     let opened = false;
+    let replaying = true;
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
@@ -374,8 +378,16 @@ export function AcpChatPanel({
       } catch {
         return;
       }
+      if (ev.type === 'snapshot_done') {
+        replaying = false;
+        if (agentStatusRef.current === 'thinking' && turnStartRef.current === null) {
+          turnStartRef.current = Date.now();
+          setElapsedSec(0);
+        }
+        return;
+      }
       if (ev.type === 'status' && ev.status) {
-        if (ev.status === 'thinking') {
+        if (!replaying && ev.status === 'thinking') {
           if (readyDispatchTimerRef.current !== null) {
             window.clearTimeout(readyDispatchTimerRef.current);
             readyDispatchTimerRef.current = null;
@@ -388,6 +400,7 @@ export function AcpChatPanel({
         agentStatusRef.current = ev.status;
         setAgentStatus(ev.status);
         if (
+          !replaying &&
           ev.status === 'ready' &&
           !manualStopRef.current &&
           queuedMessagesRef.current.length > 0
@@ -422,6 +435,13 @@ export function AcpChatPanel({
         return;
       }
       if (ev.type === 'turn_done') {
+        if (replaying) {
+          turnStartRef.current = null;
+          agentStatusRef.current = 'ready';
+          setAgentStatus('ready');
+          setItems((prev) => settleTools(prev, 'completed'));
+          return;
+        }
         if (interruptTimerRef.current !== null) {
           window.clearTimeout(interruptTimerRef.current);
           interruptTimerRef.current = null;
@@ -457,6 +477,7 @@ export function AcpChatPanel({
       }
       const seq = ++seqRef.current;
       if (
+        !replaying &&
         ev.type === 'permission_request' &&
         ev.status !== 'auto_approved' &&
         ev.status !== 'resolved'
@@ -827,6 +848,7 @@ export function AcpChatPanel({
 
   function handleModelChange(modelId: string) {
     setCurrentModel(modelId);
+    onModelChange?.(modelId);
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'set_model', model_id: modelId }));
     }

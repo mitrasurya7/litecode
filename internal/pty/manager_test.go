@@ -150,3 +150,39 @@ func TestLookupCLIFindsOlderNVMVersion(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, codex)
 	}
 }
+
+func TestManagerListAndStopByPrefix(t *testing.T) {
+	mgr := NewManager()
+	defer mgr.CloseAll()
+
+	dir := t.TempDir()
+	if _, err := mgr.Start("shell-s1-a", dir, "cat", nil); err != nil {
+		t.Fatalf("Start a: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, err := mgr.Start("shell-s1-b", dir, "cat", nil); err != nil {
+		t.Fatalf("Start b: %v", err)
+	}
+	if _, err := mgr.Start("shell-s2-a", dir, "cat", nil); err != nil {
+		t.Fatalf("Start other: %v", err)
+	}
+
+	got := mgr.ListByPrefix("shell-s1-")
+	if len(got) != 2 {
+		t.Fatalf("expected 2 shells for s1, got %d (%+v)", len(got), got)
+	}
+	if got[0].ID != "shell-s1-a" || got[1].ID != "shell-s1-b" {
+		t.Fatalf("expected creation order [shell-s1-a shell-s1-b], got [%s %s]", got[0].ID, got[1].ID)
+	}
+	if got[0].Command != "cat" {
+		t.Fatalf("expected command 'cat', got %q", got[0].Command)
+	}
+
+	mgr.StopByPrefix("shell-s1-")
+	if remaining := mgr.ListByPrefix("shell-s1-"); len(remaining) != 0 {
+		t.Fatalf("expected 0 s1 shells after StopByPrefix, got %d", len(remaining))
+	}
+	if _, err := mgr.Get("shell-s2-a"); err != nil {
+		t.Fatalf("expected other session shell to stay alive, got %v", err)
+	}
+}

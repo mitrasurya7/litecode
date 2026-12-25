@@ -6,10 +6,11 @@ import type { Session } from '../types/api';
 
 interface TerminalPanelProps {
   session: Session;
+  active?: boolean;
   onStreamClosed: () => void;
 }
 
-export function TerminalPanel({ session, onStreamClosed }: TerminalPanelProps) {
+export function TerminalPanel({ session, active = true, onStreamClosed }: TerminalPanelProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -52,6 +53,7 @@ export function TerminalPanel({ session, onStreamClosed }: TerminalPanelProps) {
     });
 
     const observer = new ResizeObserver(() => {
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
       fit.fit();
       sendResize(term.rows, term.cols);
     });
@@ -73,12 +75,13 @@ export function TerminalPanel({ session, onStreamClosed }: TerminalPanelProps) {
   }, [session.id, session.status, session.worktree_path, session.agent_command, sendInput, sendResize]);
 
   useEffect(() => {
-    if (state === 'open' && termRef.current && fitRef.current) {
-      fitRef.current.fit();
-      sendResize(termRef.current.rows, termRef.current.cols);
-      termRef.current.focus();
-    }
-  }, [state, sendResize]);
+    if (!active || state !== 'open' || !termRef.current || !fitRef.current) return;
+    const el = containerRef.current;
+    if (!el || el.clientWidth === 0 || el.clientHeight === 0) return;
+    fitRef.current.fit();
+    sendResize(termRef.current.rows, termRef.current.cols);
+    termRef.current.focus();
+  }, [active, state, sendResize]);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-[#0a0a0a]">

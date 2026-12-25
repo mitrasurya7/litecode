@@ -1,6 +1,7 @@
 package pty
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -382,4 +383,178 @@ func TestPendingApprovalTrackingAndResolve(t *testing.T) {
 	if count != 0 || title != "" {
 		t.Fatalf("expected pending approval cleared after response, got (%d, %q)", count, title)
 	}
+}
+
+func TestACPManagerIdleAutoClose(t *testing.T) {
+	mock := `import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-idle"}}) + "\n")
+        sys.stdout.flush()
+`
+	script := filepath.Join(t.TempDir(), "mock_idle_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	mgr.SetIdleTimeout(150 * time.Millisecond)
+	defer mgr.CloseAll()
+
+	exited := make(chan error, 1)
+	if _, err := mgr.Start("idle-test", t.TempDir(), "python3 "+script, "", func(code int, err error) {
+		if code != 0 {
+			exited <- errors.New("expected exit code 0 on idle close")
+			return
+		}
+		exited <- err
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	select {
+	case err := <-exited:
+		if !errors.Is(err, ErrIdleClosed) {
+			t.Fatalf("expected ErrIdleClosed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for idle ACP process auto-close")
+	}
+
+	if _, err := mgr.Get("idle-test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected idle process removed from manager, got err=%v", err)
+	}
+}
+
+func TestACPManagerHandshakeFailureCleansUpProcess(t *testing.T) {
+	mock := `import sys, json, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    mid = msg.get("id")
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32000,"message":"boom"}}) + "\n")
+    sys.stdout.flush()
+    time.sleep(60)
+`
+	script := filepath.Join(t.TempDir(), "mock_fail_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	defer mgr.CloseAll()
+
+	exited := make(chan struct{}, 1)
+	if _, err := mgr.Start("fail-test", t.TempDir(), "python3 "+script, "", func(int, error) {
+		exited <- struct{}{}
+	}); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for failed handshake process to be cleaned up")
+	}
+
+	if _, err := mgr.Get("fail-test"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected failed process removed from manager, got err=%v", err)
+	}
+}
+
+func TestACPManagerEvictsExcessIdleProcesses(t *testing.T) {
+	mock := `import sys, json, time
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sess-evict"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        time.sleep(2)
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}) + "\n")
+        sys.stdout.flush()
+`
+	script := filepath.Join(t.TempDir(), "mock_evict_acp.py")
+	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewACPManager()
+	mgr.SetHome(t.TempDir())
+	mgr.SetIdleTimeout(time.Hour) // disable timer so only maxIdle eviction fires
+	mgr.SetMaxIdle(1)
+	defer mgr.CloseAll()
+
+	waitReady := func(p *ACPProcess) {
+		t.Helper()
+		snap, ch, unsub := p.Subscribe()
+		defer unsub()
+		for _, ev := range snap {
+			if ev.Type == "status" && ev.Status == "ready" {
+				return
+			}
+		}
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					t.Fatal("channel closed before ready")
+				}
+				if ev.Type == "status" && ev.Status == "ready" {
+					return
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for ready")
+			}
+		}
+	}
+
+	evictedFirst := make(chan error, 1)
+	p1, err := mgr.Start("s1", t.TempDir(), "python3 "+script, "", func(_ int, err error) {
+		evictedFirst <- err
+	})
+	if err != nil {
+		t.Fatalf("start s1: %v", err)
+	}
+	waitReady(p1)
+
+	// Start a second session while s1 is idle: s1 must be evicted immediately.
+	p2, err := mgr.Start("s2", t.TempDir(), "python3 "+script, "busy work", nil)
+	if err != nil {
+		t.Fatalf("start s2: %v", err)
+	}
+
+	select {
+	case err := <-evictedFirst:
+		if !errors.Is(err, ErrIdleClosed) {
+			t.Fatalf("expected s1 evicted with ErrIdleClosed, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for s1 to be evicted")
+	}
+
+	// s2 is busy working, so starting s3 must NOT evict s2.
+	p3, err := mgr.Start("s3", t.TempDir(), "python3 "+script, "", nil)
+	if err != nil {
+		t.Fatalf("start s3: %v", err)
+	}
+	waitReady(p3)
+
+	if _, err := mgr.Get("s2"); err != nil {
+		t.Fatalf("expected busy session s2 to remain running, got err=%v", err)
+	}
+	_ = p2
 }

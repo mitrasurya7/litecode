@@ -306,13 +306,14 @@ export function DiffViewer({
   const turnErrorRef = useRef<string | null>(null);
   const turnStartRef = useRef<number | null>(null);
   const sawLiveThinkingRef = useRef(false);
-  const openedAtRef = useRef<number>(0);
   const diffRefreshTimerRef = useRef<number | null>(null);
 
   const onWorkingChangeRef = useRef(onWorkingChange);
   onWorkingChangeRef.current = onWorkingChange;
   const onTurnDoneRef = useRef(onTurnDone);
   onTurnDoneRef.current = onTurnDone;
+  const onApprovalRequiredRef = useRef(onApprovalRequired);
+  onApprovalRequiredRef.current = onApprovalRequired;
   const onSessionChangedRef = useRef(onSessionChanged);
   onSessionChangedRef.current = onSessionChanged;
 
@@ -396,12 +397,13 @@ export function DiffViewer({
     const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
     setConnState('connecting');
 
+    let replaying = true;
+    let snapshotThinking = false;
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
     ws.onopen = () => {
       if (disposed) return;
-      openedAtRef.current = Date.now();
       setConnState('open');
     };
 
@@ -414,7 +416,17 @@ export function DiffViewer({
         return;
       }
 
-      const isPastSnapshot = Date.now() - openedAtRef.current > 350;
+      if (ev.type === 'snapshot_done') {
+        replaying = false;
+        if (snapshotThinking) {
+          sawLiveThinkingRef.current = true;
+          if (turnStartRef.current === null) {
+            turnStartRef.current = Date.now();
+            setElapsedSec(0);
+          }
+        }
+        return;
+      }
 
       if (ev.type === 'user') {
         const expected = pendingPromptTextRef.current;
@@ -430,14 +442,14 @@ export function DiffViewer({
 
       if (ev.type === 'status' && ev.status) {
         setAgentStatus(ev.status);
-        if (ev.status === 'thinking') {
+        if (replaying) {
+          snapshotThinking = ev.status === 'thinking';
+        } else if (ev.status === 'thinking') {
           if (turnStartRef.current === null) {
             turnStartRef.current = Date.now();
             setElapsedSec(0);
           }
-          if (isPastSnapshot) {
-            sawLiveThinkingRef.current = true;
-          }
+          sawLiveThinkingRef.current = true;
         }
         return;
       }
@@ -448,6 +460,7 @@ export function DiffViewer({
           status: ev.status || 'in_progress',
         });
         if (
+          !replaying &&
           (matchedSentPromptRef.current || sawLiveThinkingRef.current) &&
           ev.status === 'completed'
         ) {
@@ -472,7 +485,9 @@ export function DiffViewer({
             },
           ];
         });
-        onApprovalRequired?.(title, key);
+        if (!replaying) {
+          onApprovalRequiredRef.current?.(title, key);
+        }
         return;
       }
 
@@ -486,7 +501,7 @@ export function DiffViewer({
       if (ev.type === 'error') {
         if (matchedSentPromptRef.current) {
           turnErrorRef.current = ev.text ?? 'AI returned an error';
-        } else if (pendingPromptTextRef.current && isPastSnapshot) {
+        } else if (pendingPromptTextRef.current && !replaying) {
           setApplyError(ev.text ?? 'Failed to send review comments');
           pendingPromptTextRef.current = null;
           matchedSentPromptRef.current = false;
@@ -501,6 +516,11 @@ export function DiffViewer({
         setPendingPermissions([]);
         setActiveTool(null);
         setAgentStatus('ready');
+        if (replaying) {
+          snapshotThinking = false;
+          turnStartRef.current = null;
+          return;
+        }
 
         if (matchedSentPromptRef.current) {
           const finalSec =

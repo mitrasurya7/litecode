@@ -6,6 +6,7 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 export interface LiteCodePrefs {
   theme: ThemeMode;
   confirmDelete: boolean;
+  notificationSound: boolean;
   defaultModelId: string;
   defaultBaseBranch: string;
   defaultPermissionMode: PermissionMode;
@@ -26,6 +27,7 @@ const STORAGE_KEY = 'litecode:prefs';
 const DEFAULT_PREFS: LiteCodePrefs = {
   theme: 'dark',
   confirmDelete: true,
+  notificationSound: true,
   defaultModelId: '',
   defaultBaseBranch: 'HEAD',
   defaultPermissionMode: 'approval-required',
