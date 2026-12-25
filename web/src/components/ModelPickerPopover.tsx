@@ -4,17 +4,21 @@ import antigravityIcon from '../assets/antigravity.png';
 import claudeIcon from '../assets/claude.png';
 import codexIcon from '../assets/codex.png';
 import ompIcon from '../assets/omp.png';
-import { api } from '../api';
 import { cn, usePopover } from '../lib/utils';
-import type { ACPOption } from '../types/api';
+import type { ACPOption, ProviderInfo } from '../types/api';
 import { Button } from './ui/button';
 import { Kbd } from './ui/input';
 
 export interface PickerModel {
   id: string;
   name: string;
-  provider: 'acp' | 'terminal';
+  provider: 'acp' | 'terminal' | 'cli';
   description?: string;
+  group?: string;
+  mark?: string;
+  command?: string;
+  installed?: boolean;
+  isModel?: boolean;
 }
 
 interface ModelPickerPopoverProps {
@@ -29,12 +33,119 @@ interface ModelPickerPopoverProps {
   providerMark?: string;
 }
 
-/** Providers shown in the picker but not wired to a backend runner yet. */
-const UPCOMING_PROVIDERS = [
-  { id: 'codex', name: 'Codex', mark: 'Cx' },
-  { id: 'claude', name: 'Claude Code', mark: 'Cl' },
-  { id: 'opencode', name: 'OpenCode', mark: 'Oc' },
+const TERMINAL_MODELS: PickerModel[] = [
+  { id: 'agy-tui', name: 'agy Terminal', provider: 'terminal', group: 'Terminal', command: 'agy', description: 'Interactive CLI' },
+  { id: 'shell', name: 'Shell (sh)', provider: 'terminal', group: 'Terminal', command: 'sh', description: 'Isolated worktree shell' },
 ];
+
+export function buildLaunchModels(
+  acpModels: ACPOption[],
+  providers: ProviderInfo[],
+  codexModels: ACPOption[] = [],
+): PickerModel[] {
+  const primaryAcp: PickerModel[] =
+    acpModels.length > 0
+      ? acpModels.map((m) => ({
+          id: m.id,
+          name: m.name,
+          provider: 'acp',
+          description: m.description,
+        }))
+      : [
+          {
+            id: 'agy-acp',
+            name: 'agy ACP',
+            provider: 'acp',
+            command: 'agy acp --stdio',
+            description: 'Native Google ACP chat',
+          },
+        ];
+
+  const extraAcp: PickerModel[] = providers
+    .filter((p) => p.kind === 'acp' && p.id !== 'agy')
+    .flatMap((p) => {
+      if (p.id === 'codex' && codexModels.length > 0) {
+        return codexModels.map((m) => ({
+          id: m.id,
+          name: m.name,
+          provider: 'acp' as const,
+          group: p.name,
+          mark: p.mark,
+          command: p.launch_cmd,
+          installed: p.installed,
+          isModel: true,
+          description: p.installed
+            ? m.description || `${p.name} built-in chat`
+            : `${p.command} CLI not found on PATH`,
+        }));
+      }
+      const isBuiltIn = /\b(app-server|stream-json)\b/.test(p.launch_cmd);
+      return [
+        {
+          id: p.id,
+          name: isBuiltIn
+            ? p.name
+            : p.name.includes('ACP')
+              ? p.name
+              : `${p.name.split(/\s+/)[0]} ACP`,
+          provider: 'acp' as const,
+          group: p.name,
+          mark: p.mark,
+          command: p.launch_cmd,
+          installed: p.installed,
+          description: p.installed
+            ? isBuiltIn
+              ? `${p.name} built-in chat`
+              : `${p.name} native ACP chat`
+            : `${p.command} CLI not found on PATH`,
+        },
+      ];
+    });
+
+  const cliProviders: PickerModel[] = providers
+    .filter((p) => p.kind === 'cli')
+    .map((p) => ({
+      id: p.id,
+      name: p.name,
+      provider: 'cli',
+      group: 'CLI providers',
+      mark: p.mark,
+      command: p.launch_cmd,
+      installed: p.installed,
+      description: p.installed ? `Launch ${p.name} in terminal` : `${p.command} CLI not found on PATH`,
+    }));
+
+  return [...primaryAcp, ...extraAcp, ...TERMINAL_MODELS, ...cliProviders];
+}
+
+export function resolveLaunchCommand(model: PickerModel | undefined, sandbox: boolean): string {
+  const base = model?.command?.trim() || 'agy acp --stdio';
+  if (/^agy(\s|$)/.test(base) && sandbox && !/\s--sandbox(\s|$)/.test(base)) {
+    return `${base} --sandbox`;
+  }
+  return base;
+}
+
+export function inferModelIdFromCommand(
+  agentCommand: string,
+  models: PickerModel[],
+  defaultModelId = '',
+): string {
+  const cmd = agentCommand.trim().toLowerCase();
+  const bin = cmd.split(/\s+/)[0]?.split('/').pop() ?? '';
+  if (bin === 'sh' || bin === 'bash' || bin === 'zsh') return 'shell';
+  if (bin === 'agy' && !/\bacp\b/.test(cmd)) return 'agy-tui';
+  const matched = models.find((m) => {
+    if (!m.command || m.installed === false) return false;
+    const mBin = m.command.trim().toLowerCase().split(/\s+/)[0]?.split('/').pop() ?? '';
+    return mBin === bin && mBin !== 'agy';
+  });
+  if (matched) return matched.id;
+  if (defaultModelId && models.some((m) => m.id === defaultModelId && m.installed !== false)) {
+    return defaultModelId;
+  }
+  return models.find((m) => m.installed !== false)?.id ?? models[0]?.id ?? 'agy-acp';
+}
 
 function loadFavorites(): Set<string> {
   try {
@@ -70,7 +181,7 @@ export function AntigravityMark({ className }: { className?: string }) {
   );
 }
 
-export function ProviderMark({ provider, mark }: { provider?: 'acp' | 'terminal'; mark?: string }) {
+export function ProviderMark({ provider, mark }: { provider?: 'acp' | 'terminal' | 'cli'; mark?: string }) {
   if (provider === 'terminal') return <SquareTerminal className="size-3.5 shrink-0 text-muted-foreground" />;
   if (!mark) return <AntigravityMark />;
   if (mark === 'Cl' || mark === 'Cx' || mark === 'Om') {
@@ -115,13 +226,17 @@ interface ModelVariant {
 interface GroupedModel {
   key: string;
   name: string;
-  provider: 'acp' | 'terminal';
+  provider: 'acp' | 'terminal' | 'cli';
+  group?: string;
+  mark?: string;
+  installed?: boolean;
   description?: string;
   defaultModelId: string;
   variants: ModelVariant[];
 }
 
 const EFFORT_ORDER: Record<string, number> = {
+  none: -1,
   minimal: 0,
   min: 0,
   low: 1,
@@ -132,6 +247,8 @@ const EFFORT_ORDER: Record<string, number> = {
   'extra high': 4,
   extra: 4,
   max: 5,
+  ultra: 6,
+  persistent: 7,
 };
 
 function isEffortLabel(label: string): boolean {
@@ -150,7 +267,7 @@ function groupModels(models: PickerModel[]): GroupedModel[] {
     if (m.provider !== 'acp') continue;
     const parsed = splitModelName(m.name);
     if (!parsed) continue;
-    const k = `acp:${parsed.base.toLowerCase()}`;
+    const k = `${m.group ?? 'acp'}:${parsed.base.toLowerCase()}`;
     baseCounts.set(k, (baseCounts.get(k) ?? 0) + 1);
   }
 
@@ -159,7 +276,7 @@ function groupModels(models: PickerModel[]): GroupedModel[] {
 
   for (const m of models) {
     const parsed = m.provider === 'acp' ? splitModelName(m.name) : null;
-    const groupKey = parsed ? `acp:${parsed.base.toLowerCase()}` : null;
+    const groupKey = parsed ? `${m.group ?? 'acp'}:${parsed.base.toLowerCase()}` : null;
 
     if (parsed && groupKey && (baseCounts.get(groupKey) ?? 0) >= 2) {
       let entry = byKey.get(groupKey);
@@ -168,6 +285,9 @@ function groupModels(models: PickerModel[]): GroupedModel[] {
           key: groupKey,
           name: parsed.base,
           provider: m.provider,
+          group: m.group,
+          mark: m.mark,
+          installed: m.installed,
           description: m.description,
           defaultModelId: m.id,
           variants: [],
@@ -186,6 +306,9 @@ function groupModels(models: PickerModel[]): GroupedModel[] {
         key: m.id,
         name: m.name,
         provider: m.provider,
+        group: m.group,
+        mark: m.mark,
+        installed: m.installed,
         description: m.description,
         defaultModelId: m.id,
         variants: [],
@@ -220,24 +343,7 @@ export function ModelPickerPopover({
   const { open, setOpen, ref } = usePopover();
   const [query, setQuery] = useState('');
   const [favs, setFavs] = useState<Set<string>>(() => loadFavorites());
-  const [installedCLIs, setInstalledCLIs] = useState<Set<string>>(new Set());
   const searchRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    let cancelled = false;
-    void api
-      .listProviders()
-      .then((res) => {
-        if (!cancelled) {
-          setInstalledCLIs(new Set((res.providers ?? []).filter((p) => p.installed).map((p) => p.id)));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [open]);
 
   const groupedModels = useMemo(() => groupModels(models), [models]);
 
@@ -254,9 +360,10 @@ export function ModelPickerPopover({
   const selectedRight = rightOptions.find((o) => o.id === selectedRightId);
 
   function selectGroup(entry: GroupedModel) {
+    if (entry.installed === false) return;
     if (entry.variants.length === 0) {
       onSelectModel(entry.defaultModelId);
-      if (rightOptions.length === 0) setOpen(false);
+      if (rightOptions.length === 0 || entry.provider !== 'acp' || Boolean(entry.group)) setOpen(false);
       return;
     }
     if (entry.key === selectedGroup?.key) return;
@@ -276,7 +383,7 @@ export function ModelPickerPopover({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key >= '1' && e.key <= '8') {
         const target = groupedModels[Number(e.key) - 1];
-        if (target) {
+        if (target && target.installed !== false) {
           e.preventDefault();
           selectGroup(target);
         }
@@ -311,15 +418,29 @@ export function ModelPickerPopover({
       );
     };
     const visible = groupedModels.filter(hit);
-    return [
-      { label: 'Favorites', items: visible.filter((m) => isFavEntry(m)) },
-      {
-        label: providerLabel,
-        items: visible.filter((m) => m.provider === 'acp' && m.key !== 'omp-acp' && !isFavEntry(m)),
-      },
-      { label: 'OMP (Oh My Pi)', items: visible.filter((m) => m.key === 'omp-acp' && !isFavEntry(m)) },
-      { label: 'Terminal', items: visible.filter((m) => m.provider === 'terminal' && !isFavEntry(m)) },
-    ].filter((g) => g.items.length > 0);
+    const favItems = visible.filter((m) => m.installed !== false && isFavEntry(m));
+    const bucketOrder: string[] = [];
+    const buckets = new Map<string, GroupedModel[]>();
+    for (const m of visible) {
+      if (m.installed !== false && isFavEntry(m)) continue;
+      const label =
+        m.group ??
+        (m.provider === 'terminal' ? 'Terminal' : m.provider === 'cli' ? 'CLI providers' : providerLabel);
+      let list = buckets.get(label);
+      if (!list) {
+        list = [];
+        buckets.set(label, list);
+        bucketOrder.push(label);
+      }
+      list.push(m);
+    }
+    const out: { label: string; items: GroupedModel[] }[] = [];
+    if (favItems.length > 0) out.push({ label: 'Favorites', items: favItems });
+    for (const label of bucketOrder) {
+      const items = buckets.get(label);
+      if (items && items.length > 0) out.push({ label, items });
+    }
+    return out;
   }, [groupedModels, query, favs, providerLabel]);
 
   function toggleFav(entry: GroupedModel) {
@@ -352,7 +473,7 @@ export function ModelPickerPopover({
   return (
     <div ref={ref} className="relative">
       <Button variant="ghost" size="xs" onClick={() => setOpen((v) => !v)} className="max-w-[240px] text-foreground/90">
-        <ProviderMark provider={selectedGroup?.provider} mark={selectedGroup?.key === 'omp-acp' ? 'Om' : providerMark} />
+        <ProviderMark provider={selectedGroup?.provider} mark={selectedGroup?.mark ?? providerMark} />
         <span className="truncate">
           {selectedGroup ? shortName(selectedGroup.name) : 'Select model'}
           {selectedVariant && <span className="text-muted-foreground"> · {selectedVariant.label}</span>}
@@ -388,7 +509,8 @@ export function ModelPickerPopover({
                 <div key={g.label} className="mb-1">
                   <div className="px-2 py-1.5 text-[11px] font-medium text-muted-foreground">{g.label}</div>
                   {g.items.map((entry) => {
-                    const active = entry.key === selectedGroup?.key;
+                    const installed = entry.installed !== false;
+                    const active = installed && entry.key === selectedGroup?.key;
                     const idx = groupedModels.indexOf(entry);
                     const isFav = isFavEntry(entry);
                     return (
@@ -396,69 +518,54 @@ export function ModelPickerPopover({
                         key={entry.key}
                         className={cn(
                           'group flex h-8 items-center gap-2 rounded-md px-2 text-xs',
-                          active ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/60',
+                          !installed
+                            ? 'text-muted-foreground opacity-60'
+                            : active
+                              ? 'bg-accent text-accent-foreground'
+                              : 'hover:bg-accent/60',
                         )}
                       >
                         <button
                           type="button"
+                          disabled={!installed}
                           onClick={() => selectGroup(entry)}
                           title={entry.description}
-                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+                          className={cn(
+                            'flex min-w-0 flex-1 items-center gap-2 text-left',
+                            installed ? 'cursor-pointer' : 'cursor-not-allowed',
+                          )}
                         >
-                          <ProviderMark provider={entry.provider} mark={entry.key === 'omp-acp' ? 'Om' : providerMark} />
+                          <ProviderMark provider={entry.provider} mark={entry.mark ?? providerMark} />
                           <span className="truncate">{entry.name}</span>
                           {active && <Check className="size-3.5 shrink-0" />}
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => toggleFav(entry)}
-                          title={isFav ? 'Remove favorite' : 'Add favorite'}
-                          className={cn(
-                            'cursor-pointer text-muted-foreground hover:text-foreground',
-                            isFav ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                          )}
-                        >
-                          <Star className={cn('size-3', isFav && 'fill-current text-warning')} />
-                        </button>
-                        {idx < 8 && <Kbd className="h-4 text-[9px]">^{idx + 1}</Kbd>}
+                        {!installed ? (
+                          <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">Not installed</span>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => toggleFav(entry)}
+                              title={isFav ? 'Remove favorite' : 'Add favorite'}
+                              className={cn(
+                                'cursor-pointer text-muted-foreground hover:text-foreground',
+                                isFav ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                              )}
+                            >
+                              <Star className={cn('size-3', isFav && 'fill-current text-warning')} />
+                            </button>
+                            {entry.provider === 'cli' ? (
+                              <span className="shrink-0 text-[10px] text-muted-foreground">CLI</span>
+                            ) : (
+                              idx < 8 && <Kbd className="h-4 text-[9px]">^{idx + 1}</Kbd>
+                            )}
+                          </>
+                        )}
                       </div>
                     );
                   })}
                 </div>
               ))}
-
-              {!query && (
-                <div className="mb-1">
-                  <div className="px-2 py-1.5 text-[11px] font-medium text-muted-foreground">CLI providers</div>
-                  {UPCOMING_PROVIDERS.map((p) => {
-                    const installed = installedCLIs.has(p.id);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        disabled={!installed}
-                        title={installed ? `Launch ${p.name} in terminal` : `${p.name} CLI not found on PATH`}
-                        onClick={() => {
-                          onSelectModel(p.id);
-                          setOpen(false);
-                        }}
-                        className={cn(
-                          'flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-xs',
-                          installed
-                            ? 'cursor-pointer text-popover-foreground hover:bg-accent/60'
-                            : 'cursor-not-allowed text-muted-foreground opacity-60',
-                        )}
-                      >
-                        <ProviderMark mark={p.mark} />
-                        <span className="truncate">{p.name}</span>
-                        <span className="ml-auto text-[10px] text-muted-foreground">
-                          {installed ? 'CLI' : 'Not installed'}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
             </div>
           </div>
 

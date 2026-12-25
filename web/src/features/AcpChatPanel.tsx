@@ -46,6 +46,7 @@ interface QueuedMessage {
 interface AcpChatPanelProps {
   session: Session;
   acpModels?: ACPOption[];
+  codexModels?: ACPOption[];
   skills?: Skill[];
   onOpenSkills?: () => void;
   workspacePath?: string;
@@ -57,6 +58,7 @@ interface AcpChatPanelProps {
   onApprovalRequired?: (title: string, requestKey: string) => void;
   onApprovalResolved?: () => void;
   onStreamClosed: () => void;
+  jumpToTurn?: { turn: number; nonce: number } | null;
 }
 
 type ChatItem =
@@ -225,6 +227,7 @@ function insertWorktimeAfterLastUser(items: ChatItem[], key: string, seconds: nu
 export function AcpChatPanel({
   session,
   acpModels = [],
+  codexModels = [],
   skills = [],
   onOpenSkills,
   workspacePath,
@@ -236,6 +239,7 @@ export function AcpChatPanel({
   onApprovalRequired,
   onApprovalResolved,
   onStreamClosed,
+  jumpToTurn,
 }: AcpChatPanelProps) {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [models, setModels] = useState<ACPOption[]>([]);
@@ -258,6 +262,7 @@ export function AcpChatPanel({
   const [elapsedSec, setElapsedSec] = useState(0);
   const [hoveredTurn, setHoveredTurn] = useState<{ idx: number; top: number } | null>(null);
   const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null);
+  const [highlightedTurnKey, setHighlightedTurnKey] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ name: string; url: string } | null>(null);
   const [lightboxZoomed, setLightboxZoomed] = useState(false);
   const [btwOpen, setBtwOpen] = useState(false);
@@ -881,6 +886,20 @@ export function AcpChatPanel({
   const turns = extractTurns(items);
   const lastBlock = blocks[blocks.length - 1];
 
+  useEffect(() => {
+    if (!jumpToTurn) return;
+    const target = turns[jumpToTurn.turn - 1];
+    if (!target) return;
+    turnRefs.current.get(target.key)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setActiveTurnKey(target.key);
+    setHighlightedTurnKey(target.key);
+    const timer = window.setTimeout(() => {
+      setHighlightedTurnKey((prev) => (prev === target.key ? null : prev));
+    }, 1200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jumpToTurn?.nonce]);
+
   function updateActiveTurn() {
     const container = scrollRef.current;
     if (!container || turns.length === 0) return;
@@ -1009,7 +1028,10 @@ export function AcpChatPanel({
                     if (el) turnRefs.current.set(item.key, el);
                     else turnRefs.current.delete(item.key);
                   }}
-                  className="flex scroll-mt-4 flex-col gap-3"
+                  className={cn(
+                    'flex scroll-mt-4 flex-col gap-3 rounded-lg transition-shadow duration-300',
+                    highlightedTurnKey === item.key && 'ring-1 ring-primary/50 bg-primary/5',
+                  )}
                 >
                   <div className="group flex flex-col items-end gap-1.5">
                     {userImages.length > 0 && (
@@ -1316,7 +1338,17 @@ export function AcpChatPanel({
             }
             toolbar={(() => {
               const isOMP = /^\s*omp(\s|$)/.test(session.agent_command);
-              const availableModels = models.length > 0 ? models : isOMP ? [] : acpModels;
+              const isCodex = /^\s*codex(\s|$)/.test(session.agent_command);
+              const isClaude = /^\s*claude(\s|$)/.test(session.agent_command);
+              const isOpenCode = /^\s*opencode(\s|$)/.test(session.agent_command);
+              const availableModels =
+                models.length > 0
+                  ? models
+                  : isCodex
+                    ? codexModels
+                    : isOMP || isClaude || isOpenCode
+                      ? []
+                      : acpModels;
               if (availableModels.length === 0) return undefined;
               return (
                 <ModelPickerPopover
@@ -1332,8 +1364,20 @@ export function AcpChatPanel({
                   rightOptions={modes}
                   selectedRightId={currentMode}
                   onSelectRight={handleModeChange}
-                  providerLabel={isOMP ? 'OMP (Oh My Pi)' : 'Antigravity'}
-                  providerMark={isOMP ? 'Om' : undefined}
+                  providerLabel={
+                    isOMP
+                      ? 'OMP (Oh My Pi)'
+                      : isCodex
+                        ? 'Codex'
+                        : isClaude
+                          ? 'Claude Code'
+                          : isOpenCode
+                            ? 'OpenCode'
+                            : 'Antigravity'
+                  }
+                  providerMark={
+                    isOMP ? 'Om' : isCodex ? 'Cx' : isClaude ? 'Cl' : isOpenCode ? 'Oc' : undefined
+                  }
                 />
               );
             })()}

@@ -2,6 +2,8 @@ package pty
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -88,5 +90,63 @@ func TestManagerInteractiveWriteAndStop(t *testing.T) {
 	}
 	if _, err := mgr.Get("s2"); err != ErrNotFound {
 		t.Fatalf("expected ErrNotFound after Stop, got %v", err)
+	}
+	if _, ok := mgr.RecentOutput("s2"); ok {
+		t.Fatal("expected RecentOutput to be cleared after explicit Stop")
+	}
+}
+
+func TestManagerRecentOutputAfterFastExit(t *testing.T) {
+	mgr := NewManager()
+	defer mgr.CloseAll()
+
+	exited := make(chan struct{})
+	if _, err := mgr.Start("fast-exit", t.TempDir(), "echo missing-npm >&2; exit 127", func(int, error) {
+		close(exited)
+	}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for fast exit")
+	}
+
+	if _, err := mgr.Get("fast-exit"); err != ErrNotFound {
+		t.Fatalf("expected ErrNotFound after exit, got %v", err)
+	}
+	snap, ok := mgr.RecentOutput("fast-exit")
+	if !ok {
+		t.Fatal("expected RecentOutput to preserve fast-exit scrollback")
+	}
+	if !strings.Contains(string(snap), "missing-npm") {
+		t.Fatalf("expected scrollback to contain missing-npm, got %q", string(snap))
+	}
+}
+
+func TestLookupCLIFindsOlderNVMVersion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "")
+
+	v20Bin := filepath.Join(home, ".nvm", "versions", "node", "v20.20.0", "bin")
+	v24Bin := filepath.Join(home, ".nvm", "versions", "node", "v24.12.0", "bin")
+	if err := os.MkdirAll(v20Bin, 0o755); err != nil {
+		t.Fatalf("mkdir v20: %v", err)
+	}
+	if err := os.MkdirAll(v24Bin, 0o755); err != nil {
+		t.Fatalf("mkdir v24: %v", err)
+	}
+	codex := filepath.Join(v20Bin, "codex")
+	if err := os.WriteFile(codex, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write codex: %v", err)
+	}
+
+	got, err := LookupCLI("codex")
+	if err != nil {
+		t.Fatalf("LookupCLI(codex): %v", err)
+	}
+	if got != codex {
+		t.Fatalf("got %q, want %q", got, codex)
 	}
 }

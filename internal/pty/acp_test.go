@@ -21,6 +21,9 @@ func TestIsACPCommand(t *testing.T) {
 	if !IsACPCommand("omp --mode acp") {
 		t.Fatal("expected true for omp --mode acp")
 	}
+	if !IsACPCommand("opencode acp") {
+		t.Fatal("expected true for opencode acp")
+	}
 	if IsACPCommand("omp --mode=text") {
 		t.Fatal("expected false for omp --mode=text")
 	}

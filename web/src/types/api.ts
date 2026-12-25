@@ -145,17 +145,31 @@ export interface ACPStatus {
   login_running: boolean;
 }
 
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  command: string;
+  launch_cmd: string;
+  kind: 'acp' | 'cli';
+  mark?: string;
+  install_cmd?: string;
+  installed: boolean;
+}
+
 export interface ProviderAccount {
   id: string;
   name: string;
   command: string;
+  mark?: string;
   global_config: string;
   scope_dir: string;
   login_cmd: string;
   login_label: string;
+  install_cmd?: string;
   installed: boolean;
   authenticated: boolean;
   login_running: boolean;
+  install_running?: boolean;
 }
 
 export interface CustomProvider {

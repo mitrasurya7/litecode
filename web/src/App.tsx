@@ -46,6 +46,7 @@ import type {
   ACPOption,
   ACPStatus,
   CreateSubagentRequest,
+  ProviderInfo,
   Session,
   SessionStatus,
   Skill,
@@ -56,7 +57,7 @@ import type {
 type ActiveTab = 'main' | 'diff' | 'file';
 
 function isAcpSession(session: Session): boolean {
-  return /\bacp\b/.test(session.agent_command);
+  return /\bacp\b|\bapp-server\b|\bstream-json\b/.test(session.agent_command);
 }
 
 function isSessionWorking(session: Session, workingSessionIds: Record<string, boolean>): boolean {
@@ -200,12 +201,16 @@ export function App() {
   const [prTitle, setPrTitle] = useState('');
   const [generatingPRTitle, setGeneratingPRTitle] = useState(false);
   const [prError, setPrError] = useState<string | null>(null);
+  const [ghStatus, setGhStatus] = useState<{ installed: boolean; authenticated: boolean } | null>(null);
+  const [jumpToTurn, setJumpToTurn] = useState<{ turn: number; nonce: number } | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [repoError, setRepoError] = useState<string | null>(null);
   const [acpStatus, setAcpStatus] = useState<ACPStatus | null>(null);
   const [acpModels, setAcpModels] = useState<ACPOption[]>([]);
+  const [codexModels, setCodexModels] = useState<ACPOption[]>([]);
   const [acpModes, setAcpModes] = useState<ACPOption[]>([]);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [showSkillsModal, setShowSkillsModal] = useState(false);
@@ -276,6 +281,13 @@ export function App() {
       const m = await api.getACPModels();
       setAcpModels(m.models ?? []);
       setAcpModes(m.modes ?? []);
+      setCodexModels(m.codex_models ?? []);
+    } catch {
+      // ignore if backend unavailable
+    }
+    try {
+      const p = await api.listProviders();
+      setProviders(p.providers ?? []);
     } catch {
       // ignore if backend unavailable
     }
@@ -537,7 +549,12 @@ export function App() {
     if (!selectedSession || creatingPR) return;
     setPrTitle(selectedSession.title || selectedSession.branch_name);
     setPrError(null);
+    setGhStatus(null);
     setPrDialogOpen(true);
+    void api
+      .getGHStatus()
+      .then((res) => setGhStatus(res))
+      .catch(() => {});
   }
 
   async function generatePRTitle() {
@@ -558,6 +575,7 @@ export function App() {
     if (!selectedSession || creatingPR) return;
     const defaultTitle = selectedSession.title || selectedSession.branch_name;
     setCreatingPR(true);
+    setPrError(null);
     setError(null);
     try {
       const res = await api.createSessionPR(selectedSession.id, prTitle.trim() || defaultTitle);
@@ -566,8 +584,7 @@ export function App() {
         window.open(res.url, '_blank', 'noopener,noreferrer');
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create PR');
-      setPrDialogOpen(false);
+      setPrError(err instanceof Error ? err.message : 'Failed to create PR');
     } finally {
       setCreatingPR(false);
     }
@@ -894,7 +911,9 @@ export function App() {
                 <AcpChatPanel
                   session={selectedSession}
                   acpModels={acpModels}
+                  codexModels={codexModels}
                   skills={skills}
+                  jumpToTurn={jumpToTurn}
                   onOpenSkills={() => {
                     setShowSkillsModal(true);
                     void loadSkills();
@@ -989,7 +1008,9 @@ export function App() {
                 workspaces={workspaces}
                 selectedWorkspace={selectedWorkspace}
                 acpModels={acpModels}
+                codexModels={codexModels}
                 acpModes={acpModes}
+                providers={providers}
                 skills={skills}
                 onOpenSkills={() => {
                   setShowSkillsModal(true);
@@ -1097,6 +1118,11 @@ export function App() {
             setBrowserExpanded(false);
             setSelectedFilePath(path);
           }}
+          onJumpToTurn={(turn) => {
+            setSelectedFilePath(null);
+            setActiveTab('main');
+            setJumpToTurn((prev) => ({ turn, nonce: (prev?.nonce ?? 0) + 1 }));
+          }}
         />
       </div>
       {showAccountModal && (
@@ -1141,7 +1167,9 @@ export function App() {
           parentSession={subagentParent}
           isGitRepo={workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false}
           acpModels={acpModels}
+          codexModels={codexModels}
           acpModes={acpModes}
+          providers={providers}
           defaultModelId={prefs.defaultModelId}
           defaultPermissionMode={prefs.defaultPermissionMode}
           onClose={() => setSubagentParent(null)}
@@ -1192,6 +1220,23 @@ export function App() {
             }}
             className="space-y-4 p-5 text-xs"
           >
+            {ghStatus && !ghStatus.installed && (
+              <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                <p className="font-medium">GitHub CLI (gh) belum terinstall di PATH.</p>
+                <p className="text-amber-200/80">Install lalu login terlebih dahulu:</p>
+                <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
+                  sudo apt install -y gh &amp;&amp; gh auth login
+                </code>
+              </div>
+            )}
+            {ghStatus && ghStatus.installed && !ghStatus.authenticated && (
+              <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                <p className="font-medium">GitHub CLI (gh) belum login.</p>
+                <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
+                  gh auth login
+                </code>
+              </div>
+            )}
             <div className="space-y-1.5">
               <label className="text-[11px] font-medium text-muted-foreground">Title</label>
               <div className="flex items-center gap-2">
@@ -1230,7 +1275,15 @@ export function App() {
               <Button variant="outline" size="sm" disabled={creatingPR || generatingPRTitle} onClick={() => setPrDialogOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" size="sm" disabled={creatingPR || generatingPRTitle}>
+              <Button
+                type="submit"
+                size="sm"
+                disabled={
+                  creatingPR ||
+                  generatingPRTitle ||
+                  (ghStatus !== null && (!ghStatus.installed || !ghStatus.authenticated))
+                }
+              >
                 {creatingPR ? 'Creating…' : 'Create PR'}
               </Button>
             </div>

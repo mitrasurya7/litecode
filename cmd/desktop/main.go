@@ -1,0 +1,126 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v2"
+	"github.com/wailsapp/wails/v2/pkg/options"
+	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
+	"github.com/wailsapp/wails/v2/pkg/options/linux"
+
+	"litecode/internal/api"
+	"litecode/internal/db"
+	"litecode/internal/pty"
+	"litecode/web"
+)
+
+func main() {
+	addr := flag.String("addr", "127.0.0.1:0", "Internal HTTP listen address")
+	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
+	flag.Parse()
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", *addr, err)
+	}
+	defer ln.Close()
+
+	store, err := db.Open(*dbPath)
+	if err != nil {
+		log.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	_ = store.MarkRunningSessionsIdle(context.Background())
+
+	ptyMgr := pty.NewManager()
+	handler := api.New(store, ptyMgr, web.Handler())
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("http server: %v", err)
+		}
+	}()
+
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		log.Fatalf("unexpected listener address type: %T", ln.Addr())
+	}
+	localURL := fmt.Sprintf("http://127.0.0.1:%d/", tcpAddr.Port)
+	log.Printf("LiteCode desktop serving %s (db: %s)", localURL, *dbPath)
+
+	// Redirect the native WebView from wails:// to the local HTTP origin so
+	// fetch, SSE, and WebSocket upgrades work identically to a browser.
+	redirectHTML := fmt.Sprintf(
+		`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0a0a0a}</style><script>location.replace(%q)</script></head><body></body></html>`,
+		localURL,
+	)
+	bootstrapHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(redirectHTML))
+	})
+
+	err = wails.Run(&options.App{
+		Title:            "LiteCode",
+		Width:            1280,
+		Height:           820,
+		MinWidth:         900,
+		MinHeight:        600,
+		WindowStartState: options.Maximised,
+		BackgroundColour: &options.RGBA{R: 10, G: 10, B: 10, A: 255},
+		AssetServer: &assetserver.Options{
+			Handler: bootstrapHandler,
+		},
+		Linux: &linux.Options{
+			Icon:        web.IconPNG,
+			ProgramName: "LiteCode",
+		},
+		OnShutdown: func(_ context.Context) {
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				handler.Close()
+			}()
+			go func() {
+				defer wg.Done()
+				ptyMgr.CloseAll()
+			}()
+			wg.Wait()
+
+			markCtx, markCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = store.MarkRunningSessionsIdle(markCtx)
+			markCancel()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := srv.Shutdown(ctx); err != nil {
+				_ = srv.Close()
+			}
+		},
+	})
+	if err != nil {
+		log.Fatalf("wails run: %v", err)
+	}
+}
+
+func defaultDBPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(".litecode", "litecode.db")
+	}
+	return filepath.Join(home, ".litecode", "litecode.db")
+}

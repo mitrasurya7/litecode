@@ -65,6 +65,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/gh/status", s.handleGHStatus)
 		r.Get("/lifecycle", s.handleLifecycle)
 		r.Post("/dialog/folder", s.handlePickFolder)
 		r.Post("/attachments", s.handleUploadAttachment)
@@ -74,6 +75,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/providers", s.handleListProviders)
 		r.Get("/accounts", s.handleListAccounts)
 		r.Post("/accounts/{provider}/login", s.handleAccountLogin)
+		r.Post("/accounts/{provider}/install", s.handleAccountInstall)
 		r.Post("/accounts/{provider}/logout", s.handleAccountLogout)
 		r.Get("/custom-providers", s.handleListCustomProviders)
 		r.Post("/custom-providers", s.handleCreateCustomProvider)
@@ -204,22 +206,107 @@ func (s *Server) handleACPStatus(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (s *Server) codexModelsPayload() []pty.ACPOption {
+	if cached := s.acpMgr.CachedCodexModels(); len(cached) > 0 {
+		return cached
+	}
+	p, ok := findProvider("codex")
+	if !ok {
+		return []pty.ACPOption{}
+	}
+	if _, err := pty.LookupCLI(p.cmd); err != nil {
+		return []pty.ACPOption{}
+	}
+	cachePath := filepath.Join(s.accountScopeDir(p), ".codex", "models_cache.json")
+	if parsed := readCodexModelsCache(cachePath); len(parsed) > 0 {
+		return parsed
+	}
+	return []pty.ACPOption{}
+}
+
+func readCodexModelsCache(path string) []pty.ACPOption {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var cache struct {
+		Models []struct {
+			Slug                     string `json:"slug"`
+			DisplayName              string `json:"display_name"`
+			Description              string `json:"description"`
+			Visibility               string `json:"visibility"`
+			SupportedReasoningLevels []struct {
+				Effort      string `json:"effort"`
+				Description string `json:"description"`
+			} `json:"supported_reasoning_levels"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &cache) != nil {
+		return nil
+	}
+	out := make([]pty.ACPOption, 0)
+	for _, m := range cache.Models {
+		if m.Visibility != "" && m.Visibility != "list" {
+			continue
+		}
+		id := strings.TrimSpace(m.Slug)
+		if id == "" {
+			continue
+		}
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = id
+		}
+		if len(m.SupportedReasoningLevels) > 0 {
+			for _, lv := range m.SupportedReasoningLevels {
+				ef := strings.TrimSpace(lv.Effort)
+				if ef == "" {
+					continue
+				}
+				label := strings.ToUpper(ef[:1]) + ef[1:]
+				if strings.EqualFold(ef, "xhigh") {
+					label = "XHigh"
+				}
+				desc := m.Description
+				if lv.Description != "" {
+					desc = lv.Description
+				}
+				out = append(out, pty.ACPOption{
+					ID:          id + "::" + ef,
+					Name:        name + " (" + label + ")",
+					Description: desc,
+				})
+			}
+		} else {
+			out = append(out, pty.ACPOption{
+				ID:          id,
+				Name:        name,
+				Description: m.Description,
+			})
+		}
+	}
+	return out
+}
+
 func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
+	codexModels := s.codexModelsPayload()
 	models, modes := s.acpMgr.CachedMeta()
 	if len(models) > 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"models": models,
-			"modes":  modes,
-			"source": "acp_live",
+			"models":       models,
+			"modes":        modes,
+			"codex_models": codexModels,
+			"source":       "acp_live",
 		})
 		return
 	}
 
 	if _, err := exec.LookPath("agy"); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"models": []pty.ACPOption{},
-			"modes":  []pty.ACPOption{},
-			"source": "none",
+			"models":       []pty.ACPOption{},
+			"modes":        []pty.ACPOption{},
+			"codex_models": codexModels,
+			"source":       "none",
 		})
 		return
 	}
@@ -236,18 +323,20 @@ func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
 		parsed := parseAgyModelsOutput(string(out))
 		if len(parsed) > 0 {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"models": parsed,
-				"modes":  modes,
-				"source": "agy_models",
+				"models":       parsed,
+				"modes":        modes,
+				"codex_models": codexModels,
+				"source":       "agy_models",
 			})
 			return
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models": []pty.ACPOption{},
-		"modes":  modes,
-		"source": "none",
+		"models":       []pty.ACPOption{},
+		"modes":        modes,
+		"codex_models": codexModels,
+		"source":       "none",
 	})
 }
 
@@ -676,7 +765,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			launchCmd = buildAgentCommand(req.AgentCommand, skillPrefix+req.Prompt)
 		}
 		var startErr error
-		if p, ok := findProviderByCommand(req.AgentCommand); ok {
+		if p, ok := findProviderByCommand(req.AgentCommand); ok && p.id != "omp" {
 			// Wrap provider CLIs in their isolated account scope so global user configs stay untouched.
 			scopeDir := s.accountScopeDir(p)
 			if err := os.MkdirAll(scopeDir, 0o700); err != nil {
@@ -850,7 +939,8 @@ func buildResumeContext(rawEvents []string, maxChars int) string {
 		"\n\nLatest user message:\n"
 }
 
-// buildAgentCommand safely attaches an initial prompt for supported interactive CLIs (e.g. agy).
+// buildAgentCommand safely attaches an initial prompt for supported interactive CLIs
+// using the metadata registered in knownProviders.
 func buildAgentCommand(baseCmd, prompt string) string {
 	if prompt == "" {
 		return baseCmd
@@ -860,11 +950,17 @@ func buildAgentCommand(baseCmd, prompt string) string {
 	if len(fields) == 0 {
 		return baseCmd
 	}
-	bin := filepath.Base(fields[0])
-	if bin == "agy" && !strings.Contains(base, " -i ") && !strings.Contains(base, " --prompt-interactive") {
-		return base + " -i " + shellSingleQuote(prompt)
+	p, ok := findProviderByCommand(base)
+	if !ok {
+		return base
 	}
-	if (bin == "codex" || bin == "claude") && len(fields) == 1 {
+	if p.promptFlag != "" {
+		if !strings.Contains(base, " "+p.promptFlag+" ") && !strings.Contains(base, " --prompt-interactive") {
+			return base + " " + p.promptFlag + " " + shellSingleQuote(prompt)
+		}
+		return base
+	}
+	if (p.kind == "cli" || p.id == "codex" || p.id == "claude") && len(fields) == 1 {
 		return base + " " + shellSingleQuote(prompt)
 	}
 	return base
@@ -933,6 +1029,23 @@ func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 
 	proc, err := s.ptyMgr.Get(id)
 	if errors.Is(err, pty.ErrNotFound) {
+		if snap, ok := s.ptyMgr.RecentOutput(id); ok {
+			conn, upErr := s.upgrader.Upgrade(w, r, nil)
+			if upErr != nil {
+				return
+			}
+			defer conn.Close()
+			if len(snap) > 0 {
+				_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				_ = conn.WriteMessage(websocket.TextMessage, snap)
+			}
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session ended"),
+				time.Now().Add(2*time.Second),
+			)
+			return
+		}
 		writeError(w, http.StatusNotFound, "active session stream not found")
 		return
 	}

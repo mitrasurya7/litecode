@@ -6,6 +6,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -13,7 +16,15 @@ import (
 	creackpty "github.com/creack/pty"
 )
 
-const maxScrollbackBytes = 256 * 1024 // 256 KB per session keeps memory bounded.
+const (
+	maxScrollbackBytes = 256 * 1024 // 256 KB per session keeps memory bounded.
+	recentOutputTTL    = 30 * time.Second
+)
+
+type recentOutput struct {
+	data      []byte
+	expiresAt time.Time
+}
 
 var ErrNotFound = errors.New("pty session not found")
 
@@ -32,14 +43,100 @@ type Process struct {
 }
 
 type Manager struct {
-	mu    sync.RWMutex
-	procs map[string]*Process
+	mu     sync.RWMutex
+	procs  map[string]*Process
+	recent map[string]recentOutput
 }
 
 func NewManager() *Manager {
 	return &Manager{
-		procs: make(map[string]*Process),
+		procs:  make(map[string]*Process),
+		recent: make(map[string]recentOutput),
 	}
+}
+
+func userBinDirs() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".opencode", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".npm-global", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+	}
+	if nvmBins, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin")); err == nil && len(nvmBins) > 0 {
+		sort.Sort(sort.Reverse(sort.StringSlice(nvmBins)))
+		candidates = append(candidates, nvmBins...)
+	}
+	dirs := make([]string, 0, len(candidates))
+	for _, d := range candidates {
+		if info, err := os.Stat(d); err == nil && info.IsDir() {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
+}
+
+// LookupCLI finds a CLI binary on PATH or in common user-local install directories.
+func LookupCLI(name string) (string, error) {
+	if p, err := exec.LookPath(name); err == nil {
+		return p, nil
+	}
+	for _, dir := range userBinDirs() {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return candidate, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+// EnrichPATH returns env with common user-local CLI directories appended to PATH if missing.
+func EnrichPATH(env []string) []string {
+	extra := userBinDirs()
+	if len(extra) == 0 {
+		return env
+	}
+	out := make([]string, len(env))
+	copy(out, env)
+	pathIdx := -1
+	var curPath string
+	for i, kv := range out {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathIdx = i
+			curPath = kv[len("PATH="):]
+			break
+		}
+	}
+	existing := make(map[string]struct{})
+	for _, entry := range filepath.SplitList(curPath) {
+		if entry != "" {
+			existing[entry] = struct{}{}
+		}
+	}
+	var add []string
+	for _, d := range extra {
+		if _, ok := existing[d]; !ok {
+			add = append(add, d)
+		}
+	}
+	if len(add) == 0 {
+		return out
+	}
+	newPath := curPath
+	if newPath != "" {
+		newPath += string(os.PathListSeparator)
+	}
+	newPath += strings.Join(add, string(os.PathListSeparator))
+	if pathIdx >= 0 {
+		out[pathIdx] = "PATH=" + newPath
+	} else {
+		out = append(out, "PATH="+newPath)
+	}
+	return out
 }
 
 func (m *Manager) Start(sessionID, workDir, command string, onExit ExitHandler) (*Process, error) {
@@ -59,11 +156,11 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 
 	cmd := exec.Command("/bin/sh", "-c", command)
 	cmd.Dir = workDir
-	if len(env) > 0 {
-		cmd.Env = append(env, "TERM=xterm-256color")
-	} else {
-		cmd.Env = append(os.Environ(), "TERM=xterm-256color")
+	baseEnv := env
+	if len(baseEnv) == 0 {
+		baseEnv = os.Environ()
 	}
+	cmd.Env = append(EnrichPATH(baseEnv), "TERM=xterm-256color")
 
 	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{Rows: 24, Cols: 80})
 	if err != nil {
@@ -78,6 +175,7 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 		subscribers: make(map[chan []byte]struct{}),
 		done:        make(chan struct{}),
 	}
+	delete(m.recent, sessionID)
 	m.procs[sessionID] = proc
 	m.mu.Unlock()
 
@@ -95,12 +193,30 @@ func (m *Manager) Get(sessionID string) (*Process, error) {
 	return p, nil
 }
 
+// RecentOutput returns buffered output from a recently exited process so
+// short-lived commands (such as fast-failing installers) still stream their
+// output to clients that connect slightly after exit.
+func (m *Manager) RecentOutput(sessionID string) ([]byte, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	entry, ok := m.recent[sessionID]
+	if !ok {
+		return nil, false
+	}
+	if time.Now().After(entry.expiresAt) {
+		delete(m.recent, sessionID)
+		return nil, false
+	}
+	return append([]byte(nil), entry.data...), true
+}
+
 func (m *Manager) Stop(sessionID string) error {
 	m.mu.Lock()
 	proc, ok := m.procs[sessionID]
 	if ok {
 		delete(m.procs, sessionID)
 	}
+	delete(m.recent, sessionID)
 	m.mu.Unlock()
 	if !ok {
 		return nil
@@ -115,6 +231,7 @@ func (m *Manager) CloseAll() {
 		procs = append(procs, p)
 		delete(m.procs, id)
 	}
+	clear(m.recent)
 	m.mu.Unlock()
 
 	for _, p := range procs {
@@ -157,6 +274,10 @@ func (m *Manager) readLoop(p *Process, onExit ExitHandler) {
 
 	p.mu.Lock()
 	p.closed = true
+	snap := append([]byte(nil), p.scrollback...)
+	if len(snap) == 0 && waitErr != nil {
+		snap = []byte(fmt.Sprintf("[process exited with code %d]\r\n", exitCode))
+	}
 	for ch := range p.subscribers {
 		close(ch)
 		delete(p.subscribers, ch)
@@ -164,9 +285,16 @@ func (m *Manager) readLoop(p *Process, onExit ExitHandler) {
 	_ = p.ptmx.Close()
 	p.mu.Unlock()
 
+	now := time.Now()
 	m.mu.Lock()
 	if current, ok := m.procs[p.id]; ok && current == p {
 		delete(m.procs, p.id)
+		m.recent[p.id] = recentOutput{data: snap, expiresAt: now.Add(recentOutputTTL)}
+	}
+	for k, v := range m.recent {
+		if now.After(v.expiresAt) {
+			delete(m.recent, k)
+		}
 	}
 	m.mu.Unlock()
 

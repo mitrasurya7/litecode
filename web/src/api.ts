@@ -45,7 +45,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getACPStatus: () => request<ACPStatus>('/api/acp/status'),
   getACPModels: () =>
-    request<{ models: ACPOption[]; modes: ACPOption[]; source: string }>('/api/acp/models'),
+    request<{ models: ACPOption[]; modes: ACPOption[]; codex_models?: ACPOption[]; source: string }>('/api/acp/models'),
   startACPLogin: () =>
     request<{ session_id: string; acp_home: string }>('/api/acp/login', {
       method: 'POST',
@@ -76,14 +76,17 @@ export const api = {
   },
   listIDEs: () => request<{ ides: IDEInfo[] }>('/api/ides'),
   listProviders: () =>
-    request<{ providers: { id: string; name: string; command: string; installed: boolean }[] }>(
-      '/api/providers',
-    ),
+    request<{ providers: import('./types/api').ProviderInfo[] }>('/api/providers'),
   listAccounts: () =>
     request<{ accounts: import('./types/api').ProviderAccount[] }>('/api/accounts'),
   startAccountLogin: (provider: string) =>
     request<{ provider: string; session_id: string; scope_dir: string; login_cmd: string }>(
       `/api/accounts/${encodeURIComponent(provider)}/login`,
+      { method: 'POST' },
+    ),
+  installAccount: (provider: string) =>
+    request<{ provider: string; session_id: string; install_cmd: string }>(
+      `/api/accounts/${encodeURIComponent(provider)}/install`,
       { method: 'POST' },
     ),
   logoutAccount: (provider: string) =>
@@ -157,6 +160,8 @@ export const api = {
     request<{ shell_id: string }>(`/api/sessions/${encodeURIComponent(id)}/shell`, {
       method: 'POST',
     }),
+  getGHStatus: () =>
+    request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),
   createSessionPR: (id: string, title?: string, body?: string) =>
     request<{ status: string; url: string }>(`/api/sessions/${encodeURIComponent(id)}/pr`, {
       method: 'POST',

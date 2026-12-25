@@ -1,6 +1,11 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import { Folder, GitFork, Loader2, Sparkles, Split } from 'lucide-react';
-import { ModelPickerPopover, type PickerModel } from '../components/ModelPickerPopover';
+import {
+  buildLaunchModels,
+  inferModelIdFromCommand,
+  ModelPickerPopover,
+  resolveLaunchCommand,
+} from '../components/ModelPickerPopover';
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
@@ -10,6 +15,7 @@ import type {
   ACPOption,
   CreateSubagentRequest,
   PermissionMode,
+  ProviderInfo,
   Session,
 } from '../types/api';
 
@@ -17,7 +23,9 @@ interface SubagentModalProps {
   parentSession: Session;
   isGitRepo?: boolean;
   acpModels: ACPOption[];
+  codexModels?: ACPOption[];
   acpModes: ACPOption[];
+  providers: ProviderInfo[];
   defaultModelId?: string;
   defaultPermissionMode?: PermissionMode;
   onClose: () => void;
@@ -36,64 +44,27 @@ const ROLE_PRESETS = [
   'Debugger',
 ];
 
-const OMP_ACP_MODEL: PickerModel = {
-  id: 'omp-acp',
-  name: 'OMP ACP',
-  provider: 'acp',
-  description: 'Oh My Pi native ACP chat',
-};
-
-const TERMINAL_MODELS: PickerModel[] = [
-  { id: 'agy-tui', name: 'agy Terminal', provider: 'terminal', description: 'Interactive CLI' },
-  { id: 'shell', name: 'Shell (sh)', provider: 'terminal', description: 'Isolated worktree shell' },
-];
-
-const FALLBACK_MODELS: PickerModel[] = [
-  { id: 'agy-acp', name: 'agy ACP', provider: 'acp', description: 'Native Google ACP chat' },
-  OMP_ACP_MODEL,
-  ...TERMINAL_MODELS,
-];
-
-function inferInitialModelId(parentCmd: string, defaultModelId: string, pickerModels: PickerModel[]): string {
-  const cmd = parentCmd.trim().toLowerCase();
-  if (cmd.startsWith('omp')) return 'omp-acp';
-  if (cmd.startsWith('claude')) return 'claude';
-  if (cmd.startsWith('codex')) return 'codex';
-  if (cmd.startsWith('opencode')) return 'opencode';
-  if (cmd === 'sh' || cmd === 'bash' || cmd === 'zsh') return 'shell';
-  if (cmd.startsWith('agy') && !/\bacp\b/.test(cmd)) return 'agy-tui';
-  if (defaultModelId && pickerModels.some((m) => m.id === defaultModelId)) return defaultModelId;
-  return pickerModels[0]?.id ?? 'agy-acp';
-}
-
 export function SubagentModal({
   parentSession,
   isGitRepo = true,
   acpModels,
+  codexModels = [],
   acpModes,
+  providers,
   defaultModelId = '',
   defaultPermissionMode = 'approval-required',
   onClose,
   onSpawn,
 }: SubagentModalProps) {
-  const pickerModels = useMemo<PickerModel[]>(() => {
-    if (acpModels.length === 0) return FALLBACK_MODELS;
-    return [
-      ...acpModels.map((m) => ({
-        id: m.id,
-        name: m.name,
-        provider: 'acp' as const,
-        description: m.description,
-      })),
-      OMP_ACP_MODEL,
-      ...TERMINAL_MODELS,
-    ];
-  }, [acpModels]);
+  const pickerModels = useMemo(
+    () => buildLaunchModels(acpModels, providers, codexModels),
+    [acpModels, providers, codexModels],
+  );
 
   const [role, setRole] = useState('Implementer');
   const [prompt, setPrompt] = useState('');
   const [selectedModelId, setSelectedModelId] = useState(() =>
-    inferInitialModelId(parentSession.agent_command, defaultModelId, pickerModels),
+    inferModelIdFromCommand(parentSession.agent_command, pickerModels, defaultModelId),
   );
   const [selectedRightId, setSelectedRightId] = useState('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
@@ -103,38 +74,24 @@ export function SubagentModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const activeModelId =
-    selectedModelId && pickerModels.some((m) => m.id === selectedModelId)
-      ? selectedModelId
-      : (pickerModels[0]?.id ?? 'agy-acp');
+  const selectedModel =
+    (selectedModelId
+      ? pickerModels.find((m) => m.id === selectedModelId && m.installed !== false)
+      : undefined) ??
+    pickerModels.find((m) => m.installed !== false) ??
+    pickerModels[0];
+  const activeModelId = selectedModel?.id ?? 'agy-acp';
 
-  const isTerminalChoice =
-    activeModelId === 'agy-tui' ||
-    activeModelId === 'shell' ||
-    activeModelId === 'codex' ||
-    activeModelId === 'claude' ||
-    activeModelId === 'opencode';
+  const isPrimaryAcp =
+    selectedModel?.provider === 'acp' &&
+    (!selectedModel.command || /^agy(\s|$)/.test(selectedModel.command));
 
-  const rightOptions = isTerminalChoice || activeModelId === 'omp-acp' ? [] : acpModes;
+  const rightOptions = isPrimaryAcp ? acpModes : [];
   const activeRightId = rightOptions.some((o) => o.id === selectedRightId)
     ? selectedRightId
     : (rightOptions[0]?.id ?? '');
   const sandbox = permissionMode !== 'full-access';
-
-  const effectiveCommand =
-    activeModelId === 'agy-tui'
-      ? sandbox
-        ? 'agy --sandbox'
-        : 'agy'
-      : activeModelId === 'shell'
-        ? 'sh'
-        : activeModelId === 'omp-acp'
-          ? 'omp --mode=acp'
-          : activeModelId === 'codex' || activeModelId === 'claude' || activeModelId === 'opencode'
-            ? activeModelId
-            : sandbox
-              ? 'agy acp --stdio --sandbox'
-              : 'agy acp --stdio';
+  const effectiveCommand = resolveLaunchCommand(selectedModel, sandbox);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -143,13 +100,9 @@ export function SubagentModal({
     setError(null);
     try {
       const modelToSend =
-        !isTerminalChoice && activeModelId !== 'agy-acp' && activeModelId !== 'omp-acp'
-          ? activeModelId
-          : undefined;
+        selectedModel?.provider === 'acp' && (!selectedModel.command || selectedModel.isModel) ? activeModelId : undefined;
       const modeToSend =
-        !isTerminalChoice && activeModelId !== 'omp-acp' && acpModes.length > 0
-          ? activeRightId
-          : undefined;
+        isPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
 
       await onSpawn(
         parentSession.id,

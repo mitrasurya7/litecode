@@ -10,6 +10,9 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
+//go:embed src/assets/litecode-logo.png
+var IconPNG []byte
+
 // Handler serves the embedded React SPA with index.html fallback for client routes.
 func Handler() http.Handler {
 	sub, err := fs.Sub(distFS, "dist")

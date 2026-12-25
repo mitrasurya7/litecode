@@ -24,6 +24,7 @@ export function useSessionStream({ sessionId, onData, onClose }: UseSessionStrea
       return;
     }
 
+    let disposed = false;
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(sessionId)}/stream`;
     setState('connecting');
@@ -32,20 +33,24 @@ export function useSessionStream({ sessionId, onData, onClose }: UseSessionStrea
     wsRef.current = ws;
 
     ws.onopen = () => {
+      if (disposed) return;
       setState('open');
     };
 
     ws.onmessage = (event) => {
+      if (disposed) return;
       if (typeof event.data === 'string') {
         onDataRef.current(event.data);
       }
     };
 
     ws.onerror = () => {
+      if (disposed) return;
       setState('error');
     };
 
     ws.onclose = () => {
+      if (disposed) return;
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
@@ -54,7 +59,10 @@ export function useSessionStream({ sessionId, onData, onClose }: UseSessionStrea
     };
 
     return () => {
-      wsRef.current = null;
+      disposed = true;
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
       ws.close();
     };
   }, [sessionId]);

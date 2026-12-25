@@ -2,17 +2,23 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, Folder, FolderPlus, GitBranch, Split } from 'lucide-react';
 import { api } from '../api';
 import { Composer, formatPromptWithAttachments } from '../components/Composer';
-import { ModelPickerPopover, type PickerModel } from '../components/ModelPickerPopover';
+import {
+  buildLaunchModels,
+  ModelPickerPopover,
+  resolveLaunchCommand,
+} from '../components/ModelPickerPopover';
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { Button } from '../components/ui/button';
 import { cn, usePopover } from '../lib/utils';
-import type { ACPOption, PermissionMode, Skill, UploadedAttachment, Workspace } from '../types/api';
+import type { ACPOption, PermissionMode, ProviderInfo, Skill, UploadedAttachment, Workspace } from '../types/api';
 
 interface NewThreadComposerProps {
   workspaces: Workspace[];
   selectedWorkspace: Workspace | null;
   acpModels: ACPOption[];
+  codexModels?: ACPOption[];
   acpModes: ACPOption[];
+  providers: ProviderInfo[];
   skills?: Skill[];
   onOpenSkills?: () => void;
   defaultModelId?: string;
@@ -32,29 +38,13 @@ interface NewThreadComposerProps {
   onOpenAddRepo: () => void;
 }
 
-const OMP_ACP_MODEL: PickerModel = {
-  id: 'omp-acp',
-  name: 'OMP ACP',
-  provider: 'acp',
-  description: 'Oh My Pi native ACP chat',
-};
-
-const TERMINAL_MODELS: PickerModel[] = [
-  { id: 'agy-tui', name: 'agy Terminal', provider: 'terminal', description: 'Interactive CLI' },
-  { id: 'shell', name: 'Shell (sh)', provider: 'terminal', description: 'Isolated worktree shell' },
-];
-
-const FALLBACK_MODELS: PickerModel[] = [
-  { id: 'agy-acp', name: 'agy ACP', provider: 'acp', description: 'Native Google ACP chat' },
-  OMP_ACP_MODEL,
-  ...TERMINAL_MODELS,
-];
-
 export function NewThreadComposer({
   workspaces,
   selectedWorkspace,
   acpModels,
+  codexModels = [],
   acpModes,
+  providers,
   skills = [],
   onOpenSkills,
   defaultModelId = '',
@@ -103,46 +93,29 @@ export function NewThreadComposer({
     };
   }, [selectedWorkspace?.id, isGitRepo]);
 
-  const pickerModels = useMemo<PickerModel[]>(() => {
-    if (acpModels.length === 0) return FALLBACK_MODELS;
-    return [
-      ...acpModels.map((m) => ({ id: m.id, name: m.name, provider: 'acp' as const, description: m.description })),
-      OMP_ACP_MODEL,
-      ...TERMINAL_MODELS,
-    ];
-  }, [acpModels]);
+  const pickerModels = useMemo(
+    () => buildLaunchModels(acpModels, providers, codexModels),
+    [acpModels, providers, codexModels],
+  );
 
-  const activeModelId =
-    selectedModelId && pickerModels.some((m) => m.id === selectedModelId)
-      ? selectedModelId
-      : (pickerModels[0]?.id ?? 'agy-acp');
+  const selectedModel =
+    (selectedModelId
+      ? pickerModels.find((m) => m.id === selectedModelId && m.installed !== false)
+      : undefined) ??
+    pickerModels.find((m) => m.installed !== false) ??
+    pickerModels[0];
+  const activeModelId = selectedModel?.id ?? 'agy-acp';
 
-  const isTerminalChoice =
-    activeModelId === 'agy-tui' ||
-    activeModelId === 'shell' ||
-    activeModelId === 'codex' ||
-    activeModelId === 'claude' ||
-    activeModelId === 'opencode';
+  const isPrimaryAcp =
+    selectedModel?.provider === 'acp' &&
+    (!selectedModel.command || /^agy(\s|$)/.test(selectedModel.command));
 
-  const rightOptions = isTerminalChoice || activeModelId === 'omp-acp' ? [] : acpModes;
+  const rightOptions = isPrimaryAcp ? acpModes : [];
   const activeRightId = rightOptions.some((o) => o.id === selectedRightId)
     ? selectedRightId
     : (rightOptions[0]?.id ?? '');
   const sandbox = permissionMode !== 'full-access';
-  const effectiveCommand =
-    activeModelId === 'agy-tui'
-      ? sandbox
-        ? 'agy --sandbox'
-        : 'agy'
-      : activeModelId === 'shell'
-        ? 'sh'
-        : activeModelId === 'omp-acp'
-          ? 'omp --mode=acp'
-          : activeModelId === 'codex' || activeModelId === 'claude' || activeModelId === 'opencode'
-            ? activeModelId
-            : sandbox
-              ? 'agy acp --stdio --sandbox'
-              : 'agy acp --stdio';
+  const effectiveCommand = resolveLaunchCommand(selectedModel, sandbox);
 
   function handlePermissionModeChange(mode: PermissionMode) {
     setPermissionMode(mode);
@@ -158,13 +131,9 @@ export function NewThreadComposer({
     setError(null);
     try {
       const modelToSend =
-        !isTerminalChoice && activeModelId !== 'agy-acp' && activeModelId !== 'omp-acp'
-          ? activeModelId
-          : undefined;
+        selectedModel?.provider === 'acp' && (!selectedModel.command || selectedModel.isModel) ? activeModelId : undefined;
       const modeToSend =
-        !isTerminalChoice && activeModelId !== 'omp-acp' && acpModes.length > 0
-          ? activeRightId
-          : undefined;
+        isPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
       const fullPrompt = formatPromptWithAttachments(prompt, attachments);
       await onLaunch(
         selectedWorkspace.id,

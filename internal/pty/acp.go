@@ -86,11 +86,24 @@ type ACPProcess struct {
 	pendingMu sync.Mutex
 	pending   map[int64]chan rpcResponse
 
-	sessionID         string
-	usesConfigOptions bool
-	permissionMode    string
-	initializing      atomic.Bool
-	busy              atomic.Bool
+	sessionID             string
+	usesConfigOptions     bool
+	codex                 bool
+	claude                bool
+	codexModel            string
+	codexEffort           string
+	codexTurnID           string
+	codexTurnDone         chan codexTurnResult
+	codexStreamedItems    map[string]bool
+	codexPendingReqs      map[string]codexPendingReq
+	claudeControlPending  map[string]chan claudeControlResp
+	claudePendingPerms    map[string]claudePendingPerm
+	claudeStreamedText    bool
+	claudeStreamedThought bool
+	claudeTurnEmittedText bool
+	permissionMode        string
+	initializing          atomic.Bool
+	busy                  atomic.Bool
 
 	mu                 sync.Mutex
 	events             []ACPEvent
@@ -128,8 +141,9 @@ type ACPManager struct {
 	procs        map[string]*ACPProcess
 	acpHome      string
 	onPersist    func(sessionID string, ev ACPEvent)
-	cachedModels []ACPOption
-	cachedModes  []ACPOption
+	cachedModels      []ACPOption
+	cachedModes       []ACPOption
+	cachedCodexModels []ACPOption
 }
 
 // DefaultACPHome returns LiteCode's isolated home directory for ACP servers
@@ -205,6 +219,8 @@ func ACPEnv(acpHome string) []string {
 	env := make([]string, 0, len(os.Environ())+5)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOME=") ||
+			strings.HasPrefix(kv, "CODEX_HOME=") ||
+			strings.HasPrefix(kv, "CLAUDE_CONFIG_DIR=") ||
 			strings.HasPrefix(kv, "XDG_CONFIG_HOME=") ||
 			strings.HasPrefix(kv, "XDG_DATA_HOME=") ||
 			strings.HasPrefix(kv, "GIT_CONFIG_GLOBAL=") {
@@ -338,6 +354,12 @@ func (m *ACPManager) CachedMeta() (models []ACPOption, modes []ACPOption) {
 	return append([]ACPOption(nil), m.cachedModels...), append([]ACPOption(nil), m.cachedModes...)
 }
 
+func (m *ACPManager) CachedCodexModels() []ACPOption {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]ACPOption(nil), m.cachedCodexModels...)
+}
+
 func (m *ACPManager) cacheMeta(models, modes []ACPOption) {
 	m.mu.Lock()
 	if len(models) > 0 {
@@ -346,6 +368,15 @@ func (m *ACPManager) cacheMeta(models, modes []ACPOption) {
 	if len(modes) > 0 {
 		m.cachedModes = append([]ACPOption(nil), modes...)
 	}
+	m.mu.Unlock()
+}
+
+func (m *ACPManager) cacheCodexModels(models []ACPOption) {
+	if len(models) == 0 {
+		return
+	}
+	m.mu.Lock()
+	m.cachedCodexModels = append([]ACPOption(nil), models...)
 	m.mu.Unlock()
 }
 
@@ -359,6 +390,9 @@ type ACPStartOptions struct {
 }
 
 func IsACPCommand(command string) bool {
+	if IsCodexAppServerCommand(command) || IsClaudeStreamCommand(command) {
+		return true
+	}
 	fields := strings.Fields(strings.TrimSpace(command))
 	for i, tok := range fields {
 		if tok == "acp" || tok == "--mode=acp" {
@@ -371,8 +405,46 @@ func IsACPCommand(command string) bool {
 	return false
 }
 
+func isAgyCommand(fields []string) bool {
+	return len(fields) > 0 && filepath.Base(fields[0]) == "agy"
+}
+
 func isOMPCommand(fields []string) bool {
 	return len(fields) > 0 && filepath.Base(fields[0]) == "omp"
+}
+
+func isOpenCodeCommand(fields []string) bool {
+	return len(fields) > 0 && filepath.Base(fields[0]) == "opencode"
+}
+
+func (m *ACPManager) buildExecCmd(workDir string, fields []string) *exec.Cmd {
+	bin := fields[0]
+	if !filepath.IsAbs(bin) {
+		if resolved, err := LookupCLI(bin); err == nil {
+			bin = resolved
+		}
+	}
+	cmd := exec.Command(bin, fields[1:]...)
+	cmd.Dir = workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if isOMPCommand(fields) {
+		// omp authenticates via existing local credentials in ~/.omp, so preserve HOME.
+		cmd.Env = EnrichPATH(os.Environ())
+	} else if m.acpHome != "" {
+		scopeDir := m.acpHome
+		if isCodexCommand(fields) {
+			scopeDir = filepath.Join(filepath.Dir(m.acpHome), "accounts", "codex")
+		} else if isClaudeCommand(fields) {
+			scopeDir = filepath.Join(filepath.Dir(m.acpHome), "accounts", "claude")
+		} else if isOpenCodeCommand(fields) {
+			scopeDir = filepath.Join(filepath.Dir(m.acpHome), "accounts", "opencode")
+		}
+		_ = os.MkdirAll(scopeDir, 0o700)
+		cmd.Env = EnrichPATH(ACPEnv(scopeDir))
+	} else {
+		cmd.Env = EnrichPATH(os.Environ())
+	}
+	return cmd
 }
 
 func (m *ACPManager) Start(sessionID, workDir, command, initialPrompt string, onExit ExitHandler) (*ACPProcess, error) {
@@ -391,14 +463,9 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		return nil, fmt.Errorf("acp session %s already running", sessionID)
 	}
 
-	cmd := exec.Command(fields[0], fields[1:]...)
-	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// omp authenticates via existing local credentials in ~/.omp, so preserve HOME.
-	if m.acpHome != "" && !isOMPCommand(fields) {
-		_ = os.MkdirAll(m.acpHome, 0o700)
-		cmd.Env = ACPEnv(m.acpHome)
-	}
+	cmd := m.buildExecCmd(workDir, fields)
+	codexMode := IsCodexAppServerCommand(command)
+	claudeMode := IsClaudeStreamCommand(command)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -428,6 +495,8 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		stdin:          stdin,
 		stdout:         stdout,
 		stderr:         stderr,
+		codex:          codexMode,
+		claude:         claudeMode,
 		permissionMode: NormalizePermissionMode(opts.PermissionMode),
 		pending:        make(map[int64]chan rpcResponse),
 		subscribers:    make(map[chan ACPEvent]struct{}),
@@ -443,21 +512,45 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 
 	go func() {
 		defer proc.initializing.Store(false)
-		proc.emit(ACPEvent{Type: "status", Status: "initializing", Text: "Connecting to ACP server..."})
-		models, modes, err := proc.handshake()
+		initMsg := "Connecting to ACP server..."
+		if proc.codex {
+			initMsg = "Connecting to Codex server..."
+		} else if proc.claude {
+			initMsg = "Connecting to Claude Code..."
+		}
+		proc.emit(ACPEvent{Type: "status", Status: "initializing", Text: initMsg})
+		var (
+			models, modes []ACPOption
+			err           error
+		)
+		if proc.codex {
+			models, modes, err = proc.codexHandshake(false)
+		} else if proc.claude {
+			models, modes, err = proc.claudeHandshake(false)
+		} else {
+			models, modes, err = proc.handshake()
+		}
 		if err != nil {
-			proc.emit(ACPEvent{Type: "error", Text: "ACP init failed: " + err.Error()})
+			prefix := "ACP init failed: "
+			if proc.codex {
+				prefix = "Codex init failed: "
+			} else if proc.claude {
+				prefix = "Claude init failed: "
+			}
+			proc.emit(ACPEvent{Type: "error", Text: prefix + err.Error()})
 			return
 		}
-		if len(models) > 0 || len(modes) > 0 {
+		if isAgyCommand(fields) && (len(models) > 0 || len(modes) > 0) {
 			m.cacheMeta(models, modes)
+		} else if proc.codex && len(models) > 0 {
+			m.cacheCodexModels(models)
 		}
 		if mdl := strings.TrimSpace(opts.InitialModel); mdl != "" {
 			if err := proc.SetModel(mdl); err != nil {
 				proc.emit(ACPEvent{Type: "error", Text: "set model: " + err.Error()})
 			}
 		}
-		if mode := strings.TrimSpace(opts.InitialMode); mode != "" {
+		if mode := strings.TrimSpace(opts.InitialMode); mode != "" && !proc.codex && !proc.claude {
 			if err := proc.SetMode(mode); err != nil {
 				proc.emit(ACPEvent{Type: "error", Text: "set mode: " + err.Error()})
 			}
@@ -500,13 +593,9 @@ func (m *ACPManager) GenerateTextStream(
 		return "", errors.New("acp command is required")
 	}
 
-	cmd := exec.Command(fields[0], fields[1:]...)
-	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if m.acpHome != "" && !isOMPCommand(fields) {
-		_ = os.MkdirAll(m.acpHome, 0o700)
-		cmd.Env = ACPEnv(m.acpHome)
-	}
+	cmd := m.buildExecCmd(workDir, fields)
+	codexMode := IsCodexAppServerCommand(command)
+	claudeMode := IsClaudeStreamCommand(command)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -531,6 +620,8 @@ func (m *ACPManager) GenerateTextStream(
 		stdin:          stdin,
 		stdout:         stdout,
 		stderr:         stderr,
+		codex:          codexMode,
+		claude:         claudeMode,
 		permissionMode: PermissionApprovalRequired,
 		pending:        make(map[int64]chan rpcResponse),
 		subscribers:    make(map[chan ACPEvent]struct{}),
@@ -552,11 +643,19 @@ func (m *ACPManager) GenerateTextStream(
 	go proc.readStderr()
 	go m.readLoop(proc, nil)
 
-	if _, _, err := proc.handshake(); err != nil {
+	var initErr error
+	if proc.codex {
+		_, _, initErr = proc.codexHandshake(true)
+	} else if proc.claude {
+		_, _, initErr = proc.claudeHandshake(true)
+	} else {
+		_, _, initErr = proc.handshake()
+	}
+	if initErr != nil {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("acp init failed: %w", err)
+		return "", fmt.Errorf("acp init failed: %w", initErr)
 	}
 
 	if mID := strings.TrimSpace(modelID); mID != "" {
@@ -604,12 +703,18 @@ func (m *ACPManager) GenerateTextStream(
 		}
 	}
 
-	_, err = proc.call("session/prompt", map[string]any{
-		"sessionId": sid,
-		"prompt": []map[string]string{
-			{"type": "text", "text": prompt},
-		},
-	}, timeout)
+	if proc.codex {
+		err = proc.codexPromptTurn(prompt, true, timeout)
+	} else if proc.claude {
+		err = proc.claudePromptTurn(prompt, timeout)
+	} else {
+		_, err = proc.call("session/prompt", map[string]any{
+			"sessionId": sid,
+			"prompt": []map[string]string{
+				{"type": "text", "text": prompt},
+			},
+		}, timeout)
+	}
 	_ = proc.Close()
 	<-collectDone
 
@@ -817,6 +922,12 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 }
 
 func (p *ACPProcess) SetModel(modelID string) error {
+	if p.codex {
+		return p.codexSetModel(modelID)
+	}
+	if p.claude {
+		return p.claudeSetModel(modelID)
+	}
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return nil
@@ -849,6 +960,9 @@ func (p *ACPProcess) SetModel(modelID string) error {
 }
 
 func (p *ACPProcess) SetMode(modeID string) error {
+	if p.codex || p.claude {
+		return nil
+	}
 	modeID = strings.TrimSpace(modeID)
 	if modeID == "" {
 		return nil
@@ -940,16 +1054,26 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 
 	go func() {
 		defer p.busy.Store(false)
-		res, err := p.call("session/prompt", map[string]any{
-			"sessionId": sid,
-			"prompt": []map[string]string{
-				{"type": "text", "text": wireText},
-			},
-		}, 10*time.Minute)
-		if err != nil {
-			p.emit(ACPEvent{Type: "error", Text: err.Error()})
-		} else if ev := parsePromptUsage(res); ev != nil {
-			p.emit(*ev)
+		if p.codex {
+			if err := p.codexPromptTurn(wireText, false, 10*time.Minute); err != nil && !errors.Is(err, os.ErrClosed) {
+				p.emit(ACPEvent{Type: "error", Text: err.Error()})
+			}
+		} else if p.claude {
+			if err := p.claudePromptTurn(wireText, 10*time.Minute); err != nil && !errors.Is(err, os.ErrClosed) {
+				p.emit(ACPEvent{Type: "error", Text: err.Error()})
+			}
+		} else {
+			res, err := p.call("session/prompt", map[string]any{
+				"sessionId": sid,
+				"prompt": []map[string]string{
+					{"type": "text", "text": wireText},
+				},
+			}, 10*time.Minute)
+			if err != nil {
+				p.emit(ACPEvent{Type: "error", Text: err.Error()})
+			} else if ev := parsePromptUsage(res); ev != nil {
+				p.emit(*ev)
+			}
 		}
 		p.busy.Store(false)
 		p.emit(ACPEvent{Type: "turn_done"})
@@ -960,6 +1084,12 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 }
 
 func (p *ACPProcess) Cancel() error {
+	if p.codex {
+		return p.codexCancel()
+	}
+	if p.claude {
+		return p.claudeCancel()
+	}
 	p.mu.Lock()
 	sid := p.sessionID
 	p.mu.Unlock()
@@ -978,6 +1108,12 @@ func (p *ACPProcess) Cancel() error {
 func (p *ACPProcess) RespondPermission(rawID json.RawMessage, optionID string) error {
 	if len(rawID) == 0 {
 		return errors.New("missing permission request id")
+	}
+	if p.codex {
+		return p.codexRespondPermission(rawID, optionID)
+	}
+	if p.claude {
+		return p.claudeRespondPermission(rawID, optionID)
 	}
 	var outcome map[string]any
 	if optionID == "" {
@@ -1090,6 +1226,11 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
 		}
+		if p.claude {
+			p.handleClaudeLine(line)
+			continue
+		}
+
 		var msg rpcMessage
 		if err := json.Unmarshal([]byte(line), &msg); err != nil {
 			continue
@@ -1105,6 +1246,18 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 				if ok {
 					ch <- rpcResponse{Result: msg.Result, Error: msg.Error}
 				}
+			}
+			continue
+		}
+
+		if p.codex {
+			if msg.Method != "" && len(msg.ID) > 0 {
+				p.handleCodexServerRequest(msg.ID, msg.Method, msg.Params)
+				continue
+			}
+			if msg.Method != "" {
+				p.handleCodexNotification(msg.Method, msg.Params)
+				continue
 			}
 			continue
 		}
@@ -1143,6 +1296,10 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 	p.mu.Lock()
 	p.flushLocked()
 	p.pendingApprovals = nil
+	for id, ch := range p.claudeControlPending {
+		close(ch)
+		delete(p.claudeControlPending, id)
+	}
 	p.closed = true
 	for ch := range p.subscribers {
 		close(ch)
@@ -1304,6 +1461,9 @@ func (p *ACPProcess) SetPermissionMode(mode string) {
 	p.mu.Lock()
 	p.permissionMode = norm
 	p.mu.Unlock()
+	if p.claude {
+		p.claudeSetPermissionMode(norm)
+	}
 	p.emit(ACPEvent{Type: "meta", CurrentPermissionMode: norm})
 }
 

@@ -18,41 +18,53 @@ import (
 )
 
 type ProviderInfo struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	Command   string `json:"command"`
-	Installed bool   `json:"installed"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Command    string `json:"command"`
+	LaunchCmd  string `json:"launch_cmd"`
+	Kind       string `json:"kind"`
+	Mark       string `json:"mark,omitempty"`
+	InstallCmd string `json:"install_cmd,omitempty"`
+	Installed  bool   `json:"installed"`
 }
 
 type ProviderAccount struct {
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	Command      string `json:"command"`
-	GlobalConfig string `json:"global_config"`
-	ScopeDir     string `json:"scope_dir"`
-	LoginCmd     string `json:"login_cmd"`
-	LoginLabel   string `json:"login_label"`
-	Installed    bool   `json:"installed"`
-	Authenticated bool  `json:"authenticated"`
-	LoginRunning bool   `json:"login_running"`
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Command        string `json:"command"`
+	Mark           string `json:"mark,omitempty"`
+	GlobalConfig   string `json:"global_config"`
+	ScopeDir       string `json:"scope_dir"`
+	LoginCmd       string `json:"login_cmd"`
+	LoginLabel     string `json:"login_label"`
+	InstallCmd     string `json:"install_cmd,omitempty"`
+	Installed      bool   `json:"installed"`
+	Authenticated  bool   `json:"authenticated"`
+	LoginRunning   bool   `json:"login_running"`
+	InstallRunning bool   `json:"install_running"`
 }
 
 type providerDef struct {
 	id           string
 	name         string
 	cmd          string
+	launchCmd    string
+	kind         string // "acp" | "cli"
+	mark         string
+	promptFlag   string
 	globalConfig string
 	stateSubdir  string
 	loginCmd     string
 	loginLabel   string
+	installCmd   string
 }
 
 var knownProviders = []providerDef{
-	{"agy", "Antigravity (agy)", "agy", "~/.gemini", ".gemini", "agy acp --login", "Google"},
-	{"omp", "OMP (Oh My Pi)", "omp", "~/.omp", ".omp", "omp", "OMP"},
-	{"codex", "Codex", "codex", "~/.codex", ".codex", "codex login", "OpenAI"},
-	{"claude", "Claude Code", "claude", "~/.claude", ".claude", "claude login", "Anthropic"},
-	{"opencode", "OpenCode", "opencode", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode"},
+	{"agy", "Antigravity (agy)", "agy", "agy acp --stdio", "acp", "", "-i", "~/.gemini", ".gemini", "agy acp --login", "Google", ""},
+	{"omp", "OMP (Oh My Pi)", "omp", "omp --mode=acp", "acp", "Om", "", "~/.omp", ".omp", "omp", "OMP", "curl -fsSL https://omp.sh/install | sh"},
+	{"codex", "Codex", "codex", "codex app-server --stdio", "acp", "Cx", "", "~/.codex", ".codex", "codex login", "OpenAI", "npm install -g @openai/codex"},
+	{"claude", "Claude Code", "claude", "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio", "acp", "Cl", "", "~/.claude", ".claude", "claude auth login", "Anthropic", "curl -fsSL https://claude.ai/install.sh | bash"},
+	{"opencode", "OpenCode", "opencode", "opencode acp", "acp", "Oc", "--prompt", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode", "curl -fsSL https://opencode.ai/v2/install | bash"},
 }
 
 func findProvider(id string) (providerDef, bool) {
@@ -93,6 +105,10 @@ func accountLoginSessionID(providerID string) string {
 	return "account-login-" + providerID
 }
 
+func accountInstallSessionID(providerID string) string {
+	return "account-install-" + providerID
+}
+
 func hasDirEntries(dir string) bool {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -111,12 +127,16 @@ func hasDirEntries(dir string) bool {
 func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request) {
 	out := make([]ProviderInfo, 0, len(knownProviders))
 	for _, p := range knownProviders {
-		_, err := exec.LookPath(p.cmd)
+		_, err := pty.LookupCLI(p.cmd)
 		out = append(out, ProviderInfo{
-			ID:        p.id,
-			Name:      p.name,
-			Command:   p.cmd,
-			Installed: err == nil,
+			ID:         p.id,
+			Name:       p.name,
+			Command:    p.cmd,
+			LaunchCmd:  p.launchCmd,
+			Kind:       p.kind,
+			Mark:       p.mark,
+			InstallCmd: p.installCmd,
+			Installed:  err == nil,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string][]ProviderInfo{"providers": out})
@@ -126,8 +146,9 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 	out := make([]ProviderAccount, 0, len(knownProviders))
 	for _, p := range knownProviders {
 		scopeDir := s.accountScopeDir(p)
-		_, lookErr := exec.LookPath(p.cmd)
+		_, lookErr := pty.LookupCLI(p.cmd)
 		_, loginActiveErr := s.ptyMgr.Get(accountLoginSessionID(p.id))
+		_, installActiveErr := s.ptyMgr.Get(accountInstallSessionID(p.id))
 		auth := false
 		if p.id == "agy" {
 			auth = hasACPAuthData(scopeDir)
@@ -139,16 +160,19 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 			auth = hasDirEntries(filepath.Join(scopeDir, p.stateSubdir))
 		}
 		out = append(out, ProviderAccount{
-			ID:            p.id,
-			Name:          p.name,
-			Command:       p.cmd,
-			GlobalConfig:  p.globalConfig,
-			ScopeDir:      scopeDir,
-			LoginCmd:      p.loginCmd,
-			LoginLabel:    p.loginLabel,
-			Installed:     lookErr == nil,
-			Authenticated: auth,
-			LoginRunning:  loginActiveErr == nil,
+			ID:             p.id,
+			Name:           p.name,
+			Command:        p.cmd,
+			Mark:           p.mark,
+			GlobalConfig:   p.globalConfig,
+			ScopeDir:       scopeDir,
+			LoginCmd:       p.loginCmd,
+			LoginLabel:     p.loginLabel,
+			InstallCmd:     p.installCmd,
+			Installed:      lookErr == nil,
+			Authenticated:  auth,
+			LoginRunning:   loginActiveErr == nil,
+			InstallRunning: installActiveErr == nil,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string][]ProviderAccount{"accounts": out})
@@ -161,7 +185,7 @@ func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown provider")
 		return
 	}
-	if _, err := exec.LookPath(p.cmd); err != nil {
+	if _, err := pty.LookupCLI(p.cmd); err != nil {
 		writeError(w, http.StatusNotFound, p.cmd+" CLI not found on PATH")
 		return
 	}
@@ -185,6 +209,42 @@ func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 		"session_id": sessionID,
 		"scope_dir":  scopeDir,
 		"login_cmd":  p.loginCmd,
+	})
+}
+
+func (s *Server) handleAccountInstall(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "provider")
+	p, ok := findProvider(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "unknown provider")
+		return
+	}
+	if p.installCmd == "" {
+		writeError(w, http.StatusBadRequest, "no built-in installer for "+p.id)
+		return
+	}
+	installCmd := p.installCmd
+	if p.id == "codex" {
+		if _, err := pty.LookupCLI("npm"); err != nil {
+			if _, bunErr := pty.LookupCLI("bun"); bunErr == nil {
+				installCmd = "bun add -g @openai/codex"
+			}
+		}
+	}
+	workDir, err := os.UserHomeDir()
+	if err != nil || workDir == "" {
+		workDir = "."
+	}
+	sessionID := accountInstallSessionID(p.id)
+	_ = s.ptyMgr.Stop(sessionID)
+	if _, err := s.ptyMgr.Start(sessionID, workDir, installCmd, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "start installer: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"provider":    p.id,
+		"session_id":  sessionID,
+		"install_cmd": installCmd,
 	})
 }
 
@@ -263,6 +323,23 @@ func (s *Server) handleSessionShellStart(w http.ResponseWriter, r *http.Request)
 type createPRRequest struct {
 	Title string `json:"title"`
 	Body  string `json:"body"`
+}
+
+func (s *Server) handleGHStatus(w http.ResponseWriter, r *http.Request) {
+	if _, err := exec.LookPath("gh"); err != nil {
+		writeJSON(w, http.StatusOK, map[string]bool{
+			"installed":     false,
+			"authenticated": false,
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	err := exec.CommandContext(ctx, "gh", "auth", "status").Run()
+	writeJSON(w, http.StatusOK, map[string]bool{
+		"installed":     true,
+		"authenticated": err == nil,
+	})
 }
 
 func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {

@@ -9,7 +9,7 @@ import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, Skill } from '../types/api';
+import type { ACPOption, ACPStatus, ProviderInfo, Skill } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -43,13 +43,6 @@ const SHORTCUTS: [string, string[]][] = [
   ['Close popover / dialog', ['Esc']],
 ];
 
-const PROVIDER_MARKS: Record<string, string> = {
-  omp: 'Om',
-  codex: 'Cx',
-  claude: 'Cl',
-  opencode: 'Oc',
-};
-
 export function SettingsDialog({
   acpStatus,
   acpModels,
@@ -65,9 +58,7 @@ export function SettingsDialog({
   const [notif, setNotif] = useState(
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
   );
-  const [providers, setProviders] = useState<
-    { id: string; name: string; command: string; installed: boolean }[]
-  >([]);
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
 
   useEffect(() => {
     let cancelled = false;
@@ -224,7 +215,7 @@ export function SettingsDialog({
                     key={p.id}
                     label={
                       <span className="flex items-center gap-2">
-                        <ProviderMark mark={PROVIDER_MARKS[p.id] ?? p.id.slice(0, 2).toUpperCase()} />
+                        <ProviderMark mark={p.mark ?? p.id.slice(0, 2).toUpperCase()} />
                         {p.name}
                       </span>
                     }
@@ -234,9 +225,14 @@ export function SettingsDialog({
                       </span>
                     }
                   >
-                    <Badge variant={p.installed ? 'success' : 'outline'}>
-                      {p.installed ? 'Installed' : 'Not installed'}
-                    </Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge variant={p.installed ? 'success' : 'outline'}>
+                        {p.installed ? 'Installed' : 'Not installed'}
+                      </Badge>
+                      <Button variant="outline" size="xs" onClick={onOpenAccount}>
+                        {p.installed ? 'Manage' : 'Install'}
+                      </Button>
+                    </div>
                   </Field>
                 ))}
             </>

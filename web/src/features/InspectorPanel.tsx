@@ -43,6 +43,7 @@ interface InspectorPanelProps {
   onDeleteWorkspace: (id: string) => Promise<void>;
   onReviewDiff: () => void;
   onOpenFile: (path: string) => void;
+  onJumpToTurn?: (turn: number) => void;
 }
 
 type Tab = 'overview' | 'files' | 'checkpoints';
@@ -75,6 +76,7 @@ export function InspectorPanel({
   onDeleteWorkspace,
   onReviewDiff,
   onOpenFile,
+  onJumpToTurn,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<Tab>('overview');
   const [name, setName] = useState('');
@@ -283,17 +285,28 @@ export function InspectorPanel({
           ) : (
             <ul className="space-y-1.5">
               {checkpoints.map((cp) => (
-                <li key={cp.turn} className="rounded-md border border-border bg-card/60 px-2.5 py-2">
-                  <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                    <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                      <History className="size-3" />
-                      Turn {cp.turn}
-                    </span>
-                    <span>
-                      {cp.tools} {cp.tools === 1 ? 'tool' : 'tools'}
-                    </span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-[11.5px] text-muted-foreground">{cp.prompt}</p>
+                <li key={cp.turn}>
+                  <button
+                    type="button"
+                    onClick={() => onJumpToTurn?.(cp.turn)}
+                    disabled={!onJumpToTurn}
+                    title={`Jump to Turn ${cp.turn}`}
+                    className={cn(
+                      'w-full rounded-md border border-border bg-card/60 px-2.5 py-2 text-left transition-colors',
+                      onJumpToTurn && 'cursor-pointer hover:border-foreground/25 hover:bg-sidebar-accent/70',
+                    )}
+                  >
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span className="inline-flex items-center gap-1 font-medium text-foreground">
+                        <History className="size-3" />
+                        Turn {cp.turn}
+                      </span>
+                      <span>
+                        {cp.tools} {cp.tools === 1 ? 'tool' : 'tools'}
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-[11.5px] text-muted-foreground">{cp.prompt}</p>
+                  </button>
                 </li>
               ))}
             </ul>

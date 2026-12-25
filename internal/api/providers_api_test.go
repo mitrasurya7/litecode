@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,5 +129,149 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 	}
 	if !fetchRes.OK || len(fetchRes.Models) != 2 || fetchRes.Models[0] != "gpt-4.1" {
 		t.Fatalf("unexpected sorted fetch-models result: %+v", fetchRes)
+	}
+}
+
+func TestProviderInstallMetadataAndValidation(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	srv := New(store, pty.NewManager(), nil)
+
+	// /api/accounts exposes install_cmd for claude, codex, opencode, and omp (not agy).
+	req := httptest.NewRequest(http.MethodGet, "/api/accounts", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/accounts, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var accRes struct {
+		Accounts []ProviderAccount `json:"accounts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &accRes); err != nil {
+		t.Fatalf("unmarshal accounts: %v", err)
+	}
+	byID := map[string]ProviderAccount{}
+	for _, a := range accRes.Accounts {
+		byID[a.ID] = a
+	}
+	for _, id := range []string{"claude", "codex", "opencode", "omp"} {
+		if byID[id].InstallCmd == "" {
+			t.Fatalf("expected install_cmd for %s, got empty", id)
+		}
+	}
+	if byID["agy"].InstallCmd != "" {
+		t.Fatalf("expected empty install_cmd for agy, got %q", byID["agy"].InstallCmd)
+	}
+
+	// /api/providers exposes dynamic launch metadata (kind, launch_cmd, mark) so UI doesn't hardcode CLI providers.
+	req = httptest.NewRequest(http.MethodGet, "/api/providers", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/providers, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var provRes struct {
+		Providers []ProviderInfo `json:"providers"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &provRes); err != nil {
+		t.Fatalf("unmarshal providers: %v", err)
+	}
+	provByID := map[string]ProviderInfo{}
+	for _, p := range provRes.Providers {
+		provByID[p.ID] = p
+	}
+	if provByID["codex"].Kind != "acp" || provByID["codex"].LaunchCmd != "codex app-server --stdio" || provByID["codex"].Mark != "Cx" {
+		t.Fatalf("unexpected codex provider info: %+v", provByID["codex"])
+	}
+	if provByID["claude"].Kind != "acp" || !strings.Contains(provByID["claude"].LaunchCmd, "stream-json") || provByID["claude"].Mark != "Cl" {
+		t.Fatalf("unexpected claude provider info: %+v", provByID["claude"])
+	}
+	if provByID["opencode"].Kind != "acp" || provByID["opencode"].LaunchCmd != "opencode acp" || provByID["opencode"].Mark != "Oc" {
+		t.Fatalf("unexpected opencode provider info: %+v", provByID["opencode"])
+	}
+	if provByID["omp"].Kind != "acp" || provByID["omp"].LaunchCmd != "omp --mode=acp" {
+		t.Fatalf("unexpected omp provider info: %+v", provByID["omp"])
+	}
+
+	// Unknown provider -> 404.
+	req = httptest.NewRequest(http.MethodPost, "/api/accounts/nonexistent/install", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown provider, got %d", rec.Code)
+	}
+
+	// Provider without built-in installer (agy) -> 400.
+	req = httptest.NewRequest(http.MethodPost, "/api/accounts/agy/install", nil)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for agy install, got %d", rec.Code)
+	}
+}
+
+func TestGHStatusEndpoint(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	srv := New(store, pty.NewManager(), nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/gh/status", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/gh/status, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		Installed     *bool `json:"installed"`
+		Authenticated *bool `json:"authenticated"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("unmarshal gh status: %v", err)
+	}
+	if res.Installed == nil || res.Authenticated == nil {
+		t.Fatalf("expected installed and authenticated booleans, got %s", rec.Body.String())
+	}
+}
+
+func TestReadCodexModelsCache(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "models_cache.json")
+	payload := `{
+		"models": [
+			{
+				"slug": "gpt-6-luna",
+				"display_name": "GPT-6-Luna",
+				"description": "Fast",
+				"visibility": "list",
+				"supported_reasoning_levels": [
+					{"effort": "low", "description": "Light"},
+					{"effort": "xhigh", "description": "Extra"}
+				]
+			},
+			{
+				"slug": "gpt-hidden",
+				"display_name": "Hidden",
+				"visibility": "hide"
+			}
+		]
+	}`
+	if err := os.WriteFile(p, []byte(payload), 0o600); err != nil {
+		t.Fatalf("write cache: %v", err)
+	}
+	got := readCodexModelsCache(p)
+	if len(got) != 2 {
+		t.Fatalf("expected 2 visible model variants, got %d: %+v", len(got), got)
+	}
+	if got[0].ID != "gpt-6-luna::low" || got[0].Name != "GPT-6-Luna (Low)" {
+		t.Fatalf("unexpected first option: %+v", got[0])
+	}
+	if got[1].ID != "gpt-6-luna::xhigh" || got[1].Name != "GPT-6-Luna (XHigh)" {
+		t.Fatalf("unexpected second option: %+v", got[1])
 	}
 }

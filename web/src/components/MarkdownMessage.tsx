@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { Check, Copy } from 'lucide-react';
 import { highlightLine } from '../lib/highlight';
 
 export interface MarkdownMessageProps {
@@ -169,13 +170,14 @@ function parseBlocks(raw: string): Block[] {
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
-    const fence = line.match(/^```(\w*)\s*$/);
+    // Fenced code block (supports indented fences inside lists)
+    const fence = line.match(/^(\s*)```([\w+-]*)\s*$/);
     if (fence) {
-      const lang = fence[1];
+      const indent = fence[1];
+      const lang = fence[2];
       let closeIdx = -1;
       for (let j = i + 1; j < lines.length; j++) {
-        if (/^```\s*$/.test(lines[j])) {
+        if (/^\s*```\s*$/.test(lines[j])) {
           closeIdx = j;
           break;
         }
@@ -186,7 +188,10 @@ function parseBlocks(raw: string): Block[] {
         continue;
       }
       const end = closeIdx === -1 ? lines.length : closeIdx;
-      const content = lines.slice(i + 1, end).join('\n');
+      const content = lines
+        .slice(i + 1, end)
+        .map((l) => (indent && l.startsWith(indent) ? l.slice(indent.length) : l))
+        .join('\n');
       i = closeIdx === -1 ? lines.length : closeIdx + 1;
       if (content.trim() !== '') {
         blocks.push({ kind: 'code', lang, content });
@@ -249,7 +254,7 @@ function parseBlocks(raw: string): Block[] {
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^```/.test(lines[i]) &&
+      !/^\s*```/.test(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i])
@@ -265,6 +270,58 @@ function parseBlocks(raw: string): Block[] {
   return blocks;
 }
 
+function CodeBlock({ lang, content }: { lang: string; content: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    const done = () => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(content).then(done).catch(() => {});
+      return;
+    }
+    const ta = document.createElement('textarea');
+    ta.value = content;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    done();
+  };
+
+  return (
+    <div className="overflow-hidden rounded-lg border border-border bg-card">
+      <div className="flex items-center justify-between border-b border-border px-3 py-1 font-mono text-[10px] text-muted-foreground">
+        <span>{lang || 'text'}</span>
+        <button
+          type="button"
+          onClick={handleCopy}
+          aria-label="Copy code"
+          title={copied ? 'Copied' : 'Copy'}
+          className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+          <span>{copied ? 'Copied' : 'Copy'}</span>
+        </button>
+      </div>
+      <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-foreground/90">
+        <code>
+          {content.split('\n').map((line, i, arr) => (
+            <span key={i}>
+              {highlightLine(line, (lang || '').toLowerCase())}
+              {i < arr.length - 1 ? '\n' : ''}
+            </span>
+          ))}
+        </code>
+      </pre>
+    </div>
+  );
+}
+
 export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessageProps) {
   const blocks = parseBlocks(text);
 
@@ -273,28 +330,7 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
       {blocks.map((b, idx) => {
         const k = `b-${idx}`;
         if (b.kind === 'code') {
-          return (
-            <div
-              key={k}
-              className="overflow-hidden rounded-lg border border-border bg-card"
-            >
-              {b.lang && (
-                <div className="border-b border-border px-3 py-1 font-mono text-[10px] text-muted-foreground">
-                  {b.lang}
-                </div>
-              )}
-              <pre className="overflow-x-auto p-3 font-mono text-[12px] leading-5 text-foreground/90">
-                <code>
-                  {b.content.split('\n').map((line, i, arr) => (
-                    <span key={i}>
-                      {highlightLine(line, (b.lang || '').toLowerCase())}
-                      {i < arr.length - 1 ? '\n' : ''}
-                    </span>
-                  ))}
-                </code>
-              </pre>
-            </div>
-          );
+          return <CodeBlock key={k} lang={b.lang} content={b.content} />;
         }
         if (b.kind === 'heading') {
           const cls =

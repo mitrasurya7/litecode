@@ -321,6 +321,9 @@ func TestBuildAgentCommandQuoting(t *testing.T) {
 	if gotClaude := buildAgentCommand("claude", "fix it's test"); gotClaude != "claude 'fix it'\"'\"'s test'" {
 		t.Fatalf("expected claude command with quoted prompt, got %q", gotClaude)
 	}
+	if gotOpenCode := buildAgentCommand("opencode", "fix bug"); gotOpenCode != "opencode --prompt 'fix bug'" {
+		t.Fatalf("expected opencode command with --prompt flag, got %q", gotOpenCode)
+	}
 	if p, ok := findProviderByCommand("/usr/local/bin/codex --model o3"); !ok || p.id != "codex" {
 		t.Fatalf("expected codex provider match, got %+v ok=%v", p, ok)
 	}
