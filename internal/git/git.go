@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -43,6 +44,36 @@ func ValidateRepo(ctx context.Context, repoPath string) error {
 		return fmt.Errorf("path is not inside a git work tree: %s", repoPath)
 	}
 	return nil
+}
+
+// DiscoverSubRepos scans direct child directories (depth 1) of rootPath and returns
+// sorted names of subdirectories that are Git repositories.
+func DiscoverSubRepos(ctx context.Context, rootPath string) []string {
+	entries, err := os.ReadDir(rootPath)
+	if err != nil {
+		return nil
+	}
+	var repos []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor" {
+			continue
+		}
+		// Skip symlinks and non-directories to avoid cycles.
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		subPath := filepath.Join(rootPath, name)
+		// Fast path: require .git entry inside the child folder before invoking git.
+		if _, err := os.Stat(filepath.Join(subPath, ".git")); err != nil {
+			continue
+		}
+		if ValidateRepo(ctx, subPath) == nil {
+			repos = append(repos, name)
+		}
+	}
+	sort.Strings(repos)
+	return repos
 }
 
 // WorktreeAdd creates a new git worktree on a new branch from HEAD.

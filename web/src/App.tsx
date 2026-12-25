@@ -180,6 +180,7 @@ export function App() {
     };
   }, []);
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [selectedSubpath, setSelectedSubpath] = useState<string>('');
   const selectedSessionIdRef = useRef<string | null>(null);
   selectedSessionIdRef.current = selectedSessionId;
   const [activeTab, setActiveTab] = useState<ActiveTab>('main');
@@ -426,9 +427,11 @@ export function App() {
     modeId?: string,
     permissionMode?: import('./types/api').PermissionMode,
     useWorktree?: boolean,
+    repoSubpath?: string,
   ) {
     const sess = await api.createSession({
       workspace_id: workspaceId,
+      repo_subpath: repoSubpath,
       title: '',
       agent_command: agentCommand,
       prompt: prompt || undefined,
@@ -641,8 +644,9 @@ export function App() {
             setDrawerShellId(null);
             setActiveTab('main');
           }}
-          onNewThread={(workspaceId) => {
+          onNewThread={(workspaceId, repoSubpath) => {
             if (workspaceId) setSelectedWorkspaceId(workspaceId);
+            setSelectedSubpath(repoSubpath ?? '');
             setSelectedSessionId(null);
             setSelectedFilePath(null);
             setDrawerOpen(false);
@@ -702,9 +706,10 @@ export function App() {
               <Badge variant="outline" className="hidden sm:inline-flex">
                 <Folder />
                 {selectedWorkspace.name}
+                {selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}
               </Badge>
             )}
-            {selectedSession && selectedWorkspace?.is_git_repo !== false && (
+            {selectedSession && (selectedWorkspace?.is_git_repo !== false || Boolean(selectedSession.repo_subpath)) && (
               <Badge variant="outline" className="hidden font-mono md:inline-flex">
                 <GitBranch />
                 {selectedSession.branch_name}
@@ -919,8 +924,14 @@ export function App() {
                     void loadSkills();
                   }}
                   workspacePath={selectedWorkspace?.repo_path}
+                  subRepos={selectedWorkspace?.sub_repos}
                   defaultPermissionMode={prefs.defaultPermissionMode}
                   onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
+                  onSpawnProposedSubagents={async (requests) => {
+                    for (let i = 0; i < requests.length; i++) {
+                      await handleSpawnSubagent(selectedSession.id, requests[i], i === 0 && requests.length === 1);
+                    }
+                  }}
                   onOpenFile={(path) => {
                     setBrowserOpen(false);
                     setBrowserExpanded(false);
@@ -1007,6 +1018,7 @@ export function App() {
               <NewThreadComposer
                 workspaces={workspaces}
                 selectedWorkspace={selectedWorkspace}
+                selectedSubpath={selectedSubpath}
                 acpModels={acpModels}
                 codexModels={codexModels}
                 acpModes={acpModes}
@@ -1021,6 +1033,7 @@ export function App() {
                 defaultPermissionMode={prefs.defaultPermissionMode}
                 onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
                 onSelectWorkspace={setSelectedWorkspaceId}
+                onSelectSubpath={setSelectedSubpath}
                 onLaunch={handleLaunchThread}
                 onOpenAddRepo={handleOpenAddRepo}
               />
@@ -1165,7 +1178,11 @@ export function App() {
       {subagentParent && (
         <SubagentModal
           parentSession={subagentParent}
-          isGitRepo={workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false}
+          isGitRepo={
+            Boolean(subagentParent.repo_subpath) ||
+            workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false
+          }
+          subRepos={workspaces.find((w) => w.id === subagentParent.workspace_id)?.sub_repos}
           acpModels={acpModels}
           codexModels={codexModels}
           acpModes={acpModes}

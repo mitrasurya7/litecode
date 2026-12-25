@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"os"
@@ -428,6 +429,9 @@ func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range list {
 		list[i].IsGitRepo = git.ValidateRepo(r.Context(), list[i].RepoPath) == nil
+		if !list[i].IsGitRepo {
+			list[i].SubRepos = git.DiscoverSubRepos(r.Context(), list[i].RepoPath)
+		}
 	}
 	writeJSON(w, http.StatusOK, list)
 }
@@ -494,6 +498,9 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.IsGitRepo = isGit
+	if !isGit {
+		ws.SubRepos = git.DiscoverSubRepos(r.Context(), absPath)
+	}
 	writeJSON(w, http.StatusCreated, ws)
 }
 
@@ -518,8 +525,9 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		_ = s.ptyMgr.Stop(sess.ID)
 		_ = s.ptyMgr.Stop("shell-" + sess.ID)
 		_ = s.acpMgr.Stop(sess.ID)
-		if isIsolatedWorktree(ws.RepoPath, sess.WorktreePath) {
-			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName)
+		originRepo := sessionOriginRepo(ws.RepoPath, sess)
+		if isIsolatedWorktree(originRepo, sess.WorktreePath) {
+			_ = git.WorktreeRemove(r.Context(), originRepo, sess.WorktreePath, sess.BranchName)
 		}
 	}
 
@@ -568,8 +576,9 @@ func (s *Server) resolveSessionBranches(ctx context.Context, sessions []db.Sessi
 			sess.PendingApprovalCount = ap.Count
 		}
 		repoPath := repoByWS[sess.WorkspaceID]
+		originRepo := sessionOriginRepo(repoPath, *sess)
 		needsLive := sess.BranchName == "" || sess.BranchName == "local" ||
-			(repoPath != "" && !isIsolatedWorktree(repoPath, sess.WorktreePath))
+			(repoPath != "" && !isIsolatedWorktree(originRepo, sess.WorktreePath))
 		if !needsLive {
 			continue
 		}
@@ -603,6 +612,7 @@ type createSessionRequest struct {
 	WorkspaceID     string `json:"workspace_id"`
 	ParentSessionID string `json:"parent_session_id,omitempty"`
 	Role            string `json:"role,omitempty"`
+	RepoSubpath     string `json:"repo_subpath,omitempty"`
 	Title           string `json:"title"`
 	AgentCommand    string `json:"agent_command"`
 	Prompt          string `json:"prompt"`
@@ -614,6 +624,63 @@ type createSessionRequest struct {
 
 func isIsolatedWorktree(repoPath, worktreePath string) bool {
 	return filepath.Clean(worktreePath) != filepath.Clean(repoPath)
+}
+
+func resolveRepoSubpath(wsPath, subpath string) (string, string, error) {
+	sub := strings.TrimSpace(subpath)
+	if sub == "" {
+		return wsPath, "", nil
+	}
+	if strings.ContainsAny(sub, `/\`) || sub == "." || sub == ".." || strings.HasPrefix(sub, ".") {
+		return "", "", fmt.Errorf("invalid repo_subpath: %q", subpath)
+	}
+	target := filepath.Join(wsPath, sub)
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		return "", "", fmt.Errorf("repo_subpath directory not found: %q", sub)
+	}
+	return target, sub, nil
+}
+
+func sessionOriginRepo(wsPath string, sess db.Session) string {
+	if wsPath != "" && sess.RepoSubpath != "" {
+		return filepath.Join(wsPath, sess.RepoSubpath)
+	}
+	return wsPath
+}
+
+func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
+	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
+		return ""
+	}
+	subRepos := git.DiscoverSubRepos(ctx, ws.RepoPath)
+	if len(subRepos) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	if repoSubpath != "" {
+		var siblings []string
+		for _, r := range subRepos {
+			if r != repoSubpath {
+				siblings = append(siblings, fmt.Sprintf("%s (%s)", r, filepath.Join(ws.RepoPath, r)))
+			}
+		}
+		fmt.Fprintf(&b, "Workspace context: You are working in sub-repository %q (working directory: %s) inside parent project %q (%s).",
+			repoSubpath, worktreePath, ws.Name, ws.RepoPath)
+		if len(siblings) > 0 {
+			fmt.Fprintf(&b, "\nSibling repositories available for read-only reference: %s.", strings.Join(siblings, ", "))
+			b.WriteString("\nOnly edit files inside your current working directory. If changes are also needed in sibling repositories, explain your plan and propose isolated worktree sub-agents using a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
+		}
+	} else {
+		var list []string
+		for _, r := range subRepos {
+			list = append(list, fmt.Sprintf("%s (%s)", r, filepath.Join(ws.RepoPath, r)))
+		}
+		fmt.Fprintf(&b, "Workspace context: %q (%s) is a multi-repo parent folder containing Git repositories: %s.",
+			ws.Name, ws.RepoPath, strings.Join(list, ", "))
+		b.WriteString("\nWhen asked to implement changes across one or more repositories, inspect the relevant code, explain your plan, and ask the user for approval by emitting a fenced ```litecode-spawn block so LiteCode can spawn isolated git worktree threads per repository:\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
+	}
+	return b.String()
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
@@ -677,11 +744,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	launchCmd := buildAgentCommand(req.AgentCommand, req.Prompt)
 
+	originRepo, repoSubpath, err := resolveRepoSubpath(ws.RepoPath, req.RepoSubpath)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	id := newID()
 	useWorktree := req.UseWorktree != nil && *req.UseWorktree
-	worktreePath := ws.RepoPath
+	worktreePath := originRepo
 	branchName := ""
-	if parentSess != nil && !useWorktree {
+	if parentSess != nil && !useWorktree && parentSess.RepoSubpath == repoSubpath {
 		worktreePath = parentSess.WorktreePath
 		branchName = parentSess.BranchName
 	}
@@ -693,7 +766,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if useWorktree {
-		if err := git.ValidateRepo(r.Context(), ws.RepoPath); err != nil {
+		if err := git.ValidateRepo(r.Context(), originRepo); err != nil {
 			writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
 			return
 		}
@@ -701,14 +774,15 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		baseRef := ""
 		if parentSess != nil {
 			branchName = "litecode/sub-" + id
-			if isIsolatedWorktree(ws.RepoPath, parentSess.WorktreePath) &&
+			if parentSess.RepoSubpath == repoSubpath &&
+				isIsolatedWorktree(originRepo, parentSess.WorktreePath) &&
 				parentSess.BranchName != "" &&
 				parentSess.BranchName != "local" {
 				baseRef = parentSess.BranchName
 			}
 		}
 		worktreePath = filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
-		if err := git.WorktreeAddFrom(r.Context(), ws.RepoPath, worktreePath, branchName, baseRef); err != nil {
+		if err := git.WorktreeAddFrom(r.Context(), originRepo, worktreePath, branchName, baseRef); err != nil {
 			writeError(w, http.StatusInternalServerError, "create worktree: "+err.Error())
 			return
 		}
@@ -716,7 +790,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	cleanupWorktree := func() {
 		if useWorktree {
-			_ = git.WorktreeRemove(r.Context(), ws.RepoPath, worktreePath, branchName)
+			_ = git.WorktreeRemove(r.Context(), originRepo, worktreePath, branchName)
 		}
 	}
 
@@ -725,6 +799,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		WorkspaceID:     ws.ID,
 		ParentSessionID: req.ParentSessionID,
 		Role:            req.Role,
+		RepoSubpath:     repoSubpath,
 		Title:           title,
 		BranchName:      branchName,
 		WorktreePath:    worktreePath,
@@ -744,6 +819,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Prompt != "" {
 		skillPrefix, skillFingerprints = s.buildSkillContextPrefix(r.Context(), worktreePath, req.Prompt, nil, true)
 	}
+	wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+	contextPrefix := combineContextPrefixes(wsPrefix, skillPrefix)
 
 	if pty.IsACPCommand(req.AgentCommand) {
 		opts := pty.ACPStartOptions{
@@ -751,7 +828,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			InitialModel:             req.ModelID,
 			InitialMode:              req.ModeID,
 			PermissionMode:           req.PermissionMode,
-			ContextPrefix:            skillPrefix,
+			ContextPrefix:            contextPrefix,
 			InitialSkillFingerprints: skillFingerprints,
 		}
 		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, req.AgentCommand, opts, onExit); err != nil {
@@ -761,8 +838,8 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		if skillPrefix != "" && req.Prompt != "" {
-			launchCmd = buildAgentCommand(req.AgentCommand, skillPrefix+req.Prompt)
+		if contextPrefix != "" && req.Prompt != "" {
+			launchCmd = buildAgentCommand(req.AgentCommand, contextPrefix+req.Prompt)
 		}
 		var startErr error
 		if p, ok := findProviderByCommand(req.AgentCommand); ok && p.id != "omp" {
@@ -1259,16 +1336,18 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !s.ownsWorktree(r.Context(), ws.RepoPath, sess, nil) {
+	originRepo := sessionOriginRepo(ws.RepoPath, sess)
+	if !s.ownsWorktree(r.Context(), originRepo, sess, nil) {
 		writeError(w, http.StatusBadRequest, "session is running directly in the main or shared repository")
 		return
 	}
 
-	targetPath := ws.RepoPath
+	targetPath := originRepo
 	mergedInto := "main"
 	if sess.ParentSessionID != "" && strings.ToLower(strings.TrimSpace(req.Target)) != "main" {
 		if parent, err := s.store.GetSession(r.Context(), sess.ParentSessionID); err == nil {
-			if isIsolatedWorktree(ws.RepoPath, parent.WorktreePath) &&
+			if parent.RepoSubpath == sess.RepoSubpath &&
+				isIsolatedWorktree(originRepo, parent.WorktreePath) &&
 				filepath.Clean(parent.WorktreePath) != filepath.Clean(sess.WorktreePath) {
 				targetPath = parent.WorktreePath
 				mergedInto = parent.BranchName
@@ -1302,11 +1381,12 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 			_ = s.ptyMgr.Stop(d.ID)
 			_ = s.ptyMgr.Stop("shell-" + d.ID)
 			_ = s.acpMgr.Stop(d.ID)
-			if s.ownsWorktree(r.Context(), ws.RepoPath, d, deletingIDs) {
-				_ = git.WorktreeRemove(r.Context(), ws.RepoPath, d.WorktreePath, d.BranchName)
+			dOrigin := sessionOriginRepo(ws.RepoPath, d)
+			if s.ownsWorktree(r.Context(), dOrigin, d, deletingIDs) {
+				_ = git.WorktreeRemove(r.Context(), dOrigin, d.WorktreePath, d.BranchName)
 			}
 		}
-		if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
+		if err := git.WorktreeRemove(r.Context(), originRepo, sess.WorktreePath, sess.BranchName); err != nil {
 			writeError(w, http.StatusInternalServerError, "merged, but cleanup failed: "+err.Error())
 			return
 		}
@@ -1353,8 +1433,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		_ = s.ptyMgr.Stop(d.ID)
 		_ = s.ptyMgr.Stop("shell-" + d.ID)
 		_ = s.acpMgr.Stop(d.ID)
-		if s.ownsWorktree(r.Context(), ws.RepoPath, d, deletingIDs) {
-			if err := git.WorktreeRemove(r.Context(), ws.RepoPath, d.WorktreePath, d.BranchName); err != nil {
+		dOrigin := sessionOriginRepo(ws.RepoPath, d)
+		if s.ownsWorktree(r.Context(), dOrigin, d, deletingIDs) {
+			if err := git.WorktreeRemove(r.Context(), dOrigin, d.WorktreePath, d.BranchName); err != nil {
 				writeError(w, http.StatusInternalServerError, "cleanup sub-agent worktree: "+err.Error())
 				return
 			}
@@ -1364,8 +1445,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	_ = s.ptyMgr.Stop(sess.ID)
 	_ = s.ptyMgr.Stop("shell-" + sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
-	if s.ownsWorktree(r.Context(), ws.RepoPath, sess, deletingIDs) {
-		if err := git.WorktreeRemove(r.Context(), ws.RepoPath, sess.WorktreePath, sess.BranchName); err != nil {
+	originRepo := sessionOriginRepo(ws.RepoPath, sess)
+	if s.ownsWorktree(r.Context(), originRepo, sess, deletingIDs) {
+		if err := git.WorktreeRemove(r.Context(), originRepo, sess.WorktreePath, sess.BranchName); err != nil {
 			writeError(w, http.StatusInternalServerError, "cleanup worktree: "+err.Error())
 			return
 		}

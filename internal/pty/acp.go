@@ -87,6 +87,7 @@ type ACPProcess struct {
 	pending   map[int64]chan rpcResponse
 
 	sessionID             string
+	pendingContextPrefix  string
 	usesConfigOptions     bool
 	codex                 bool
 	claude                bool
@@ -566,6 +567,11 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 			proc.initializing.Store(false)
 			return
 		}
+		if cp := strings.TrimSpace(opts.ContextPrefix); cp != "" {
+			proc.mu.Lock()
+			proc.pendingContextPrefix = cp
+			proc.mu.Unlock()
+		}
 		proc.initializing.Store(false)
 		proc.emit(ACPEvent{Type: "status", Status: "ready", Text: "Connected"})
 	}()
@@ -1035,7 +1041,18 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 	p.mu.Lock()
 	sid := p.sessionID
 	closed := p.closed
+	pendingPrefix := p.pendingContextPrefix
+	if pendingPrefix != "" {
+		p.pendingContextPrefix = ""
+	}
 	p.mu.Unlock()
+	if pendingPrefix != "" {
+		if strings.TrimSpace(contextPrefix) != "" {
+			contextPrefix = pendingPrefix + "\n\n" + contextPrefix
+		} else {
+			contextPrefix = pendingPrefix + "\n\n"
+		}
+	}
 	if closed {
 		return os.ErrClosed
 	}
