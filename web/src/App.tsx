@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type PointerEvent } from 'react';
 import {
   ArrowUpLeft,
   Brain,
@@ -65,6 +65,127 @@ import {
 } from './types/api';
 
 type ActiveTab = 'main' | 'diff' | 'file';
+
+const DEFAULT_SPLIT_PCT = 54;
+const SPLIT_STORAGE_KEY = 'litecode:split-pane-pct';
+const MIN_SPLIT_PCT = 25;
+const MAX_SPLIT_PCT = 80;
+const MIN_PANE_PX = 260;
+
+function loadSplitPct(): number {
+  try {
+    const raw = Number(localStorage.getItem(SPLIT_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_SPLIT_PCT && raw <= MAX_SPLIT_PCT) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_SPLIT_PCT;
+}
+
+function saveSplitPct(pct: number): void {
+  try {
+    localStorage.setItem(SPLIT_STORAGE_KEY, String(Math.round(pct * 10) / 10));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function SplitResizeHandle({
+  value,
+  onChange,
+  onCommit,
+}: {
+  value: number;
+  onChange: (pct: number) => void;
+  onCommit: (pct: number) => void;
+}) {
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => cleanupRef.current?.(), []);
+
+  const startDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const container = e.currentTarget.parentElement;
+    if (!container) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    let lastPct = value;
+    let active = true;
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const rawPx = rect.right - ev.clientX;
+      const minPx = Math.min(MIN_PANE_PX, rect.width * 0.25);
+      const maxPx = Math.max(minPx, rect.width - minPx);
+      const clampedPx = Math.min(maxPx, Math.max(minPx, rawPx));
+      lastPct = Math.min(MAX_SPLIT_PCT, Math.max(MIN_SPLIT_PCT, (clampedPx / rect.width) * 100));
+      onChange(lastPct);
+    };
+
+    const cleanup = () => {
+      if (!active) return;
+      active = false;
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      cleanupRef.current = null;
+    };
+
+    const onUp = (ev: globalThis.PointerEvent) => {
+      try {
+        el.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore if already released
+      }
+      cleanup();
+      onCommit(lastPct);
+    };
+
+    cleanupRef.current = cleanup;
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  };
+
+  const step = (next: number) => {
+    const clamped = Math.min(MAX_SPLIT_PCT, Math.max(MIN_SPLIT_PCT, next));
+    onChange(clamped);
+    onCommit(clamped);
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize side panel"
+      aria-valuemin={MIN_SPLIT_PCT}
+      aria-valuemax={MAX_SPLIT_PCT}
+      aria-valuenow={Math.round(value)}
+      tabIndex={0}
+      title="Drag to resize (double-click to reset)"
+      onPointerDown={startDrag}
+      onDoubleClick={() => step(DEFAULT_SPLIT_PCT)}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          step(value + 2);
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          step(value - 2);
+        }
+      }}
+      className="relative w-px shrink-0 cursor-col-resize bg-border transition-colors before:absolute before:inset-y-0 before:-left-1.5 before:-right-1.5 before:z-20 before:content-[''] hover:bg-primary/60 active:bg-primary focus-visible:bg-primary focus-visible:outline-none"
+    />
+  );
+}
 
 function isAcpSession(session: Session): boolean {
   return /\bacp\b|\bapp-server\b|\bstream-json\b/.test(session.agent_command);
@@ -202,6 +323,7 @@ export function App() {
   const [fileExpanded, setFileExpanded] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserExpanded, setBrowserExpanded] = useState(false);
+  const [splitPct, setSplitPct] = useState<number>(loadSplitPct);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1194,45 +1316,65 @@ export function App() {
             </div>
 
             {selectedFilePath && (
-              <div
-                className={cn(
-                  'flex min-h-0 min-w-0 flex-col border-l border-border',
-                  fileExpanded ? 'flex-1 border-l-0' : 'w-[54%] max-w-[920px] min-w-[380px] shrink-0',
+              <>
+                {!fileExpanded && (
+                  <SplitResizeHandle
+                    value={splitPct}
+                    onChange={setSplitPct}
+                    onCommit={saveSplitPct}
+                  />
                 )}
-              >
-                <FileViewer
-                  session={selectedSession}
-                  workspaceName={selectedWorkspace?.name}
-                  path={selectedFilePath}
-                  editable={prefs.allowFileEditing}
-                  expanded={fileExpanded}
-                  onToggleExpand={() => setFileExpanded((v) => !v)}
-                  onSelectPath={setSelectedFilePath}
-                  onError={setError}
-                  onClose={() => {
-                    setSelectedFilePath(null);
-                    setFileExpanded(false);
-                  }}
-                />
-              </div>
+                <div
+                  style={fileExpanded ? undefined : { width: `${splitPct}%` }}
+                  className={cn(
+                    'flex min-h-0 min-w-0 flex-col',
+                    fileExpanded ? 'flex-1' : 'min-w-[260px] shrink-0',
+                  )}
+                >
+                  <FileViewer
+                    session={selectedSession}
+                    workspaceName={selectedWorkspace?.name}
+                    path={selectedFilePath}
+                    editable={prefs.allowFileEditing}
+                    expanded={fileExpanded}
+                    onToggleExpand={() => setFileExpanded((v) => !v)}
+                    onSelectPath={setSelectedFilePath}
+                    onError={setError}
+                    onClose={() => {
+                      setSelectedFilePath(null);
+                      setFileExpanded(false);
+                    }}
+                  />
+                </div>
+              </>
             )}
 
             {browserOpen && !selectedFilePath && (
-              <div
-                className={cn(
-                  'flex min-h-0 min-w-0 flex-col border-l border-border',
-                  browserExpanded ? 'flex-1 border-l-0' : 'w-[54%] max-w-[920px] min-w-[380px] shrink-0',
+              <>
+                {!browserExpanded && (
+                  <SplitResizeHandle
+                    value={splitPct}
+                    onChange={setSplitPct}
+                    onCommit={saveSplitPct}
+                  />
                 )}
-              >
-                <BrowserPanel
-                  expanded={browserExpanded}
-                  onToggleExpand={() => setBrowserExpanded((v) => !v)}
-                  onClose={() => {
-                    setBrowserOpen(false);
-                    setBrowserExpanded(false);
-                  }}
-                />
-              </div>
+                <div
+                  style={browserExpanded ? undefined : { width: `${splitPct}%` }}
+                  className={cn(
+                    'flex min-h-0 min-w-0 flex-col',
+                    browserExpanded ? 'flex-1' : 'min-w-[260px] shrink-0',
+                  )}
+                >
+                  <BrowserPanel
+                    expanded={browserExpanded}
+                    onToggleExpand={() => setBrowserExpanded((v) => !v)}
+                    onClose={() => {
+                      setBrowserOpen(false);
+                      setBrowserExpanded(false);
+                    }}
+                  />
+                </div>
+              </>
             )}
           </div>
         ) : (
@@ -1274,21 +1416,31 @@ export function App() {
             </div>
 
             {browserOpen && (
-              <div
-                className={cn(
-                  'flex min-h-0 min-w-0 flex-col border-l border-border',
-                  browserExpanded ? 'flex-1 border-l-0' : 'w-[54%] max-w-[920px] min-w-[380px] shrink-0',
+              <>
+                {!browserExpanded && (
+                  <SplitResizeHandle
+                    value={splitPct}
+                    onChange={setSplitPct}
+                    onCommit={saveSplitPct}
+                  />
                 )}
-              >
-                <BrowserPanel
-                  expanded={browserExpanded}
-                  onToggleExpand={() => setBrowserExpanded((v) => !v)}
-                  onClose={() => {
-                    setBrowserOpen(false);
-                    setBrowserExpanded(false);
-                  }}
-                />
-              </div>
+                <div
+                  style={browserExpanded ? undefined : { width: `${splitPct}%` }}
+                  className={cn(
+                    'flex min-h-0 min-w-0 flex-col',
+                    browserExpanded ? 'flex-1' : 'min-w-[260px] shrink-0',
+                  )}
+                >
+                  <BrowserPanel
+                    expanded={browserExpanded}
+                    onToggleExpand={() => setBrowserExpanded((v) => !v)}
+                    onClose={() => {
+                      setBrowserOpen(false);
+                      setBrowserExpanded(false);
+                    }}
+                  />
+                </div>
+              </>
             )}
           </div>
         )}

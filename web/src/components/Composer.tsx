@@ -638,7 +638,7 @@ export function Composer({
           placeholder={placeholder}
           className="block max-h-60 min-h-12 w-full resize-none bg-transparent px-3.5 pt-3 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
         />
-        <div className="flex items-center gap-1 px-2 pb-2 pt-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1 px-2 pb-2 pt-1">
           <input
             ref={fileInputRef}
             type="file"
@@ -713,7 +713,7 @@ export function Composer({
             </Button>
           )}
 
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-1">
             {isBtwDraft && (
               <span className="hidden rounded-md border border-info/35 bg-info/10 px-1.5 py-0.5 font-mono text-[10px] font-medium text-info sm:inline-flex">
                 /btw sidechat
