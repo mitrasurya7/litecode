@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUpLeft,
+  Brain,
   CheckCircle2,
   CircleAlert,
   ExternalLink,
@@ -45,19 +46,21 @@ import { SkillsModal } from './features/SkillsModal';
 import { SubagentModal } from './features/SubagentModal';
 import { TerminalPanel } from './features/TerminalPanel';
 import { ThreadSidebar } from './features/ThreadSidebar';
-import type {
-  ACPOption,
-  ACPStatus,
-  CreateSubagentRequest,
-  IDEInfo,
-  ProviderInfo,
-  Session,
-  SessionShell,
-  SessionStatus,
-  ShellInfo,
-  Skill,
-  SkillTemplate,
-  Workspace,
+import {
+  isResearchWorkspace,
+  RESEARCH_WORKSPACE_ID,
+  type ACPOption,
+  type ACPStatus,
+  type CreateSubagentRequest,
+  type IDEInfo,
+  type ProviderInfo,
+  type Session,
+  type SessionShell,
+  type SessionStatus,
+  type ShellInfo,
+  type Skill,
+  type SkillTemplate,
+  type Workspace,
 } from './types/api';
 
 type ActiveTab = 'main' | 'diff' | 'file';
@@ -248,9 +251,11 @@ export function App() {
     try {
       const list = await api.listWorkspaces();
       setWorkspaces(list);
-      setSelectedWorkspaceId((prev) =>
-        prev && list.some((w) => w.id === prev) ? prev : (list[0]?.id ?? null),
-      );
+      setSelectedWorkspaceId((prev) => {
+        if (prev === RESEARCH_WORKSPACE_ID) return prev;
+        if (prev && list.some((w) => w.id === prev)) return prev;
+        return list[0]?.id ?? RESEARCH_WORKSPACE_ID;
+      });
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load repositories');
@@ -406,6 +411,13 @@ export function App() {
     : [];
   const activeWorkspaceId = selectedSession?.workspace_id ?? selectedWorkspaceId;
   const selectedWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
+  const isResearchSession = isResearchWorkspace(selectedSession?.workspace_id);
+  const isResearchMode = selectedSession ? isResearchSession : isResearchWorkspace(selectedWorkspaceId);
+  const isSelectedSessionGit = Boolean(
+    selectedSession &&
+      !isResearchSession &&
+      (selectedWorkspace?.is_git_repo !== false || Boolean(selectedSession.repo_subpath)),
+  );
 
   const loadSkills = useCallback(async () => {
     setSkillsLoading(true);
@@ -442,7 +454,7 @@ export function App() {
     await api.deleteWorkspace(id);
     setWorkspaces((prev) => {
       const next = prev.filter((w) => w.id !== id);
-      if (selectedWorkspaceId === id) setSelectedWorkspaceId(next[0]?.id ?? null);
+      if (selectedWorkspaceId === id) setSelectedWorkspaceId(next[0]?.id ?? RESEARCH_WORKSPACE_ID);
       return next;
     });
     setSessions((prev) => prev.filter((s) => s.workspace_id !== id));
@@ -845,16 +857,27 @@ export function App() {
               </Badge>
             )}
             <h1 className="truncate text-[13px] font-medium">
-              {selectedSession ? selectedSession.title || selectedSession.branch_name : 'New thread'}
+              {selectedSession
+                ? selectedSession.title || selectedSession.branch_name
+                : isResearchMode
+                  ? 'New research'
+                  : 'New thread'}
             </h1>
-            {selectedWorkspace && (
+            {isResearchMode ? (
               <Badge variant="outline" className="hidden sm:inline-flex">
-                <Folder />
-                {selectedWorkspace.name}
-                {selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}
+                <Brain />
+                Research
               </Badge>
+            ) : (
+              selectedWorkspace && (
+                <Badge variant="outline" className="hidden sm:inline-flex">
+                  <Folder />
+                  {selectedWorkspace.name}
+                  {selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}
+                </Badge>
+              )
             )}
-            {selectedSession && (selectedWorkspace?.is_git_repo !== false || Boolean(selectedSession.repo_subpath)) && (
+            {isSelectedSessionGit && selectedSession && (
               <Badge variant="outline" className="hidden font-mono md:inline-flex">
                 <GitBranch />
                 {selectedSession.branch_name}
@@ -863,7 +886,7 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {(selectedSession || selectedWorkspace) && (
+            {!isResearchMode && (selectedSession || selectedWorkspace) && (
               <OpenInIDEMenu
                 path={selectedSession?.worktree_path ?? selectedWorkspace!.repo_path}
                 onError={setError}
@@ -903,7 +926,7 @@ export function App() {
                     </span>
                   )}
                 </Button>
-                {selectedWorkspace?.is_git_repo !== false && (
+                {!isResearchSession && selectedWorkspace?.is_git_repo !== false && (
                   <>
                     <Button
                       variant="outline"
@@ -931,7 +954,7 @@ export function App() {
                     <SquareTerminal className="size-4" />
                   </Button>
                 )}
-                {selectedWorkspace?.is_git_repo !== false && (
+                {!isResearchSession && selectedWorkspace?.is_git_repo !== false && (
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -1130,6 +1153,7 @@ export function App() {
                   session={selectedSession}
                   workspaceName={selectedWorkspace?.name}
                   path={selectedFilePath}
+                  editable={prefs.allowFileEditing}
                   expanded={fileExpanded}
                   onToggleExpand={() => setFileExpanded((v) => !v)}
                   onSelectPath={setSelectedFilePath}
@@ -1171,6 +1195,7 @@ export function App() {
               <NewThreadComposer
                 workspaces={workspaces}
                 selectedWorkspace={selectedWorkspace}
+                isResearch={isResearchMode}
                 selectedSubpath={selectedSubpath}
                 acpModels={acpModels}
                 codexModels={codexModels}
@@ -1355,6 +1380,7 @@ export function App() {
           sessions={sessions}
           workingSessionIds={workingSessionIds}
           selectedWorkspace={selectedWorkspace}
+          isResearch={isResearchMode}
           selectedSession={selectedSession}
           selectedFilePath={selectedFilePath}
           refreshTick={inspectorRefreshTick}
@@ -1436,8 +1462,9 @@ export function App() {
         <SubagentModal
           parentSession={subagentParent}
           isGitRepo={
-            Boolean(subagentParent.repo_subpath) ||
-            workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false
+            !isResearchWorkspace(subagentParent.workspace_id) &&
+            (Boolean(subagentParent.repo_subpath) ||
+              workspaces.find((w) => w.id === subagentParent.workspace_id)?.is_git_repo !== false)
           }
           subRepos={workspaces.find((w) => w.id === subagentParent.workspace_id)?.sub_repos}
           acpModels={acpModels}
@@ -1450,36 +1477,45 @@ export function App() {
           onSpawn={handleSpawnSubagent}
         />
       )}
-      {deleteTargetId && (
-        <Dialog
-          title="Delete thread?"
-          description={
-            sessions.some((s) => s.parent_session_id === deleteTargetId)
-              ? 'This permanently removes the thread, all of its sub-agents, and their isolated git worktrees and branches.'
-              : 'This permanently removes the thread, its isolated git worktree, and its branch.'
-          }
-          onClose={() => setDeleteTargetId(null)}
-          compact
-          className="max-w-[360px]"
-        >
-          <div className="flex justify-end gap-2 px-5 pt-3 pb-4">
-            <Button variant="ghost" size="sm" onClick={() => setDeleteTargetId(null)}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              className="bg-red-600 text-white shadow-xs hover:bg-red-500"
-              onClick={() => {
-                const id = deleteTargetId;
-                setDeleteTargetId(null);
-                void executeDeleteSession(id);
-              }}
-            >
-              Delete
-            </Button>
-          </div>
-        </Dialog>
-      )}
+      {deleteTargetId && (() => {
+        const target = sessions.find((s) => s.id === deleteTargetId);
+        const targetIsResearch = isResearchWorkspace(target?.workspace_id);
+        const hasChildren = sessions.some((s) => s.parent_session_id === deleteTargetId);
+        return (
+          <Dialog
+            title="Delete thread?"
+            description={
+              targetIsResearch
+                ? hasChildren
+                  ? 'This permanently removes the research thread, its sub-agents, and conversation history.'
+                  : 'This permanently removes the research thread and its conversation history.'
+                : hasChildren
+                  ? 'This permanently removes the thread, all of its sub-agents, and their isolated git worktrees and branches.'
+                  : 'This permanently removes the thread, its isolated git worktree, and its branch.'
+            }
+            onClose={() => setDeleteTargetId(null)}
+            compact
+            className="max-w-[360px]"
+          >
+            <div className="flex justify-end gap-2 px-5 pt-3 pb-4">
+              <Button variant="ghost" size="sm" onClick={() => setDeleteTargetId(null)}>
+                Cancel
+              </Button>
+              <Button
+                size="sm"
+                className="bg-red-600 text-white shadow-xs hover:bg-red-500"
+                onClick={() => {
+                  const id = deleteTargetId;
+                  setDeleteTargetId(null);
+                  void executeDeleteSession(id);
+                }}
+              >
+                Delete
+              </Button>
+            </div>
+          </Dialog>
+        );
+      })()}
       {prDialogOpen && selectedSession && (
         <Dialog
           title="Create Pull Request"

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Sparkles, Sun } from 'lucide-react';
+import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Plug, Sparkles, Sun, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
 import { buildLaunchModels, ProviderMark } from '../components/ModelPickerPopover';
@@ -10,7 +10,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, ProviderInfo, Skill } from '../types/api';
+import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, Skill } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -25,11 +25,12 @@ interface SettingsDialogProps {
   onOpenSkills: () => void;
 }
 
-type Section = 'general' | 'skills' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+type Section = 'general' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor className="size-3.5" /> },
   { id: 'skills', label: 'Skills', icon: <Sparkles className="size-3.5" /> },
+  { id: 'mcp', label: 'MCP Servers', icon: <Plug className="size-3.5" /> },
   { id: 'providers', label: 'Providers', icon: <Blocks className="size-3.5" /> },
   { id: 'worktrees', label: 'Worktrees', icon: <GitBranch className="size-3.5" /> },
   { id: 'keybindings', label: 'Keybindings', icon: <Keyboard className="size-3.5" /> },
@@ -150,6 +151,16 @@ export function SettingsDialog({
                   onChange={(v) => onUpdatePrefs({ confirmDelete: v })}
                 />
               </Field>
+              <Field
+                label="Allow file editing"
+                hint="Enable editing text files directly in the file viewer (disabled by default)."
+              >
+                <Toggle
+                  ariaLabel="Allow file editing"
+                  checked={prefs.allowFileEditing}
+                  onChange={(v) => onUpdatePrefs({ allowFileEditing: v })}
+                />
+              </Field>
               <Field label="Default model for new threads" hint="Pre-selected in the new thread composer.">
                 <Select
                   ariaLabel="Default model for new threads"
@@ -203,6 +214,8 @@ export function SettingsDialog({
               </Field>
             </>
           )}
+
+          {section === 'mcp' && <MCPServersSection />}
 
           {section === 'providers' && (
             <>
@@ -290,7 +303,7 @@ export function SettingsDialog({
               <div className="flex items-center gap-2.5">
                 <LiteCodeLogo className="size-7" />
                 <p className="font-medium">
-                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.0 · alpha</span>
+                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.3 · alpha</span>
                 </p>
               </div>
               <p className="text-muted-foreground">
@@ -343,6 +356,210 @@ function Field({ label, hint, children }: { label: ReactNode; hint?: ReactNode; 
         {hint && <div className="mt-0.5 truncate text-xs text-muted-foreground">{hint}</div>}
       </div>
       <div className="shrink-0">{children}</div>
+    </div>
+  );
+}
+
+function parseKeyValueLines(raw: string): MCPKeyValue[] {
+  return raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const idx = line.indexOf('=');
+      if (idx === -1) return { name: line, value: '' };
+      return { name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() };
+    })
+    .filter((kv) => kv.name.length > 0);
+}
+
+function MCPServersSection() {
+  const [servers, setServers] = useState<MCPServer[]>([]);
+  const [name, setName] = useState('');
+  const [transport, setTransport] = useState<MCPTransport>('stdio');
+  const [command, setCommand] = useState('');
+  const [args, setArgs] = useState('');
+  const [url, setUrl] = useState('');
+  const [kvText, setKvText] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listMCPServers()
+      .then((res) => {
+        if (!cancelled) setServers(res.servers ?? []);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleAdd = async () => {
+    setError('');
+    setSaving(true);
+    try {
+      const kvs = parseKeyValueLines(kvText);
+      const created = await api.createMCPServer(
+        transport === 'stdio'
+          ? {
+              name: name.trim(),
+              transport,
+              command: command.trim(),
+              args: args.trim() ? args.trim().split(/\s+/) : [],
+              env: kvs,
+            }
+          : {
+              name: name.trim(),
+              transport,
+              url: url.trim(),
+              headers: kvs,
+            },
+      );
+      setServers((prev) => [created, ...prev]);
+      setName('');
+      setCommand('');
+      setArgs('');
+      setUrl('');
+      setKvText('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to add MCP server');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggle = async (s: MCPServer, enabled: boolean) => {
+    try {
+      const updated = await api.toggleMCPServer(s.id, enabled);
+      setServers((prev) => prev.map((item) => (item.id === s.id ? updated : item)));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to toggle MCP server');
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    try {
+      await api.deleteMCPServer(id);
+      setServers((prev) => prev.filter((item) => item.id !== id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to delete MCP server');
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-muted-foreground">
+        Passed to ACP agent sessions via <code className="font-mono">session/new</code>. Changes apply to newly started
+        or resumed sessions. Secret values are stored in SQLite and never returned here.
+      </p>
+
+      <div className="space-y-2 rounded-md border border-border p-3">
+        <div className="grid grid-cols-2 gap-2">
+          <Input
+            placeholder="Name (e.g. github)"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="h-8 text-xs"
+          />
+          <Select
+            ariaLabel="MCP transport"
+            size="default"
+            value={transport}
+            onValueChange={(v) => setTransport(v as MCPTransport)}
+            options={[
+              { value: 'stdio', label: 'stdio' },
+              { value: 'http', label: 'http' },
+              { value: 'sse', label: 'sse' },
+            ]}
+          />
+        </div>
+        {transport === 'stdio' ? (
+          <div className="grid grid-cols-2 gap-2">
+            <Input
+              placeholder="Command (e.g. npx)"
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              className="h-8 font-mono text-xs"
+            />
+            <Input
+              placeholder="Args (e.g. -y @pkg/server)"
+              value={args}
+              onChange={(e) => setArgs(e.target.value)}
+              className="h-8 font-mono text-xs"
+            />
+          </div>
+        ) : (
+          <Input
+            placeholder="https://example.com/mcp"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            className="h-8 font-mono text-xs"
+          />
+        )}
+        <textarea
+          rows={2}
+          placeholder={
+            transport === 'stdio'
+              ? 'Env vars (optional, KEY=VALUE per line)'
+              : 'Headers (optional, Authorization=Bearer ... per line)'
+          }
+          value={kvText}
+          onChange={(e) => setKvText(e.target.value)}
+          className="w-full rounded-md border border-input bg-transparent px-2.5 py-1.5 font-mono text-xs outline-none placeholder:text-muted-foreground focus-visible:border-ring"
+        />
+        {error && <p className="text-xs text-destructive">{error}</p>}
+        <div className="flex justify-end">
+          <Button size="xs" disabled={saving || !name.trim()} onClick={() => void handleAdd()}>
+            {saving ? 'Adding...' : 'Add server'}
+          </Button>
+        </div>
+      </div>
+
+      <div>
+        {servers.length === 0 ? (
+          <p className="py-4 text-center text-xs text-muted-foreground">No MCP servers configured.</p>
+        ) : (
+          servers.map((s) => (
+            <Field
+              key={s.id}
+              label={
+                <span className="flex items-center gap-2">
+                  <span>{s.name}</span>
+                  <Badge variant="outline">{s.transport}</Badge>
+                </span>
+              }
+              hint={
+                <span className="font-mono">
+                  {s.transport === 'stdio'
+                    ? [s.command, ...(s.args ?? [])].filter(Boolean).join(' ')
+                    : s.url}
+                  {s.env_keys.length > 0 ? ` · env: ${s.env_keys.join(', ')}` : ''}
+                  {s.header_keys.length > 0 ? ` · headers: ${s.header_keys.join(', ')}` : ''}
+                </span>
+              }
+            >
+              <div className="flex items-center gap-2">
+                <Toggle
+                  ariaLabel={`Toggle ${s.name}`}
+                  checked={s.enabled}
+                  onChange={(v) => void handleToggle(s, v)}
+                />
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  aria-label={`Delete ${s.name}`}
+                  onClick={() => void handleDelete(s.id)}
+                >
+                  <Trash2 className="size-3.5 text-muted-foreground hover:text-destructive" />
+                </Button>
+              </div>
+            </Field>
+          ))
+        )}
+      </div>
     </div>
   );
 }

@@ -1,3 +1,9 @@
+export const RESEARCH_WORKSPACE_ID = '__research__';
+
+export function isResearchWorkspace(workspaceId?: string | null): boolean {
+  return workspaceId === RESEARCH_WORKSPACE_ID;
+}
+
 export type SessionStatus = 'running' | 'idle' | 'completed' | 'error';
 
 export type PermissionMode =
@@ -284,4 +290,35 @@ export interface ACPEvent {
   total_tokens?: number;
   context_used?: number;
   context_limit?: number;
+}
+
+export type MCPTransport = 'stdio' | 'http' | 'sse';
+
+export interface MCPKeyValue {
+  name: string;
+  value: string;
+}
+
+export interface MCPServer {
+  id: string;
+  name: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env_keys: string[];
+  header_keys: string[];
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface CreateMCPServerRequest {
+  name: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  env?: MCPKeyValue[];
+  url?: string;
+  headers?: MCPKeyValue[];
+  enabled?: boolean;
 }

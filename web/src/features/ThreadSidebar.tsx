@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Archive,
+  Brain,
   ChevronRight,
   Folder,
   FolderOpen,
@@ -22,7 +23,13 @@ import { AntigravityMark, ProviderMark } from '../components/ModelPickerPopover'
 import { Button } from '../components/ui/button';
 import { Kbd } from '../components/ui/input';
 import { cn, relativeTime } from '../lib/utils';
-import type { ACPStatus, Session, SessionStatus, Workspace } from '../types/api';
+import {
+  RESEARCH_WORKSPACE_ID,
+  type ACPStatus,
+  type Session,
+  type SessionStatus,
+  type Workspace,
+} from '../types/api';
 
 interface ThreadSidebarProps {
   workspaces: Workspace[];
@@ -103,12 +110,13 @@ export function ThreadSidebar({
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
-  const workspaceNames = useMemo(
-    () => new Map(workspaces.map((w) => [w.id, w.name])),
-    [workspaces],
-  );
+  const workspaceNames = useMemo(() => {
+    const m = new Map(workspaces.map((w) => [w.id, w.name]));
+    m.set(RESEARCH_WORKSPACE_ID, 'Research');
+    return m;
+  }, [workspaces]);
 
-  const { groups, pinnedThreads, archivedThreads, childrenByParent } = useMemo(() => {
+  const { groups, researchThreads, pinnedThreads, archivedThreads, childrenByParent } = useMemo(() => {
     const q = query.trim().toLowerCase();
     const match = (s: Session) =>
       !q ||
@@ -142,7 +150,16 @@ export function ThreadSidebar({
     const isTopLevel = (s: Session) =>
       !s.parent_session_id || !sessionById.has(s.parent_session_id);
 
+    const research = sessions.filter(
+      (s) =>
+        s.workspace_id === RESEARCH_WORKSPACE_ID &&
+        isTopLevel(s) &&
+        !archivedSet.has(s.id) &&
+        (subtreeMatches(s) || 'research'.includes(q) || 'reasoning'.includes(q)),
+    );
+
     const known = new Set(workspaces.map((w) => w.id));
+    known.add(RESEARCH_WORKSPACE_ID);
     const list: Group[] = workspaces.map((w) => ({
       id: w.id,
       name: w.name,
@@ -165,6 +182,7 @@ export function ThreadSidebar({
       groups: q
         ? list.filter((g) => g.threads.length > 0 || g.subRepos.some((r) => r.toLowerCase().includes(q)))
         : list,
+      researchThreads: research,
       pinnedThreads: pinned,
       archivedThreads: archived,
       childrenByParent: childMap,
@@ -246,6 +264,81 @@ export function ThreadSidebar({
             </ul>
           </div>
         )}
+
+        {(!query.trim() || researchThreads.length > 0) && (() => {
+          const researchOpen = !collapsed.has(RESEARCH_WORKSPACE_ID) || query.trim() !== '';
+          return (
+            <div className="mb-1.5">
+              <SectionLabel>
+                <button
+                  type="button"
+                  onClick={() => toggle(RESEARCH_WORKSPACE_ID)}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left hover:text-foreground"
+                >
+                  <span className="truncate">Research</span>
+                  {researchThreads.length > 0 && (
+                    <span className="text-[10px] text-muted-foreground/70">
+                      {researchThreads.length}
+                    </span>
+                  )}
+                </button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="New research thread"
+                  onClick={() => onNewThread(RESEARCH_WORKSPACE_ID)}
+                >
+                  <SquarePen className="size-3.5" />
+                </Button>
+              </SectionLabel>
+
+              <div
+                className={cn(
+                  'grid transition-[grid-template-rows,opacity] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                  researchOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0',
+                )}
+              >
+                <div className="ml-3 min-h-0 overflow-hidden border-l border-sidebar-border pl-1.5">
+                  {researchThreads.length === 0 ? (
+                    <button
+                      type="button"
+                      onClick={() => onNewThread(RESEARCH_WORKSPACE_ID)}
+                      className={cn(
+                        'flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors',
+                        selectedSessionId === null && selectedWorkspaceId === RESEARCH_WORKSPACE_ID
+                          ? 'bg-sidebar-accent text-foreground'
+                          : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
+                      )}
+                    >
+                      <Brain className="size-3.5 shrink-0 opacity-75" />
+                      <span className="truncate">Start a research chat…</span>
+                    </button>
+                  ) : (
+                    <ul className="space-y-px">
+                      {researchThreads.map((s) => (
+                        <ThreadTree
+                          key={s.id}
+                          session={s}
+                          workspaceName="Research"
+                          childrenByParent={childrenByParent}
+                          workingSessionIds={workingSessionIds}
+                          selectedSessionId={selectedSessionId}
+                          pinnedSet={pinnedSet}
+                          onTogglePin={onTogglePin}
+                          onToggleArchive={onToggleArchive}
+                          onSelectSession={onSelectSession}
+                          onSpawnSubagent={onSpawnSubagent}
+                          onDeleteSession={onDeleteSession}
+                          depth={0}
+                        />
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
         <SectionLabel>
           <span>Projects</span>

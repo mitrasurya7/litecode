@@ -2,14 +2,17 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -315,6 +318,108 @@ func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type updateSessionFileRequest struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+}
+
+func hasSkippedSegment(rel string) bool {
+	for _, seg := range strings.Split(rel, "/") {
+		if skippedNames[seg] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) handleUpdateSessionFile(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	var req updateSessionFileRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if req.Path == "" || req.Path == "." {
+		writeError(w, http.StatusBadRequest, "path is required")
+		return
+	}
+
+	absFile, cleanRel, err := resolveWorktreePath(root, req.Path)
+	if errors.Is(err, errInvalidPath) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cleanRel == "" || hasSkippedSegment(cleanRel) {
+		writeError(w, http.StatusBadRequest, "cannot edit this path")
+		return
+	}
+
+	info, err := os.Stat(absFile)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if info.IsDir() {
+		writeError(w, http.StatusBadRequest, "path is a directory")
+		return
+	}
+
+	data := []byte(req.Content)
+	if bytes.IndexByte(data, 0) >= 0 {
+		writeError(w, http.StatusBadRequest, "binary content is not supported")
+		return
+	}
+
+	// Write atomically in the same directory so a failed write cannot truncate the original file.
+	tmp, err := os.CreateTemp(filepath.Dir(absFile), ".litecode-edit-*")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := os.Rename(tmpPath, absFile); err != nil {
+		_ = os.Remove(tmpPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, sessionFileResponse{
+		Path:      cleanRel,
+		Size:      int64(len(data)),
+		Content:   req.Content,
+		Binary:    false,
+		Truncated: false,
+	})
+}
+
 func (s *Server) handleSessionFileRaw(w http.ResponseWriter, r *http.Request) {
 	root, ok := s.sessionWorktree(w, r)
 	if !ok {
@@ -398,6 +503,40 @@ func (s *Server) attachmentsDir() string {
 	return filepath.Join(base, "attachments")
 }
 
+func (s *Server) saveAttachment(data []byte, origName string) (map[string]any, int, string) {
+	if int64(len(data)) > maxRawImageBytes {
+		return nil, http.StatusRequestEntityTooLarge, "image exceeds size limit"
+	}
+	mimeType := http.DetectContentType(data)
+	ext, ok := allowedAttachmentExts[mimeType]
+	if !ok {
+		return nil, http.StatusUnsupportedMediaType, "only PNG, JPEG, GIF, and WebP images are supported"
+	}
+	dir := s.attachmentsDir()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, http.StatusInternalServerError, "create attachments dir: " + err.Error()
+	}
+	id := newID()
+	filename := id + ext
+	absPath := filepath.Join(dir, filename)
+	if err := os.WriteFile(absPath, data, 0o600); err != nil {
+		return nil, http.StatusInternalServerError, "save attachment: " + err.Error()
+	}
+	name := filepath.Base(origName)
+	if name == "." || name == "" {
+		name = filename
+	}
+	return map[string]any{
+		"id":        id,
+		"name":      name,
+		"filename":  filename,
+		"path":      absPath,
+		"size":      len(data),
+		"mime_type": mimeType,
+		"url":       "/api/attachments/" + filename,
+	}, http.StatusCreated, ""
+}
+
 func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
 	const maxUploadBytes = maxRawImageBytes
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes+1024*1024)
@@ -417,46 +556,77 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "read upload: "+err.Error())
 		return
 	}
-	if int64(len(data)) > maxUploadBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "image exceeds size limit")
+	payload, status, errMsg := s.saveAttachment(data, header.Filename)
+	if errMsg != "" {
+		writeError(w, status, errMsg)
 		return
 	}
+	writeJSON(w, status, payload)
+}
 
-	mimeType := http.DetectContentType(data)
-	ext, ok := allowedAttachmentExts[mimeType]
-	if !ok {
-		writeError(w, http.StatusUnsupportedMediaType, "only PNG, JPEG, GIF, and WebP images are supported")
+func readClipboardImage(ctx context.Context) ([]byte, string) {
+	mimes := []string{"image/png", "image/jpeg", "image/webp", "image/gif"}
+	run := func(name string, args ...string) ([]byte, bool) {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			return nil, false
+		}
+		cmd := exec.CommandContext(ctx, path, args...)
+		out, err := cmd.Output()
+		if err != nil || len(out) == 0 || int64(len(out)) > maxRawImageBytes {
+			return nil, false
+		}
+		return out, true
+	}
+
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		if types, ok := run("wl-paste", "--list-types"); ok {
+			available := string(types)
+			for _, m := range mimes {
+				if strings.Contains(available, m) {
+					if data, ok := run("wl-paste", "--type", m, "--no-newline"); ok {
+						return data, m
+					}
+				}
+			}
+		}
+	}
+
+	if targets, ok := run("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o"); ok {
+		available := string(targets)
+		for _, m := range mimes {
+			if strings.Contains(available, m) {
+				if data, ok := run("xclip", "-selection", "clipboard", "-t", m, "-o"); ok {
+					return data, m
+				}
+			}
+		}
+	}
+	return nil, ""
+}
+
+// handleClipboardImage reads an image directly from the OS clipboard via
+// wl-paste or xclip. This is a fallback for Linux WebKitGTK (Wails .deb) where
+// Ctrl+V inside a <textarea> often omits image entries from clipboardData.
+func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	data, mimeType := readClipboardImage(ctx)
+	if len(data) == 0 {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-
-	dir := s.attachmentsDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		writeError(w, http.StatusInternalServerError, "create attachments dir: "+err.Error())
+	ext := allowedAttachmentExts[mimeType]
+	if ext == "" {
+		ext = ".png"
+	}
+	payload, status, errMsg := s.saveAttachment(data, "pasted"+ext)
+	if errMsg != "" {
+		writeError(w, status, errMsg)
 		return
 	}
-
-	id := newID()
-	filename := id + ext
-	absPath := filepath.Join(dir, filename)
-	if err := os.WriteFile(absPath, data, 0o600); err != nil {
-		writeError(w, http.StatusInternalServerError, "save attachment: "+err.Error())
-		return
-	}
-
-	origName := filepath.Base(header.Filename)
-	if origName == "." || origName == "" {
-		origName = filename
-	}
-
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"id":        id,
-		"name":      origName,
-		"filename":  filename,
-		"path":      absPath,
-		"size":      len(data),
-		"mime_type": mimeType,
-		"url":       "/api/attachments/" + filename,
-	})
+	writeJSON(w, status, payload)
 }
 
 func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {

@@ -20,13 +20,20 @@ import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { cn } from '../lib/utils';
 import { WorktreeFileTree } from './WorktreeFileTree';
-import type { ACPEvent, Session, SessionStatus, Workspace } from '../types/api';
+import {
+  isResearchWorkspace,
+  type ACPEvent,
+  type Session,
+  type SessionStatus,
+  type Workspace,
+} from '../types/api';
 
 interface InspectorPanelProps {
   workspaces: Workspace[];
   sessions: Session[];
   workingSessionIds?: Record<string, boolean>;
   selectedWorkspace: Workspace | null;
+  isResearch?: boolean;
   selectedSession: Session | null;
   selectedFilePath: string | null;
   refreshTick?: number;
@@ -60,6 +67,7 @@ export function InspectorPanel({
   sessions,
   workingSessionIds = {},
   selectedWorkspace,
+  isResearch = false,
   selectedSession,
   selectedFilePath,
   refreshTick = 0,
@@ -86,6 +94,10 @@ export function InspectorPanel({
   const [events, setEvents] = useState<ACPEvent[]>([]);
   const [diffInfo, setDiffInfo] = useState<{ status: string; diff: string } | null>(null);
 
+  const sessionIsResearch = selectedSession
+    ? isResearchWorkspace(selectedSession.workspace_id)
+    : isResearch;
+
   useEffect(() => {
     if (!selectedSession) {
       setEvents([]);
@@ -102,6 +114,10 @@ export function InspectorPanel({
         .catch(() => {
           if (!cancelled) setEvents([]);
         });
+      if (isResearchWorkspace(selectedSession.workspace_id)) {
+        setDiffInfo(null);
+        return;
+      }
       void api
         .getSessionDiff(selectedSession.id)
         .then((res) => {
@@ -318,7 +334,7 @@ export function InspectorPanel({
         <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-3 text-xs">
           {/* Thread */}
           <section>
-            <SectionTitle>{selectedSession ? 'Thread' : 'Repository'}</SectionTitle>
+            <SectionTitle>{selectedSession ? 'Thread' : sessionIsResearch ? 'Research' : 'Repository'}</SectionTitle>
             {selectedSession ? (
               <div className="space-y-3">
                 <dl className="space-y-2">
@@ -345,14 +361,18 @@ export function InspectorPanel({
                       </button>
                     </Row>
                   )}
-                  {selectedWorkspace?.is_git_repo !== false && (
+                  {!sessionIsResearch && selectedWorkspace?.is_git_repo !== false && (
                     <Row label="Branch" mono>{selectedSession.branch_name}</Row>
                   )}
-                  <Row label={selectedWorkspace?.is_git_repo === false ? 'Directory' : 'Worktree'} mono>
-                    {selectedSession.worktree_path}
-                  </Row>
+                  {sessionIsResearch ? (
+                    <Row label="Scope">Research (no project)</Row>
+                  ) : (
+                    <Row label={selectedWorkspace?.is_git_repo === false ? 'Directory' : 'Worktree'} mono>
+                      {selectedSession.worktree_path}
+                    </Row>
+                  )}
                   <Row label="Agent" mono>{selectedSession.agent_command}</Row>
-                  {changeSummary.files > 0 && (
+                  {!sessionIsResearch && changeSummary.files > 0 && (
                     <Row label="Changes">
                       <button
                         type="button"
@@ -373,7 +393,7 @@ export function InspectorPanel({
                     </Row>
                   )}
                 </dl>
-                {selectedWorkspace?.is_git_repo !== false && (
+                {!sessionIsResearch && selectedWorkspace?.is_git_repo !== false && (
                   <Button variant="outline" size="sm" className="w-full" onClick={onReviewDiff}>
                     <FileDiff className="size-3.5" />
                     <span>Review diff &amp; merge</span>
@@ -385,6 +405,10 @@ export function InspectorPanel({
                   </Button>
                 )}
               </div>
+            ) : sessionIsResearch ? (
+              <p className="text-[11px] text-muted-foreground">
+                Standalone reasoning &amp; research (no project bound)
+              </p>
             ) : (
               <p className="truncate font-mono text-[11px] text-muted-foreground" title={selectedWorkspace?.repo_path}>
                 {selectedWorkspace?.repo_path ?? 'No repository selected'}

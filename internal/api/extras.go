@@ -599,7 +599,7 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := git.ValidateRepo(r.Context(), sess.WorktreePath); err != nil {
+	if sess.WorkspaceID == db.ResearchWorkspaceID || git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
 		writeError(w, http.StatusBadRequest, "not a git repository")
 		return
 	}

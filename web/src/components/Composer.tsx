@@ -47,9 +47,9 @@ const SLASH_COMMANDS: Suggestion[] = [
   { key: '/teamwork', label: '/teamwork', hint: 'Coordinate multiple agents on a large task', insert: '/teamwork ', kind: 'command' },
   { key: '/boost', label: '/boost', hint: 'Deep reasoning and rigorous verification', insert: '/boost ', kind: 'command' },
   { key: '/learn', label: '/learn', hint: 'Persist a convention or correction for later', insert: '/learn ', kind: 'command' },
-  { key: '/usage', label: '/usage', hint: 'Show token/model usage and quota info', insert: '/usage', kind: 'command' },
+  { key: '/usage', label: '/usage', hint: 'Show token/model usage and quota info', insert: '/usage ', kind: 'command' },
   { key: '/grill-me', label: '/grill-me', hint: 'Align on design decisions via quick Q&A', insert: '/grill-me ', kind: 'command' },
-  { key: '/help', label: '/help', hint: 'Show available commands and tips', insert: '/help', kind: 'command' },
+  { key: '/help', label: '/help', hint: 'Show available commands and tips', insert: '/help ', kind: 'command' },
 ];
 
 const CONTEXT_MENTIONS: Suggestion[] = [
@@ -305,23 +305,32 @@ export function Composer({
   }
 
   function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
-    const items = e.clipboardData?.items;
-    if (!items) return;
     const images: File[] = [];
     const others: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind !== 'file') continue;
-      const file = item.getAsFile();
-      if (!file) continue;
-      if (item.type.startsWith('image/') && onAttachmentsChange) {
-        const ext = item.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
+    const pushFile = (file: File, mime: string) => {
+      if (mime.startsWith('image/') && onAttachmentsChange) {
+        const ext = mime.split('/')[1]?.replace('jpeg', 'jpg') || 'png';
         const named =
           file.name && file.name !== 'image.png'
             ? file
-            : new File([file], `pasted-${Date.now()}.${ext}`, { type: file.type });
+            : new File([file], `pasted-${Date.now()}.${ext}`, { type: mime });
         images.push(named);
       } else {
         others.push(file);
+      }
+    };
+
+    const items = e.clipboardData?.items;
+    if (items) {
+      for (const item of Array.from(items)) {
+        if (item.kind !== 'file') continue;
+        const file = item.getAsFile();
+        if (file) pushFile(file, item.type || file.type);
+      }
+    }
+    if (images.length === 0 && e.clipboardData?.files?.length) {
+      for (const file of Array.from(e.clipboardData.files)) {
+        pushFile(file, file.type);
       }
     }
     if (images.length > 0 || others.length > 0) {
@@ -334,6 +343,27 @@ export function Composer({
         const sep = value.length > 0 && !/\s$/.test(value) ? ' ' : '';
         onChange(`${value}${sep}${refs} `);
       }
+      return;
+    }
+
+    // Fallback for Linux WebKitGTK (Wails .deb), where pasting an image into a
+    // <textarea> often omits image entries from clipboardData.
+    if (onAttachmentsChange && !(e.clipboardData?.getData('text/plain') ?? '').trim()) {
+      setAttachError(null);
+      setUploadingCount((c) => c + 1);
+      void api
+        .pasteClipboardImage()
+        .then((uploaded) => {
+          if (uploaded) {
+            onAttachmentsChange([...attachmentsRef.current, uploaded]);
+          }
+        })
+        .catch(() => {
+          // Ignore clipboard probe failures on non-image pastes.
+        })
+        .finally(() => {
+          setUploadingCount((c) => Math.max(0, c - 1));
+        });
     }
   }
 

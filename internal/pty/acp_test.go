@@ -1,6 +1,7 @@
 package pty
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -557,4 +558,56 @@ for line in sys.stdin:
 		t.Fatalf("expected busy session s2 to remain running, got err=%v", err)
 	}
 	_ = p2
+}
+
+func TestSubscribeWithHistoryOverlaysResolvedPermissionsAndMeta(t *testing.T) {
+	var persisted []ACPEvent
+	p := &ACPProcess{
+		id:               "sess-1",
+		subscribers:      make(map[chan ACPEvent]struct{}),
+		pendingApprovals: make(map[string]string),
+		onPersist: func(_ string, ev ACPEvent) {
+			persisted = append(persisted, ev)
+		},
+	}
+
+	// Simulate older persisted history that is no longer in p.events.
+	persisted = []ACPEvent{
+		{Type: "user", Text: "first turn"},
+		{Type: "permission_request", RawID: json.RawMessage("7"), Title: "Run cmd"},
+	}
+
+	// Live process has meta, resolved permission, status, and an unflushed chunk.
+	p.emit(ACPEvent{Type: "meta", CurrentModel: "test-model"})
+	p.emit(ACPEvent{Type: "permission_request", RawID: json.RawMessage("7"), Title: "Run cmd", Status: "resolved", Text: "Allowed"})
+	p.emit(ACPEvent{Type: "assistant_chunk", Text: "hello "})
+	p.emit(ACPEvent{Type: "assistant_chunk", Text: "world"})
+	p.emit(ACPEvent{Type: "status", Status: "thinking"})
+
+	snap, _, unsub := p.SubscribeWithHistory(func() []ACPEvent {
+		return append([]ACPEvent(nil), persisted...)
+	})
+	defer unsub()
+
+	if len(snap) < 4 {
+		t.Fatalf("expected full snapshot with history + meta + status, got %+v", snap)
+	}
+	if snap[0].Type != "user" || snap[0].Text != "first turn" {
+		t.Fatalf("expected first event to be older persisted user turn, got %+v", snap[0])
+	}
+	if snap[1].Type != "permission_request" || snap[1].Status != "resolved" || snap[1].Text != "Allowed" {
+		t.Fatalf("expected resolved permission overlay, got %+v", snap[1])
+	}
+	foundMeta, foundStatus := false, false
+	for _, ev := range snap {
+		if ev.Type == "meta" && ev.CurrentModel == "test-model" {
+			foundMeta = true
+		}
+		if ev.Type == "status" && ev.Status == "thinking" {
+			foundStatus = true
+		}
+	}
+	if !foundMeta || !foundStatus {
+		t.Fatalf("expected meta=%v and status=%v in snapshot: %+v", foundMeta, foundStatus, snap)
+	}
 }
