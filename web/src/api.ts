@@ -129,6 +129,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  updateCustomProvider: (
+    id: string,
+    data: Partial<import('./types/api').CreateCustomProviderRequest>,
+  ) =>
+    request<import('./types/api').CustomProvider>(
+      `/api/custom-providers/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      },
+    ),
   fetchCustomProviderModels: (baseUrl: string, apiKey?: string) =>
     request<{ ok: boolean; status?: number; message: string; models: string[] }>(
       '/api/custom-providers/fetch-models',

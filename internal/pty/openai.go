@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -22,6 +24,17 @@ const (
 	maxOpenAIToolSteps     = 20
 	maxOpenAIReadBytes     = 256 * 1024
 	maxOpenAICmdOutBytes   = 64 * 1024
+	maxOpenAIImageBytes    = 10 * 1024 * 1024
+)
+
+var (
+	attachedImageRe          = regexp.MustCompile(`\[Attached image "([^"]+)":\s*([^\]]+)\]`)
+	allowedOpenAIImageMIME   = map[string]bool{
+		"image/png":  true,
+		"image/jpeg": true,
+		"image/gif":  true,
+		"image/webp": true,
+	}
 )
 
 // OpenAIProviderConfig holds runtime settings for an OpenAI-compatible custom provider.
@@ -53,9 +66,77 @@ func ParseOpenAIAPIProviderID(command string) string {
 
 type openAIMessage struct {
 	Role       string           `json:"role"`
-	Content    string           `json:"content,omitempty"`
+	Content    any              `json:"content,omitempty"`
 	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string           `json:"tool_call_id,omitempty"`
+}
+
+type openAIContentPart struct {
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL *openAIImageURL `json:"image_url,omitempty"`
+}
+
+type openAIImageURL struct {
+	URL string `json:"url"`
+}
+
+func loadOpenAIImagePart(rawPath, workDir, attachmentsDir string) (openAIContentPart, bool) {
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" {
+		return openAIContentPart{}, false
+	}
+	var resolved string
+	var err error
+	if attachmentsDir != "" {
+		resolved, err = resolveInWorkDir(attachmentsDir, rawPath)
+	}
+	if (attachmentsDir == "" || err != nil) && workDir != "" {
+		resolved, err = resolveInWorkDir(workDir, rawPath)
+	}
+	if err != nil {
+		return openAIContentPart{}, false
+	}
+	f, err := os.Open(resolved)
+	if err != nil {
+		return openAIContentPart{}, false
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxOpenAIImageBytes+1))
+	if err != nil || len(data) == 0 || len(data) > maxOpenAIImageBytes {
+		return openAIContentPart{}, false
+	}
+	mimeType := http.DetectContentType(data)
+	if !allowedOpenAIImageMIME[mimeType] {
+		return openAIContentPart{}, false
+	}
+	return openAIContentPart{
+		Type:     "image_url",
+		ImageURL: &openAIImageURL{URL: "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)},
+	}, true
+}
+
+func buildOpenAIUserContent(userText, workDir, attachmentsDir string) any {
+	matches := attachedImageRe.FindAllStringSubmatch(userText, -1)
+	if len(matches) == 0 {
+		return userText
+	}
+	var parts []openAIContentPart
+	seen := make(map[string]bool)
+	for _, m := range matches {
+		imgPath := strings.TrimSpace(m[2])
+		if imgPath == "" || seen[imgPath] {
+			continue
+		}
+		seen[imgPath] = true
+		if part, ok := loadOpenAIImagePart(imgPath, workDir, attachmentsDir); ok {
+			parts = append(parts, part)
+		}
+	}
+	if len(parts) == 0 {
+		return userText
+	}
+	return append([]openAIContentPart{{Type: "text", Text: userText}}, parts...)
 }
 
 type openAIToolCall struct {
@@ -658,7 +739,10 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 			Content: "You are a helpful coding assistant operating inside the user's git worktree. Use the provided tools carefully and keep file paths relative to the workspace root.",
 		})
 	}
-	p.openaiMessages = append(p.openaiMessages, openAIMessage{Role: "user", Content: userText})
+	p.openaiMessages = append(p.openaiMessages, openAIMessage{
+		Role:    "user",
+		Content: buildOpenAIUserContent(userText, p.workDir, p.openaiAttachmentsDir),
+	})
 	p.mu.Unlock()
 
 	defer func() {
@@ -755,15 +839,26 @@ func (m *ACPManager) startOpenAISession(sessionID, workDir, command string, opts
 		m.mu.Unlock()
 		return nil, fmt.Errorf("acp session %s already running", sessionID)
 	}
+	acpHome := m.acpHome
+
+	var attachmentsDir string
+	if acpHome != "" {
+		attachmentsDir = filepath.Join(acpHome, "attachments")
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		attachmentsDir = filepath.Join(home, ".litecode", "attachments")
+	} else {
+		attachmentsDir = filepath.Join(os.TempDir(), "attachments")
+	}
 
 	proc := &ACPProcess{
-		id:                 sessionID,
-		workDir:            workDir,
-		openai:             true,
-		openaiCfg:          cfg,
-		openaiModel:        model,
-		openaiPendingPerms: make(map[string]chan bool),
-		openaiHTTPClient:   &http.Client{},
+		id:                   sessionID,
+		workDir:              workDir,
+		openai:               true,
+		openaiCfg:            cfg,
+		openaiModel:          model,
+		openaiPendingPerms:   make(map[string]chan bool),
+		openaiHTTPClient:     &http.Client{},
+		openaiAttachmentsDir: attachmentsDir,
 		sessionID:          sessionID,
 		permissionMode:     NormalizePermissionMode(opts.PermissionMode),
 		pending:            make(map[int64]chan rpcResponse),

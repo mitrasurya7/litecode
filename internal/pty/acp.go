@@ -165,6 +165,7 @@ type ACPProcess struct {
 	openaiTurnCancel      context.CancelFunc
 	openaiPendingPerms    map[string]chan bool
 	openaiHTTPClient      *http.Client
+	openaiAttachmentsDir  string
 	codexModel            string
 	codexEffort           string
 	codexTurnID           string

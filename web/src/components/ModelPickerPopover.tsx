@@ -179,7 +179,11 @@ export function resolveLaunchCommand(model: PickerModel | undefined, sandbox: bo
 }
 
 export function detectProviderIdFromCommand(agentCommand: string): string {
-  const cmd = agentCommand.trim().toLowerCase();
+  const trimmed = agentCommand.trim();
+  if (trimmed.startsWith('openai-api:')) {
+    return 'custom:' + trimmed.slice('openai-api:'.length);
+  }
+  const cmd = trimmed.toLowerCase();
   const bin = cmd.split(/\s+/)[0]?.split('/').pop() ?? '';
   if (bin === 'sh' || bin === 'bash' || bin === 'zsh') return 'terminal';
   if (bin === 'agy' && !/\bacp\b/.test(cmd)) return 'terminal';

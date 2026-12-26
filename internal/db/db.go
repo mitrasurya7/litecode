@@ -572,6 +572,20 @@ func (s *Store) ListCustomProviders(ctx context.Context) ([]CustomProvider, erro
 	return out, rows.Err()
 }
 
+func (s *Store) UpdateCustomProvider(ctx context.Context, p CustomProvider) (CustomProvider, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE custom_providers SET name = ?, base_url = ?, api_key = ?, model = ? WHERE id = ?`,
+		p.Name, p.BaseURL, p.APIKey, p.Model, p.ID,
+	)
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("update custom provider: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return CustomProvider{}, ErrNotFound
+	}
+	return s.GetCustomProvider(ctx, p.ID)
+}
+
 func (s *Store) DeleteCustomProvider(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM custom_providers WHERE id = ?`, id)
 	if err != nil {

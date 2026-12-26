@@ -15,7 +15,72 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"litecode/internal/db"
+	"litecode/internal/pty"
 )
+
+const customModelsCacheTTL = 5 * time.Minute
+
+type cachedCustomModels struct {
+	models    []string
+	fetchedAt time.Time
+}
+
+func (s *Server) setCachedCustomModels(id string, models []string) {
+	s.customModelsMu.Lock()
+	defer s.customModelsMu.Unlock()
+	if s.customModels == nil {
+		s.customModels = make(map[string]cachedCustomModels)
+	}
+	cp := make([]string, len(models))
+	copy(cp, models)
+	s.customModels[id] = cachedCustomModels{models: cp, fetchedAt: time.Now()}
+}
+
+func (s *Server) getCachedCustomModels(id string) ([]string, bool) {
+	s.customModelsMu.Lock()
+	defer s.customModelsMu.Unlock()
+	entry, ok := s.customModels[id]
+	if !ok || time.Since(entry.fetchedAt) > customModelsCacheTTL {
+		return nil, false
+	}
+	return entry.models, true
+}
+
+func (s *Server) deleteCachedCustomModels(id string) {
+	s.customModelsMu.Lock()
+	defer s.customModelsMu.Unlock()
+	delete(s.customModels, id)
+}
+
+func (s *Server) resolveCustomProviderModels(ctx context.Context, cp db.CustomProvider) []pty.ACPOption {
+	models, ok := s.getCachedCustomModels(cp.ID)
+	if !ok {
+		res := fetchModelsFromEndpoint(ctx, cp.BaseURL, cp.APIKey)
+		if res.OK {
+			models = res.Models
+			s.setCachedCustomModels(cp.ID, models)
+		}
+	}
+	desc := cp.Name + " (OpenAI-compatible API)"
+	out := make([]pty.ACPOption, 0, len(models)+1)
+	seen := make(map[string]struct{}, len(models)+1)
+	if m := strings.TrimSpace(cp.Model); m != "" {
+		seen[m] = struct{}{}
+		out = append(out, pty.ACPOption{ID: m, Name: m, Description: desc})
+	}
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		out = append(out, pty.ACPOption{ID: m, Name: m, Description: desc})
+	}
+	return out
+}
 
 type customProviderView struct {
 	ID         string    `json:"id"`
@@ -114,6 +179,63 @@ func (s *Server) handleCreateCustomProvider(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusCreated, toCustomProviderView(created))
 }
 
+func (s *Server) handleUpdateCustomProvider(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	existing, err := s.store.GetCustomProvider(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "provider not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var req struct {
+		Name    string  `json:"name"`
+		BaseURL string  `json:"base_url"`
+		APIKey  *string `json:"api_key"`
+		Model   *string `json:"model"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	baseURL, err := validateBaseURL(req.BaseURL)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	apiKey := existing.APIKey
+	if req.APIKey != nil {
+		apiKey = strings.TrimSpace(*req.APIKey)
+	}
+	model := existing.Model
+	if req.Model != nil {
+		model = strings.TrimSpace(*req.Model)
+	}
+
+	updated, err := s.store.UpdateCustomProvider(r.Context(), db.CustomProvider{
+		ID:      id,
+		Name:    name,
+		BaseURL: baseURL,
+		APIKey:  apiKey,
+		Model:   model,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.deleteCachedCustomModels(id)
+	writeJSON(w, http.StatusOK, toCustomProviderView(updated))
+}
+
 func (s *Server) handleDeleteCustomProvider(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if err := s.store.DeleteCustomProvider(r.Context(), id); err != nil {
@@ -124,6 +246,7 @@ func (s *Server) handleDeleteCustomProvider(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.deleteCachedCustomModels(id)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -225,5 +348,9 @@ func (s *Server) handleTestCustomProvider(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, fetchModelsFromEndpoint(r.Context(), p.BaseURL, p.APIKey))
+	res := fetchModelsFromEndpoint(r.Context(), p.BaseURL, p.APIKey)
+	if res.OK {
+		s.setCachedCustomModels(p.ID, res.Models)
+	}
+	writeJSON(w, http.StatusOK, res)
 }

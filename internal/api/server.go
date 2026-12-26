@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -35,6 +36,9 @@ type Server struct {
 	skillsDir       string
 	skillsDirCustom bool
 	researchDir     string
+
+	customModelsMu sync.Mutex
+	customModels   map[string]cachedCustomModels
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -111,6 +115,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/accounts/{provider}/logout", s.handleAccountLogout)
 		r.Get("/custom-providers", s.handleListCustomProviders)
 		r.Post("/custom-providers", s.handleCreateCustomProvider)
+		r.Put("/custom-providers/{id}", s.handleUpdateCustomProvider)
 		r.Post("/custom-providers/fetch-models", s.handleFetchCustomProviderModels)
 		r.Delete("/custom-providers/{id}", s.handleDeleteCustomProvider)
 		r.Post("/custom-providers/{id}/test", s.handleTestCustomProvider)
@@ -390,13 +395,21 @@ func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
 	codexModels := s.codexModelsPayload()
 	providerModels := s.acpMgr.CachedProviderModels()
 	if cps, err := s.store.ListCustomProviders(r.Context()); err == nil && len(cps) > 0 {
-		for _, cp := range cps {
-			m := strings.TrimSpace(cp.Model)
-			if m == "" {
-				continue
-			}
-			providerModels["custom:"+cp.ID] = []pty.ACPOption{
-				{ID: m, Name: m, Description: cp.Name + " (OpenAI-compatible API)"},
+		results := make([][]pty.ACPOption, len(cps))
+		var wg sync.WaitGroup
+		fetchCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		for i, cp := range cps {
+			wg.Add(1)
+			go func(idx int, p db.CustomProvider) {
+				defer wg.Done()
+				results[idx] = s.resolveCustomProviderModels(fetchCtx, p)
+			}(i, cp)
+		}
+		wg.Wait()
+		for i, cp := range cps {
+			if len(results[i]) > 0 {
+				providerModels["custom:"+cp.ID] = results[i]
 			}
 		}
 	}

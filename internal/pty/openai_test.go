@@ -2,6 +2,7 @@ package pty
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -227,5 +228,55 @@ func TestOpenAIGenerateTextStream(t *testing.T) {
 	}
 	if got != "Hello" || streamed.String() != "Hello" {
 		t.Fatalf("got=%q streamed=%q, want Hello", got, streamed.String())
+	}
+}
+
+func TestBuildOpenAIUserContentWithImages(t *testing.T) {
+	workDir := t.TempDir()
+	attachDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	// Minimal valid 1x1 PNG header bytes (detected as image/png by http.DetectContentType).
+	pngBytes := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde")
+	attachPath := filepath.Join(attachDir, "shot.png")
+	if err := os.WriteFile(attachPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsidePath := filepath.Join(outsideDir, "secret.png")
+	if err := os.WriteFile(outsidePath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	nonImgPath := filepath.Join(attachDir, "notes.txt")
+	if err := os.WriteFile(nonImgPath, []byte("not an image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Plain text stays a string.
+	if got := buildOpenAIUserContent("hello world", workDir, attachDir); got != "hello world" {
+		t.Fatalf("expected plain string, got %T", got)
+	}
+
+	// Outside path and non-image are ignored; text stays a string.
+	badPrompt := fmt.Sprintf("check\n\n[Attached image \"a.png\": %s]\n[Attached image \"b.png\": %s]", outsidePath, nonImgPath)
+	if got := buildOpenAIUserContent(badPrompt, workDir, attachDir); got != badPrompt {
+		t.Fatalf("expected rejected paths to fall back to string, got %T", got)
+	}
+
+	// Valid attachment is encoded as data URL image_url part.
+	goodPrompt := fmt.Sprintf("apa isi gambar ini\n\n[Attached image \"shot.png\": %s]", attachPath)
+	got := buildOpenAIUserContent(goodPrompt, workDir, attachDir)
+	parts, ok := got.([]openAIContentPart)
+	if !ok {
+		t.Fatalf("expected []openAIContentPart, got %T", got)
+	}
+	if len(parts) != 2 {
+		t.Fatalf("expected 2 parts (text + image_url), got %d", len(parts))
+	}
+	if parts[0].Type != "text" || parts[0].Text != goodPrompt {
+		t.Fatalf("unexpected text part: %+v", parts[0])
+	}
+	wantURL := "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBytes)
+	if parts[1].Type != "image_url" || parts[1].ImageURL == nil || parts[1].ImageURL.URL != wantURL {
+		t.Fatalf("unexpected image part: %+v", parts[1])
 	}
 }

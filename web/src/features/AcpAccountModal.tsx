@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
-import { Download, Globe, Loader2, LogIn, LogOut, Plus, Trash2, X, Zap } from 'lucide-react';
+import { Download, Globe, Loader2, LogIn, LogOut, Pencil, Plus, Trash2, X, Zap } from 'lucide-react';
 import { api } from '../api';
 import { useSessionStream } from '../hooks/useSessionStream';
 import { ProviderMark } from '../components/ModelPickerPopover';
@@ -22,6 +22,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
   const [customProviders, setCustomProviders] = useState<CustomProvider[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAddApi, setShowAddApi] = useState(false);
+  const [editingApiId, setEditingApiId] = useState<string | null>(null);
   const [apiName, setApiName] = useState('');
   const [apiBaseUrl, setApiBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
@@ -233,24 +234,60 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     }
   }
 
-  async function handleAddCustomProvider(e: React.FormEvent) {
+  function resetApiForm() {
+    setEditingApiId(null);
+    setApiName('');
+    setApiBaseUrl('');
+    setApiKey('');
+    setShowAddApi(false);
+  }
+
+  function startEditCustomProvider(cp: CustomProvider) {
+    setEditingApiId(cp.id);
+    setApiName(cp.name);
+    setApiBaseUrl(cp.base_url);
+    setApiKey('');
+    setConfirmDeleteApiId(null);
+    setError(null);
+    setShowAddApi(true);
+  }
+
+  async function handleSaveCustomProvider(e: React.FormEvent) {
     e.preventDefault();
     if (!apiName.trim() || !apiBaseUrl.trim()) return;
     setSavingApi(true);
     setError(null);
     try {
-      await api.createCustomProvider({
-        name: apiName.trim(),
-        base_url: apiBaseUrl.trim(),
-        api_key: apiKey.trim() || undefined,
-      });
-      setApiName('');
-      setApiBaseUrl('');
-      setApiKey('');
-      setShowAddApi(false);
+      if (editingApiId) {
+        const payload: { name: string; base_url: string; api_key?: string } = {
+          name: apiName.trim(),
+          base_url: apiBaseUrl.trim(),
+        };
+        if (apiKey.trim()) payload.api_key = apiKey.trim();
+        await api.updateCustomProvider(editingApiId, payload);
+        setTestResults((prev) => {
+          const next = { ...prev };
+          delete next[editingApiId];
+          return next;
+        });
+      } else {
+        await api.createCustomProvider({
+          name: apiName.trim(),
+          base_url: apiBaseUrl.trim(),
+          api_key: apiKey.trim() || undefined,
+        });
+      }
+      resetApiForm();
       await loadAccounts();
+      await onRefresh();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to add API provider');
+      setError(
+        err instanceof Error
+          ? err.message
+          : editingApiId
+            ? 'Failed to update API provider'
+            : 'Failed to add API provider',
+      );
     } finally {
       setSavingApi(false);
     }
@@ -284,6 +321,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
         return next;
       });
       await loadAccounts();
+      await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete API provider');
     } finally {
@@ -511,7 +549,16 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setShowAddApi((v) => !v)}
+                  onClick={() => {
+                    if (showAddApi) resetApiForm();
+                    else {
+                      setEditingApiId(null);
+                      setApiName('');
+                      setApiBaseUrl('');
+                      setApiKey('');
+                      setShowAddApi(true);
+                    }
+                  }}
                 >
                   <Plus className="size-3.5" />
                   {showAddApi ? 'Close' : 'Add endpoint'}
@@ -520,7 +567,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
 
               {showAddApi && (
                 <form
-                  onSubmit={(e) => void handleAddCustomProvider(e)}
+                  onSubmit={(e) => void handleSaveCustomProvider(e)}
                   className="mb-3 space-y-2.5 rounded-lg border border-border bg-card/50 p-3"
                 >
                   <div className="space-y-1">
@@ -543,11 +590,16 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                   </div>
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted-foreground">
-                      API Key <span className="opacity-60">(optional for local endpoints)</span>
+                      API Key{' '}
+                      <span className="opacity-60">
+                        {editingApiId
+                          ? '(leave blank to keep current)'
+                          : '(optional for local endpoints)'}
+                      </span>
                     </label>
                     <Input
                       type="password"
-                      placeholder="sk-..."
+                      placeholder={editingApiId ? '••••••••' : 'sk-...'}
                       value={apiKey}
                       onChange={(e) => setApiKey(e.target.value)}
                     />
@@ -557,13 +609,13 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                       type="button"
                       size="sm"
                       variant="ghost"
-                      onClick={() => setShowAddApi(false)}
+                      onClick={() => resetApiForm()}
                     >
                       Cancel
                     </Button>
                     <Button type="submit" size="sm" disabled={savingApi}>
                       {savingApi && <Loader2 className="size-3.5 animate-spin" />}
-                      Save endpoint
+                      {editingApiId ? 'Update endpoint' : 'Save endpoint'}
                     </Button>
                   </div>
                 </form>
@@ -633,6 +685,14 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                               <Zap className="size-3.5" />
                             )}
                             Test connection
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => startEditCustomProvider(cp)}
+                          >
+                            <Pencil className="size-3.5" />
+                            Edit
                           </Button>
                           {confirming ? (
                             <>
