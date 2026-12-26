@@ -3,11 +3,13 @@ import type {
   ACPOption,
   ACPStatus,
   BtwMessage,
+  CreateMCPServerRequest,
   CreateSessionRequest,
   CreateSkillRequest,
   CreateSubagentRequest,
   CreateWorkspaceRequest,
   IDEInfo,
+  MCPServer,
   ReportToParentResponse,
   Session,
   SessionDiffResponse,
@@ -370,4 +372,18 @@ export const api = {
     ),
   deleteSession: (id: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listMCPServers: () =>
+    request<{ servers: MCPServer[] }>('/api/mcp-servers'),
+  createMCPServer: (payload: CreateMCPServerRequest) =>
+    request<MCPServer>('/api/mcp-servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleMCPServer: (id: string, enabled: boolean) =>
+    request<MCPServer>(`/api/mcp-servers/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteMCPServer: (id: string) =>
+    request<void>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };

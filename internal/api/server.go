@@ -47,6 +47,9 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		defer cancel()
 		_ = store.AppendSessionEvent(ctx, sessionID, string(raw))
 	})
+	acpMgr.SetMCPServersProvider(func() []pty.MCPServer {
+		return loadEnabledACPMCPServers(store)
+	})
 
 	s := &Server{
 		store:     store,
@@ -86,6 +89,11 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/custom-providers/fetch-models", s.handleFetchCustomProviderModels)
 		r.Delete("/custom-providers/{id}", s.handleDeleteCustomProvider)
 		r.Post("/custom-providers/{id}/test", s.handleTestCustomProvider)
+
+		r.Get("/mcp-servers", s.handleListMCPServers)
+		r.Post("/mcp-servers", s.handleCreateMCPServer)
+		r.Patch("/mcp-servers/{id}/toggle", s.handleToggleMCPServer)
+		r.Delete("/mcp-servers/{id}", s.handleDeleteMCPServer)
 
 		r.Get("/skills", s.handleListSkills)
 		r.Post("/skills", s.handleCreateSkill)

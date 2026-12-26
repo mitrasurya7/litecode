@@ -291,3 +291,34 @@ export interface ACPEvent {
   context_used?: number;
   context_limit?: number;
 }
+
+export type MCPTransport = 'stdio' | 'http' | 'sse';
+
+export interface MCPKeyValue {
+  name: string;
+  value: string;
+}
+
+export interface MCPServer {
+  id: string;
+  name: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  url?: string;
+  env_keys: string[];
+  header_keys: string[];
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface CreateMCPServerRequest {
+  name: string;
+  transport: MCPTransport;
+  command?: string;
+  args?: string[];
+  env?: MCPKeyValue[];
+  url?: string;
+  headers?: MCPKeyValue[];
+  enabled?: boolean;
+}

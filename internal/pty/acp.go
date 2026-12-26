@@ -40,6 +40,58 @@ type ACPOption struct {
 	Description string `json:"description,omitempty"`
 }
 
+// MCPKeyValue matches the ACP session/new env/headers entry shape.
+type MCPKeyValue struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+// MCPServer describes an MCP server passed to ACP agents in session/new.
+type MCPServer struct {
+	Name      string
+	Transport string // "stdio", "http", or "sse"
+	Command   string
+	Args      []string
+	Env       []MCPKeyValue
+	URL       string
+	Headers   []MCPKeyValue
+}
+
+func buildACPMCPServers(servers []MCPServer) []any {
+	out := make([]any, 0, len(servers))
+	for _, s := range servers {
+		switch s.Transport {
+		case "http", "sse":
+			headers := s.Headers
+			if headers == nil {
+				headers = []MCPKeyValue{}
+			}
+			out = append(out, map[string]any{
+				"type":    s.Transport,
+				"name":    s.Name,
+				"url":     s.URL,
+				"headers": headers,
+			})
+		default:
+			args := s.Args
+			if args == nil {
+				args = []string{}
+			}
+			env := s.Env
+			if env == nil {
+				env = []MCPKeyValue{}
+			}
+			out = append(out, map[string]any{
+				"name":    s.Name,
+				"command": s.Command,
+				"args":    args,
+				"env":     env,
+			})
+		}
+	}
+	return out
+}
+
 type ACPEvent struct {
 	Type         string                `json:"type"`
 	ID           string                `json:"id,omitempty"`
@@ -97,6 +149,7 @@ type ACPProcess struct {
 
 	sessionID             string
 	pendingContextPrefix  string
+	mcpServers            []MCPServer
 	usesConfigOptions     bool
 	codex                 bool
 	claude                bool
@@ -158,8 +211,9 @@ type ACPManager struct {
 	acpHome           string
 	idleTimeout       time.Duration
 	maxIdle           int
-	onPersist         func(sessionID string, ev ACPEvent)
-	cachedModels      []ACPOption
+	onPersist          func(sessionID string, ev ACPEvent)
+	mcpServersProvider func() []MCPServer
+	cachedModels       []ACPOption
 	cachedModes       []ACPOption
 	cachedCodexModels []ACPOption
 }
@@ -306,6 +360,12 @@ func (m *ACPManager) Home() string {
 func (m *ACPManager) SetPersistHandler(fn func(sessionID string, ev ACPEvent)) {
 	m.mu.Lock()
 	m.onPersist = fn
+	m.mu.Unlock()
+}
+
+func (m *ACPManager) SetMCPServersProvider(fn func() []MCPServer) {
+	m.mu.Lock()
+	m.mcpServersProvider = fn
 	m.mu.Unlock()
 }
 
@@ -494,6 +554,14 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		return nil, errors.New("acp command is required")
 	}
 
+	m.mu.RLock()
+	mcpProvider := m.mcpServersProvider
+	m.mu.RUnlock()
+	var mcpServers []MCPServer
+	if mcpProvider != nil && !IsCodexAppServerCommand(command) && !IsClaudeStreamCommand(command) {
+		mcpServers = mcpProvider()
+	}
+
 	m.mu.Lock()
 	if _, exists := m.procs[sessionID]; exists {
 		m.mu.Unlock()
@@ -535,6 +603,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 		codex:          codexMode,
 		claude:         claudeMode,
 		permissionMode: NormalizePermissionMode(opts.PermissionMode),
+		mcpServers:     mcpServers,
 		pending:        make(map[int64]chan rpcResponse),
 		subscribers:    make(map[chan ACPEvent]struct{}),
 		done:           make(chan struct{}),
@@ -839,7 +908,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 
 	sessRes, err := p.call("session/new", map[string]any{
 		"cwd":        p.workDir,
-		"mcpServers": []any{},
+		"mcpServers": buildACPMCPServers(p.mcpServers),
 	}, 20*time.Second)
 	if err != nil {
 		return nil, nil, err

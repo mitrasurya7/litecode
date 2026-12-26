@@ -53,6 +53,24 @@ type CustomProvider struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type MCPKeyValue struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+}
+
+type MCPServer struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Transport   string    `json:"transport"` // stdio | http | sse
+	Command     string    `json:"command"`
+	ArgsJSON    string    `json:"-"`
+	EnvJSON     string    `json:"-"`
+	URL         string    `json:"url"`
+	HeadersJSON string    `json:"-"`
+	Enabled     bool      `json:"enabled"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
 type Store struct {
 	db *sql.DB
 }
@@ -135,6 +153,19 @@ CREATE TABLE IF NOT EXISTS skill_settings (
     skill_id TEXT PRIMARY KEY,
     enabled INTEGER NOT NULL DEFAULT 0,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS mcp_servers (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    transport TEXT NOT NULL CHECK(transport IN ('stdio', 'http', 'sse')) DEFAULT 'stdio',
+    command TEXT NOT NULL DEFAULT '',
+    args_json TEXT NOT NULL DEFAULT '[]',
+    env_json TEXT NOT NULL DEFAULT '[]',
+    url TEXT NOT NULL DEFAULT '',
+    headers_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -552,6 +583,102 @@ func (s *Store) DeleteSkillSetting(ctx context.Context, skillID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM skill_settings WHERE skill_id = ?`, skillID)
 	if err != nil {
 		return fmt.Errorf("delete skill setting: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) CreateMCPServer(ctx context.Context, m MCPServer) (MCPServer, error) {
+	if m.Transport == "" {
+		m.Transport = "stdio"
+	}
+	if m.ArgsJSON == "" {
+		m.ArgsJSON = "[]"
+	}
+	if m.EnvJSON == "" {
+		m.EnvJSON = "[]"
+	}
+	if m.HeadersJSON == "" {
+		m.HeadersJSON = "[]"
+	}
+	enabledVal := 0
+	if m.Enabled {
+		enabledVal = 1
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO mcp_servers (id, name, transport, command, args_json, env_json, url, headers_json, enabled)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		m.ID, m.Name, m.Transport, m.Command, m.ArgsJSON, m.EnvJSON, m.URL, m.HeadersJSON, enabledVal,
+	)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("insert mcp server: %w", err)
+	}
+	return s.GetMCPServer(ctx, m.ID)
+}
+
+func (s *Store) GetMCPServer(ctx context.Context, id string) (MCPServer, error) {
+	var m MCPServer
+	var enabledVal int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, name, transport, command, args_json, env_json, url, headers_json, enabled, created_at
+		 FROM mcp_servers WHERE id = ?`, id,
+	).Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &m.ArgsJSON, &m.EnvJSON, &m.URL, &m.HeadersJSON, &enabledVal, &m.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return MCPServer{}, ErrNotFound
+	}
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("get mcp server: %w", err)
+	}
+	m.Enabled = enabledVal != 0
+	return m, nil
+}
+
+func (s *Store) ListMCPServers(ctx context.Context) ([]MCPServer, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, transport, command, args_json, env_json, url, headers_json, enabled, created_at
+		 FROM mcp_servers ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list mcp servers: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]MCPServer, 0)
+	for rows.Next() {
+		var m MCPServer
+		var enabledVal int
+		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &m.ArgsJSON, &m.EnvJSON, &m.URL, &m.HeadersJSON, &enabledVal, &m.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan mcp server: %w", err)
+		}
+		m.Enabled = enabledVal != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetMCPServerEnabled(ctx context.Context, id string, enabled bool) (MCPServer, error) {
+	val := 0
+	if enabled {
+		val = 1
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE mcp_servers SET enabled = ? WHERE id = ?`, val, id)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("toggle mcp server: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return MCPServer{}, ErrNotFound
+	}
+	return s.GetMCPServer(ctx, id)
+}
+
+func (s *Store) DeleteMCPServer(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM mcp_servers WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete mcp server: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }
