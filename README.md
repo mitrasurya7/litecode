@@ -88,6 +88,13 @@ litecode
 
 *(Make sure `~/.local/bin` is on your `PATH`.)*
 
+### Start automatically on login (Linux, binary only)
+```bash
+litecode -install-autostart     # writes ~/.config/systemd/user/litecode.service and starts it
+litecode -uninstall-autostart   # stops and removes it
+```
+The service runs headless on `http://127.0.0.1:27480` and restarts on failure. Your current shell `PATH` is captured so agent CLIs (nvm, `npm -g`) are found; re-run `-install-autostart` if it changes. `-addr` / `-db` passed alongside are forwarded. After replacing the binary, run `systemctl --user restart litecode`. To start at boot before login: `loginctl enable-linger $USER`.
+
 ### Run as a lightweight desktop app (optional)
 Since LiteCode is a local single binary without Electron, you can launch it directly in a maximized or fullscreen standalone browser window (`--app` mode) using the `-open` / `-fullscreen` flags:
 ```bash
