@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -157,6 +158,13 @@ type ACPProcess struct {
 	usesConfigOptions     bool
 	codex                 bool
 	claude                bool
+	openai                bool
+	openaiCfg             OpenAIProviderConfig
+	openaiModel           string
+	openaiMessages        []openAIMessage
+	openaiTurnCancel      context.CancelFunc
+	openaiPendingPerms    map[string]chan bool
+	openaiHTTPClient      *http.Client
 	codexModel            string
 	codexEffort           string
 	codexTurnID           string
@@ -216,9 +224,10 @@ type ACPManager struct {
 	acpHome           string
 	idleTimeout       time.Duration
 	maxIdle           int
-	onPersist          func(sessionID string, ev ACPEvent)
-	mcpServersProvider func() []MCPServer
-	cachedModels         []ACPOption
+	onPersist              func(sessionID string, ev ACPEvent)
+	mcpServersProvider     func() []MCPServer
+	customProviderResolver func(id string) (OpenAIProviderConfig, error)
+	cachedModels           []ACPOption
 	cachedModes          []ACPOption
 	cachedCodexModels    []ACPOption
 	cachedProviderModels map[string][]ACPOption
@@ -375,6 +384,12 @@ func (m *ACPManager) SetMCPServersProvider(fn func() []MCPServer) {
 	m.mu.Unlock()
 }
 
+func (m *ACPManager) SetCustomProviderResolver(fn func(id string) (OpenAIProviderConfig, error)) {
+	m.mu.Lock()
+	m.customProviderResolver = fn
+	m.mu.Unlock()
+}
+
 // PendingApprovalInfo summarizes pending manual approval requests for an ACP session.
 type PendingApprovalInfo struct {
 	Title string
@@ -515,7 +530,7 @@ type ACPStartOptions struct {
 }
 
 func IsACPCommand(command string) bool {
-	if IsCodexAppServerCommand(command) || IsClaudeStreamCommand(command) {
+	if IsCodexAppServerCommand(command) || IsClaudeStreamCommand(command) || IsOpenAIAPICommand(command) {
 		return true
 	}
 	fields := strings.Fields(strings.TrimSpace(command))
@@ -577,6 +592,9 @@ func (m *ACPManager) Start(sessionID, workDir, command, initialPrompt string, on
 }
 
 func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts ACPStartOptions, onExit ExitHandler) (*ACPProcess, error) {
+	if IsOpenAIAPICommand(command) {
+		return m.startOpenAISession(sessionID, workDir, command, opts, onExit)
+	}
 	fields := strings.Fields(strings.TrimSpace(command))
 	if len(fields) == 0 {
 		return nil, errors.New("acp command is required")
@@ -744,6 +762,53 @@ func (m *ACPManager) GenerateTextStream(
 	workDir, command, modelID, prompt string,
 	onChunk func(string),
 ) (string, error) {
+	if IsOpenAIAPICommand(command) {
+		providerID := ParseOpenAIAPIProviderID(command)
+		m.mu.RLock()
+		resolver := m.customProviderResolver
+		m.mu.RUnlock()
+		if resolver == nil {
+			return "", errors.New("custom provider resolver not configured")
+		}
+		cfg, err := resolver(providerID)
+		if err != nil {
+			return "", err
+		}
+		model := strings.TrimSpace(modelID)
+		if model == "" {
+			model = strings.TrimSpace(cfg.Model)
+		}
+		if model == "" {
+			return "", errors.New("no model configured for custom provider")
+		}
+		tmp := &ACPProcess{
+			workDir:          workDir,
+			openai:           true,
+			openaiCfg:        cfg,
+			openaiModel:      model,
+			openaiHTTPClient: &http.Client{},
+			subscribers:      make(map[chan ACPEvent]struct{}),
+		}
+		if onChunk != nil {
+			ch := make(chan ACPEvent, 64)
+			tmp.subscribers[ch] = struct{}{}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for ev := range ch {
+					if ev.Type == "assistant_chunk" && ev.Text != "" {
+						onChunk(ev.Text)
+					}
+				}
+			}()
+			text, _, _, err := tmp.openaiStreamChat(ctx, model, []openAIMessage{{Role: "user", Content: prompt}}, nil, true)
+			close(ch)
+			<-done
+			return text, err
+		}
+		text, _, _, err := tmp.openaiStreamChat(ctx, model, []openAIMessage{{Role: "user", Content: prompt}}, nil, false)
+		return text, err
+	}
 	fields := strings.Fields(strings.TrimSpace(command))
 	if len(fields) == 0 {
 		return "", errors.New("acp command is required")
@@ -1094,6 +1159,9 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 }
 
 func (p *ACPProcess) SetModel(modelID string) error {
+	if p.openai {
+		return p.openaiSetModel(modelID)
+	}
 	if p.codex {
 		return p.codexSetModel(modelID)
 	}
@@ -1132,7 +1200,7 @@ func (p *ACPProcess) SetModel(modelID string) error {
 }
 
 func (p *ACPProcess) SetMode(modeID string) error {
-	if p.codex || p.claude {
+	if p.codex || p.claude || p.openai {
 		return nil
 	}
 	modeID = strings.TrimSpace(modeID)
@@ -1239,7 +1307,11 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 
 	go func() {
 		defer p.busy.Store(false)
-		if p.codex {
+		if p.openai {
+			if err := p.openaiPromptTurn(wireText, 10*time.Minute); err != nil && !errors.Is(err, os.ErrClosed) && !errors.Is(err, context.Canceled) {
+				p.emit(ACPEvent{Type: "error", Text: err.Error()})
+			}
+		} else if p.codex {
 			if err := p.codexPromptTurn(wireText, false, 10*time.Minute); err != nil && !errors.Is(err, os.ErrClosed) {
 				p.emit(ACPEvent{Type: "error", Text: err.Error()})
 			}
@@ -1270,6 +1342,9 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 }
 
 func (p *ACPProcess) Cancel() error {
+	if p.openai {
+		return p.openaiCancel()
+	}
 	if p.codex {
 		return p.codexCancel()
 	}
@@ -1294,6 +1369,9 @@ func (p *ACPProcess) Cancel() error {
 func (p *ACPProcess) RespondPermission(rawID json.RawMessage, optionID string) error {
 	if len(rawID) == 0 {
 		return errors.New("missing permission request id")
+	}
+	if p.openai {
+		return p.openaiRespondPermission(rawID, optionID)
 	}
 	if p.codex {
 		return p.codexRespondPermission(rawID, optionID)
@@ -2074,13 +2152,34 @@ func (p *ACPProcess) Close() error {
 	p.stopIdleTimer()
 	p.mu.Lock()
 	alreadyClosed := p.closed
+	isOpenAI := p.openai
+	cancel := p.openaiTurnCancel
 	pid := 0
 	if p.cmd != nil && p.cmd.Process != nil {
 		pid = p.cmd.Process.Pid
 	}
+	if isOpenAI && !alreadyClosed {
+		p.closed = true
+		p.pendingApprovals = nil
+		for id, ch := range p.openaiPendingPerms {
+			close(ch)
+			delete(p.openaiPendingPerms, id)
+		}
+		for ch := range p.subscribers {
+			close(ch)
+			delete(p.subscribers, ch)
+		}
+	}
 	p.mu.Unlock()
 
 	if alreadyClosed {
+		return nil
+	}
+	if isOpenAI {
+		if cancel != nil {
+			cancel()
+		}
+		close(p.done)
 		return nil
 	}
 

@@ -123,7 +123,7 @@ export function buildLaunchModels(
           description: m.description || `${p.name} built-in chat`,
         }));
       }
-      const isBuiltIn = /\b(app-server|stream-json)\b/.test(p.launch_cmd);
+      const isBuiltIn = /\b(app-server|stream-json)\b|^openai-api:/.test(p.launch_cmd);
       return [
         {
           id: p.id,

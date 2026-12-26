@@ -73,6 +73,8 @@ interface QuestionCardProps {
   onSubmit: (answerText: string) => void;
 }
 
+const CUSTOM_OPTION = -1;
+
 export function QuestionCard({ questions, disabled = false, onSubmit }: QuestionCardProps) {
   const defaults = useMemo(() => {
     const map: Record<number, number> = {};
@@ -84,13 +86,26 @@ export function QuestionCard({ questions, disabled = false, onSubmit }: Question
   }, [questions]);
 
   const [selected, setSelected] = useState<Record<number, number>>(defaults);
+  const [customText, setCustomText] = useState<Record<number, string>>({});
   const [submitted, setSubmitted] = useState(false);
 
   if (questions.length === 0 || submitted) return null;
 
+  const canSubmit =
+    !disabled &&
+    questions.every((_, qi) => {
+      if (selected[qi] !== CUSTOM_OPTION) return true;
+      return (customText[qi] ?? '').trim().length > 0;
+    });
+
   function handleSubmit() {
+    if (!canSubmit) return;
     const lines = questions.map((q, qi) => {
       const chosenIdx = selected[qi] ?? q.options[0]?.index;
+      if (chosenIdx === CUSTOM_OPTION) {
+        const text = (customText[qi] ?? '').trim();
+        return questions.length === 1 ? text : `${qi + 1}. ${q.prompt} -> ${text}`;
+      }
       const opt = q.options.find((o) => o.index === chosenIdx) ?? q.options[0];
       if (questions.length === 1) {
         return `[${opt.index}] ${opt.label}`;
@@ -149,13 +164,73 @@ export function QuestionCard({ questions, disabled = false, onSubmit }: Question
                     </button>
                   );
                 })}
+                {(() => {
+                  const active = activeIdx === CUSTOM_OPTION;
+                  const nextIndex = (q.options[q.options.length - 1]?.index ?? q.options.length) + 1;
+                  return (
+                    <div
+                      onClick={() => {
+                        if (!disabled) setSelected((prev) => ({ ...prev, [qi]: CUSTOM_OPTION }));
+                      }}
+                      className={cn(
+                        'flex w-full cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-left text-xs transition-colors',
+                        active
+                          ? 'border-primary/50 bg-accent text-foreground'
+                          : 'border-border/70 bg-background/40 text-muted-foreground hover:border-border hover:bg-accent/50 hover:text-foreground',
+                      )}
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        aria-label="Other (write your own answer)"
+                        disabled={disabled}
+                        className={cn(
+                          'mt-0.5 flex size-3.5 shrink-0 cursor-pointer items-center justify-center rounded-full border',
+                          active ? 'border-primary' : 'border-muted-foreground/50',
+                        )}
+                      >
+                        {active && <span className="size-1.5 rounded-full bg-primary" />}
+                      </button>
+                      <div className="flex min-w-0 flex-1 flex-col gap-1.5">
+                        <span className="leading-relaxed">
+                          <span className="mr-1.5 font-mono text-[11px] text-muted-foreground">
+                            [{nextIndex}]
+                          </span>
+                          <span>Other (write your own)</span>
+                        </span>
+                        {active && (
+                          <input
+                            type="text"
+                            autoFocus
+                            disabled={disabled}
+                            value={customText[qi] ?? ''}
+                            onChange={(e) =>
+                              setCustomText((prev) => ({ ...prev, [qi]: e.target.value }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && canSubmit) {
+                                e.preventDefault();
+                                handleSubmit();
+                              }
+                            }}
+                            onClick={(e) => e.stopPropagation()}
+                            placeholder="Type your answer..."
+                            aria-label={`Custom answer for ${q.prompt}`}
+                            className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary/60 focus:outline-none"
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           );
         })}
       </div>
       <div className="mt-3 flex justify-end">
-        <Button size="sm" disabled={disabled} onClick={handleSubmit}>
+        <Button size="sm" disabled={!canSubmit} onClick={handleSubmit}>
           <SendHorizontal className="size-3.5" />
           Submit
         </Button>

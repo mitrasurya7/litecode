@@ -51,6 +51,21 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 	acpMgr.SetMCPServersProvider(func() []pty.MCPServer {
 		return loadEnabledACPMCPServers(store)
 	})
+	acpMgr.SetCustomProviderResolver(func(id string) (pty.OpenAIProviderConfig, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cp, err := store.GetCustomProvider(ctx, id)
+		if err != nil {
+			return pty.OpenAIProviderConfig{}, err
+		}
+		return pty.OpenAIProviderConfig{
+			ID:      cp.ID,
+			Name:    cp.Name,
+			BaseURL: cp.BaseURL,
+			APIKey:  cp.APIKey,
+			Model:   cp.Model,
+		}, nil
+	})
 
 	s := &Server{
 		store:     store,
@@ -374,6 +389,17 @@ func readCodexModelsCache(path string) []pty.ACPOption {
 func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
 	codexModels := s.codexModelsPayload()
 	providerModels := s.acpMgr.CachedProviderModels()
+	if cps, err := s.store.ListCustomProviders(r.Context()); err == nil && len(cps) > 0 {
+		for _, cp := range cps {
+			m := strings.TrimSpace(cp.Model)
+			if m == "" {
+				continue
+			}
+			providerModels["custom:"+cp.ID] = []pty.ACPOption{
+				{ID: m, Name: m, Description: cp.Name + " (OpenAI-compatible API)"},
+			}
+		}
+	}
 	models, modes := s.acpMgr.CachedMeta()
 	if len(models) > 0 {
 		writeJSON(w, http.StatusOK, map[string]any{

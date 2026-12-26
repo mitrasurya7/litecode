@@ -124,7 +124,7 @@ func hasDirEntries(dir string) bool {
 	return false
 }
 
-func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	out := make([]ProviderInfo, 0, len(knownProviders))
 	for _, p := range knownProviders {
 		_, err := pty.LookupCLI(p.cmd)
@@ -138,6 +138,24 @@ func (s *Server) handleListProviders(w http.ResponseWriter, _ *http.Request) {
 			InstallCmd: p.installCmd,
 			Installed:  err == nil,
 		})
+	}
+	if cps, err := s.store.ListCustomProviders(r.Context()); err == nil {
+		for _, cp := range cps {
+			mark := "AP"
+			if name := strings.TrimSpace(cp.Name); len(name) >= 2 {
+				mark = strings.ToUpper(name[:2])
+			}
+			launchCmd := pty.OpenAIAPICommandPrefix + cp.ID
+			out = append(out, ProviderInfo{
+				ID:        "custom:" + cp.ID,
+				Name:      cp.Name,
+				Command:   launchCmd,
+				LaunchCmd: launchCmd,
+				Kind:      "acp",
+				Mark:      mark,
+				Installed: true,
+			})
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string][]ProviderInfo{"providers": out})
 }

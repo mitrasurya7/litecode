@@ -188,7 +188,7 @@ function SplitResizeHandle({
 }
 
 function isAcpSession(session: Session): boolean {
-  return /\bacp\b|\bapp-server\b|\bstream-json\b/.test(session.agent_command);
+  return /\bacp\b|\bapp-server\b|\bstream-json\b|^openai-api:/.test(session.agent_command);
 }
 
 function isSessionWorking(session: Session, workingSessionIds: Record<string, boolean>): boolean {
