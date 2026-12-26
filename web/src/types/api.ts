@@ -1,3 +1,9 @@
+export const RESEARCH_WORKSPACE_ID = '__research__';
+
+export function isResearchWorkspace(workspaceId?: string | null): boolean {
+  return workspaceId === RESEARCH_WORKSPACE_ID;
+}
+
 export type SessionStatus = 'running' | 'idle' | 'completed' | 'error';
 
 export type PermissionMode =

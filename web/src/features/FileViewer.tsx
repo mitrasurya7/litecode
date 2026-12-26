@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Check,
   ChevronRight,
@@ -12,8 +12,10 @@ import {
   Maximize2,
   Minimize2,
   PanelRight,
+  Pencil,
   Plus,
   RefreshCw,
+  Save,
   WrapText,
   X,
 } from 'lucide-react';
@@ -30,6 +32,7 @@ interface FileViewerProps {
   session: Session;
   workspaceName?: string;
   path: string;
+  editable?: boolean;
   expanded?: boolean;
   onToggleExpand?: () => void;
   onSelectPath: (path: string) => void;
@@ -43,10 +46,36 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+// Track fenced code blocks inside Markdown files so bash/ts/go/text blocks highlight properly.
+function highlightContentLines(
+  content: string,
+  lang: string,
+  isMarkdown: boolean,
+  trimTrailingNewline: boolean,
+): ReactNode[] {
+  const source = trimTrailingNewline ? content.replace(/\r?\n$/, '') : content;
+  const rawLines = source.split(/\r?\n/);
+  let fenceLang: string | null = null;
+  return rawLines.map((line) => {
+    if (isMarkdown) {
+      const fence = /^\s*```([\w-]*)/.exec(line);
+      if (fence) {
+        fenceLang = fenceLang === null ? (fence[1] || 'text').toLowerCase() : null;
+        return <span className="text-neutral-500">{line}</span>;
+      }
+      if (fenceLang !== null) {
+        return line ? highlightLine(line, fenceLang) : ' ';
+      }
+    }
+    return line ? highlightLine(line, lang) : ' ';
+  });
+}
+
 export function FileViewer({
   session,
   workspaceName,
   path,
+  editable = false,
   expanded = false,
   onToggleExpand,
   onSelectPath,
@@ -60,6 +89,7 @@ export function FileViewer({
   const [wordWrap, setWordWrap] = useState(false);
   const [mdPreview, setMdPreview] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const editorRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isImage = isImageFile(path);
   const lang = getLang(path);
@@ -69,6 +99,10 @@ export function FileViewer({
   const [loading, setLoading] = useState(!isImage);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [savedFlash, setSavedFlash] = useState(false);
   const [imgVersion, setImgVersion] = useState(0);
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
   const [imgZoom, setImgZoom] = useState<'fit' | 'actual'>('fit');
@@ -98,6 +132,9 @@ export function FileViewer({
 
   useEffect(() => {
     setData(null);
+    setEditing(false);
+    setDraft('');
+    setSavedFlash(false);
     setImgDims(null);
     setImgZoom('fit');
     setError(null);
@@ -105,31 +142,79 @@ export function FileViewer({
     if (!isImage) void load();
   }, [load, isImage, isMarkdown]);
 
-  // Track fenced code blocks inside Markdown files so bash/ts/go/text blocks highlight properly.
+  useEffect(() => {
+    if (!editable) setEditing(false);
+  }, [editable]);
+
+  const canEdit = editable && !isImage && !!data && !data.binary && !data.truncated;
+  const isEditing = canEdit && editing;
+  const isDirty = isEditing && data !== null && draft !== data.content;
+
+  useEffect(() => {
+    if (isEditing) {
+      editorRef.current?.focus({ preventScroll: true });
+    }
+  }, [isEditing]);
+
+  function confirmDiscard(): boolean {
+    if (!isDirty) return true;
+    return window.confirm('Discard unsaved changes?');
+  }
+
+  function handleSelectFile(nextPath: string) {
+    if (nextPath === path) return;
+    if (!confirmDiscard()) return;
+    onSelectPath(nextPath);
+  }
+
+  function handleCloseViewer() {
+    if (!confirmDiscard()) return;
+    onClose();
+  }
+
+  function startEdit() {
+    if (!canEdit || !data) return;
+    setDraft(data.content);
+    setMdPreview(false);
+    setEditing(true);
+    setError(null);
+  }
+
+  function cancelEdit() {
+    if (!confirmDiscard()) return;
+    setEditing(false);
+    setDraft('');
+  }
+
+  async function handleSave() {
+    if (!isEditing || saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const updated = await api.writeSessionFile(session.id, path, draft);
+      setData(updated);
+      setDraft(updated.content);
+      setSavedFlash(true);
+      setTimeout(() => setSavedFlash(false), 1200);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save file');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const renderedLines = useMemo(() => {
     if (!data || data.binary) return [];
-    const rawLines = data.content.replace(/\n$/, '').split('\n');
-    let fenceLang: string | null = null;
-    return rawLines.map((line) => {
-      if (isMarkdown) {
-        const fence = /^\s*```([\w-]*)/.exec(line);
-        if (fence) {
-          if (fenceLang === null) {
-            fenceLang = (fence[1] || 'text').toLowerCase();
-          } else {
-            fenceLang = null;
-          }
-          return <span className="text-neutral-500">{line}</span>;
-        }
-        if (fenceLang !== null) {
-          return highlightLine(line, fenceLang);
-        }
-      }
-      return line ? highlightLine(line, lang) : ' ';
-    });
+    return highlightContentLines(data.content, lang, isMarkdown, true);
   }, [data, isMarkdown, lang]);
 
+  const draftLines = useMemo(() => {
+    if (!isEditing) return [];
+    return highlightContentLines(draft, lang, isMarkdown, false);
+  }, [isEditing, draft, isMarkdown, lang]);
+
   function closeTab(tabPath: string) {
+    if (tabPath === path && !confirmDiscard()) return;
     setOpenTabs((prev) => {
       const next = prev.filter((p) => p !== tabPath);
       if (next.length === 0) {
@@ -187,7 +272,7 @@ export function FileViewer({
               >
                 <button
                   type="button"
-                  onClick={() => onSelectPath(tabPath)}
+                  onClick={() => handleSelectFile(tabPath)}
                   className="flex cursor-pointer items-center gap-1.5"
                 >
                   {tabImg ? (
@@ -246,7 +331,7 @@ export function FileViewer({
           >
             <PanelRight className="size-4" />
           </Button>
-          <Button variant="ghost" size="icon-sm" title="Close file viewer" onClick={onClose}>
+          <Button variant="ghost" size="icon-sm" title="Close file viewer" onClick={handleCloseViewer}>
             <X className="size-4" />
           </Button>
         </div>
@@ -255,32 +340,108 @@ export function FileViewer({
       {/* Main Split Body */}
       <div className="flex min-h-0 flex-1">
         {/* Left: Breadcrumb + Toolbar + Code/Preview */}
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div className="@container flex min-w-0 flex-1 flex-col">
           <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-3 text-xs">
-            <div className="flex min-w-0 items-center gap-1 text-muted-foreground">
-              <span className="shrink-0 truncate">{workspaceName || 'Worktree'}</span>
-              {segments.map((seg, idx) => (
-                <span key={idx} className="flex min-w-0 items-center gap-1">
-                  <ChevronRight className="size-3 shrink-0 opacity-50" />
-                  <span className={cn('truncate', idx === segments.length - 1 && 'font-medium text-foreground')}>
-                    {seg}
+            <div
+              title={`${workspaceName || 'Worktree'}/${path}`}
+              className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden text-muted-foreground"
+            >
+              <span className="hidden min-w-0 truncate @[500px]:inline">{workspaceName || 'Worktree'}</span>
+              {segments.map((seg, idx) => {
+                const isLast = idx === segments.length - 1;
+                return (
+                  <span
+                    key={idx}
+                    className={cn(
+                      'min-w-0 items-center gap-1',
+                      isLast ? 'flex' : 'hidden @[500px]:flex',
+                    )}
+                  >
+                    <ChevronRight
+                      className={cn(
+                        'size-3 shrink-0 opacity-50',
+                        isLast && 'hidden @[500px]:block',
+                      )}
+                    />
+                    <span className={cn('truncate', isLast && 'font-medium text-foreground')}>
+                      {seg}
+                    </span>
                   </span>
-                </span>
-              ))}
+                );
+              })}
               {isImage && imgDims && (
-                <span className="ml-2 shrink-0 font-mono text-[11px] text-muted-foreground/80">
+                <span className="ml-2 hidden shrink-0 font-mono text-[11px] text-muted-foreground/80 @[400px]:inline">
                   {imgDims.w}×{imgDims.h}
                 </span>
               )}
               {!isImage && data && (
-                <span className="ml-2 shrink-0 font-mono text-[11px] text-muted-foreground/80">
+                <span className="ml-2 hidden shrink-0 font-mono text-[11px] text-muted-foreground/80 @[400px]:inline">
                   {formatBytes(data.size)}
+                </span>
+              )}
+              {isDirty && (
+                <span
+                  title="Unsaved changes"
+                  className="ml-2 shrink-0 rounded bg-warning/15 p-1 text-[10px] font-medium text-warning @[360px]:px-1.5 @[360px]:py-0.5"
+                >
+                  <span className="hidden @[360px]:inline">Unsaved</span>
+                  <span className="block size-1.5 rounded-full bg-warning @[360px]:hidden" aria-label="Unsaved changes" />
+                </span>
+              )}
+              {savedFlash && !isDirty && (
+                <span className="ml-2 shrink-0 text-[10px] font-medium text-success">
+                  Saved
                 </span>
               )}
             </div>
 
             <div className="flex shrink-0 items-center gap-1">
-              <OpenInIDEMenu path={fullAbsPath} onError={onError} />
+              {canEdit && !isEditing && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  title="Edit file"
+                  aria-label="Edit file"
+                  onClick={startEdit}
+                  className="h-7 w-7 px-0 @[620px]:w-auto @[620px]:px-2"
+                >
+                  <Pencil className="size-3.5" />
+                  <span className="hidden @[620px]:inline">Edit</span>
+                </Button>
+              )}
+              {isEditing && (
+                <>
+                  <Button
+                    variant="default"
+                    size="xs"
+                    title="Save file (Ctrl+S)"
+                    aria-label="Save file"
+                    onClick={() => void handleSave()}
+                    disabled={saving || !isDirty}
+                    className="h-7 w-7 px-0 @[620px]:w-auto @[620px]:px-2"
+                  >
+                    {saving ? <Loader2 className="size-3.5 animate-spin" /> : <Save className="size-3.5" />}
+                    <span className="hidden @[620px]:inline">Save</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    title="Cancel editing"
+                    aria-label="Cancel editing"
+                    onClick={cancelEdit}
+                    disabled={saving}
+                    className="h-7 w-7 px-0 @[620px]:w-auto @[620px]:px-2"
+                  >
+                    <X className="size-3.5" />
+                    <span className="hidden @[620px]:inline">Cancel</span>
+                  </Button>
+                </>
+              )}
+              <OpenInIDEMenu
+                path={fullAbsPath}
+                onError={onError}
+                labelClassName="hidden @[620px]:inline"
+              />
               {isImage && (
                 <Button
                   variant="ghost"
@@ -309,6 +470,7 @@ export function FileViewer({
                   size="icon-sm"
                   title={mdPreview ? 'View source' : 'Preview Markdown'}
                   aria-pressed={mdPreview}
+                  disabled={isEditing}
                   onClick={() => setMdPreview((v) => !v)}
                   className={cn(mdPreview && 'bg-accent text-foreground')}
                 >
@@ -337,7 +499,11 @@ export function FileViewer({
                 variant="ghost"
                 size="icon-sm"
                 title="Refresh"
-                onClick={() => void load()}
+                onClick={() => {
+                  if (!confirmDiscard()) return;
+                  setEditing(false);
+                  void load();
+                }}
                 disabled={!isImage && loading}
               >
                 <RefreshCw className={cn('size-3.5', !isImage && loading && 'animate-spin')} />
@@ -388,7 +554,7 @@ export function FileViewer({
               <p className="p-4 text-xs text-muted-foreground">
                 Binary file ({formatBytes(data.size)}) — preview is not available.
               </p>
-            ) : mdPreview && data ? (
+            ) : !isEditing && mdPreview && data ? (
               <div className="mx-auto max-w-3xl px-8 py-6">
                 <MarkdownMessage
                   text={data.content}
@@ -396,23 +562,56 @@ export function FileViewer({
                   onOpenFile={onSelectPath}
                 />
               </div>
-            ) : data && data.content === '' ? (
+            ) : !isEditing && data && data.content === '' ? (
               <p className="p-4 text-xs text-muted-foreground">Empty file.</p>
             ) : (
-              <table className="w-full border-collapse py-2 font-mono text-[12.5px] leading-[1.6]">
-                <tbody>
-                  {renderedLines.map((node, i) => (
-                    <tr key={i} className="hover:bg-accent/25">
-                      <td className="w-12 select-none px-3 text-right text-[11px] tabular-nums text-muted-foreground/45">
+              <div
+                className={cn(
+                  'relative min-h-full font-mono text-[12.5px] leading-[20px] [tab-size:4]',
+                  wordWrap ? 'w-full' : 'w-max min-w-full',
+                )}
+              >
+                <div
+                  aria-hidden={isEditing || undefined}
+                  className={cn('py-2', isEditing && 'pointer-events-none select-none')}
+                >
+                  {(isEditing ? draftLines : renderedLines).map((node, i) => (
+                    <div key={i} className={cn('flex', !isEditing && 'hover:bg-accent/25')}>
+                      <span className="w-12 shrink-0 select-none pl-1 pr-3 text-right text-[11px] leading-[20px] tabular-nums text-muted-foreground/45">
                         {i + 1}
-                      </td>
-                      <td className={cn('pr-6 pl-1 text-foreground/90', wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre')}>
+                      </span>
+                      <span
+                        className={cn(
+                          'pl-1 pr-6 text-foreground/90',
+                          wordWrap ? 'min-w-0 flex-1 whitespace-pre-wrap break-words' : 'whitespace-pre',
+                        )}
+                      >
                         {node}
-                      </td>
-                    </tr>
+                      </span>
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+                {isEditing && (
+                  <textarea
+                    ref={editorRef}
+                    aria-label={`Edit ${path}`}
+                    value={draft}
+                    wrap={wordWrap ? 'soft' : 'off'}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+                        e.preventDefault();
+                        void handleSave();
+                      }
+                    }}
+                    spellCheck={false}
+                    className={cn(
+                      'absolute top-0 left-12 m-0 h-full w-[calc(100%-3rem)] resize-none overflow-hidden border-0 bg-transparent py-2 pl-1 pr-6 font-mono text-[12.5px] leading-[20px] text-transparent caret-foreground outline-none [tab-size:4] selection:bg-foreground/15 selection:text-transparent',
+                      wordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre',
+                    )}
+                  />
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -451,7 +650,7 @@ export function FileViewer({
             <WorktreeFileTree
               sessionId={session.id}
               selectedPath={path}
-              onSelectFile={onSelectPath}
+              onSelectFile={handleSelectFile}
               searchQuery={searchQuery}
               hideHeader
               refreshKey={refreshKey}

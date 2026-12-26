@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronDown, Folder, FolderPlus, GitBranch, Split } from 'lucide-react';
+import { Brain, Check, ChevronDown, Folder, FolderPlus, GitBranch, Split } from 'lucide-react';
 import { api } from '../api';
 import { Composer, formatPromptWithAttachments } from '../components/Composer';
 import {
@@ -10,11 +10,20 @@ import {
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { Button } from '../components/ui/button';
 import { cn, usePopover } from '../lib/utils';
-import type { ACPOption, PermissionMode, ProviderInfo, Skill, UploadedAttachment, Workspace } from '../types/api';
+import {
+  RESEARCH_WORKSPACE_ID,
+  type ACPOption,
+  type PermissionMode,
+  type ProviderInfo,
+  type Skill,
+  type UploadedAttachment,
+  type Workspace,
+} from '../types/api';
 
 interface NewThreadComposerProps {
   workspaces: Workspace[];
   selectedWorkspace: Workspace | null;
+  isResearch?: boolean;
   selectedSubpath?: string;
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
@@ -45,6 +54,7 @@ interface NewThreadComposerProps {
 export function NewThreadComposer({
   workspaces,
   selectedWorkspace,
+  isResearch = false,
   selectedSubpath = '',
   acpModels,
   codexModels = [],
@@ -77,9 +87,9 @@ export function NewThreadComposer({
     setSelectedModelId(defaultModelId);
   }, [defaultModelId]);
 
-  const subRepos = selectedWorkspace?.sub_repos ?? [];
+  const subRepos = isResearch ? [] : (selectedWorkspace?.sub_repos ?? []);
   const activeSubpath = subRepos.includes(selectedSubpath) ? selectedSubpath : '';
-  const isGitRepo = selectedWorkspace?.is_git_repo !== false || Boolean(activeSubpath);
+  const isGitRepo = !isResearch && (selectedWorkspace?.is_git_repo !== false || Boolean(activeSubpath));
 
   useEffect(() => {
     if (!isGitRepo && useWorktree) {
@@ -88,7 +98,7 @@ export function NewThreadComposer({
   }, [isGitRepo, useWorktree]);
 
   useEffect(() => {
-    if (!selectedWorkspace || !isGitRepo) {
+    if (isResearch || !selectedWorkspace || !isGitRepo) {
       setBranches(['HEAD']);
       return;
     }
@@ -141,7 +151,7 @@ export function NewThreadComposer({
   }
 
   async function submit() {
-    if (!selectedWorkspace) {
+    if (!isResearch && !selectedWorkspace) {
       onOpenAddRepo();
       return;
     }
@@ -154,14 +164,14 @@ export function NewThreadComposer({
         isPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
       const fullPrompt = formatPromptWithAttachments(prompt, attachments);
       await onLaunch(
-        selectedWorkspace.id,
+        isResearch ? RESEARCH_WORKSPACE_ID : selectedWorkspace!.id,
         fullPrompt,
         effectiveCommand,
         modelToSend,
         modeToSend,
         permissionMode,
-        isGitRepo ? useWorktree : false,
-        activeSubpath || undefined,
+        !isResearch && isGitRepo ? useWorktree : false,
+        !isResearch ? (activeSubpath || undefined) : undefined,
       );
       setPrompt('');
       setAttachments([]);
@@ -177,26 +187,30 @@ export function NewThreadComposer({
       <div className="w-full max-w-[680px]">
         <div className="mb-6">
           <h2 className="text-xl font-semibold tracking-tight">
-            {selectedWorkspace
-              ? `New thread in ${selectedWorkspace.name}${activeSubpath ? ` / ${activeSubpath}` : ''}`
-              : 'Add a folder to begin'}
+            {isResearch
+              ? 'Research & Reasoning'
+              : selectedWorkspace
+                ? `New thread in ${selectedWorkspace.name}${activeSubpath ? ` / ${activeSubpath}` : ''}`
+                : 'Add a folder to begin'}
           </h2>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            {!selectedWorkspace
-              ? 'Add any local folder or Git repository to start coding with agents.'
-              : !isGitRepo
-                ? subRepos.length > 0
-                  ? 'Parent folder (no Git). Pick a subfolder below for isolated worktrees, or plan here and spawn sub-agents.'
-                  : 'Runs directly in this local folder (Git is not required).'
-                : useWorktree
-                  ? activeSubpath
-                    ? `Isolated git worktree for ${activeSubpath} — sibling repos in ${selectedWorkspace.name} remain readable for reference.`
-                    : 'This thread will run on its own branch inside an isolated git worktree.'
-                  : 'Runs directly in your local folder, or toggle Isolated worktree to branch off.'}
+            {isResearch
+              ? 'Discuss ideas, reason through problems, or explore topics without opening a project.'
+              : !selectedWorkspace
+                ? 'Add any local folder or Git repository to start coding with agents.'
+                : !isGitRepo
+                  ? subRepos.length > 0
+                    ? 'Parent folder (no Git). Pick a subfolder below for isolated worktrees, or plan here and spawn sub-agents.'
+                    : 'Runs directly in this local folder (Git is not required).'
+                  : useWorktree
+                    ? activeSubpath
+                      ? `Isolated git worktree for ${activeSubpath} — sibling repos in ${selectedWorkspace.name} remain readable for reference.`
+                      : 'This thread will run on its own branch inside an isolated git worktree.'
+                    : 'Runs directly in your local folder, or toggle Isolated worktree to branch off.'}
           </p>
         </div>
 
-        {workspaces.length === 0 ? (
+        {!isResearch && workspaces.length === 0 ? (
           <Button variant="outline" onClick={onOpenAddRepo}>
             <FolderPlus className="size-4" />
             Add repository
@@ -213,7 +227,11 @@ export function NewThreadComposer({
               onAttachmentsChange={setAttachments}
               submitting={submitting}
               rows={3}
-              placeholder="Ask anything, or leave blank to open an interactive session…"
+              placeholder={
+                isResearch
+                  ? 'Ask anything, brainstorm, or start a research discussion…'
+                  : 'Ask anything, or leave blank to open an interactive session…'
+              }
               toolbar={
                 <ModelPickerPopover
                   models={pickerModels}
@@ -233,42 +251,45 @@ export function NewThreadComposer({
               <RepoSelect
                 workspaces={workspaces}
                 selected={selectedWorkspace}
+                isResearch={isResearch}
                 onSelect={(id) => {
                   onSelectWorkspace(id);
                   onSelectSubpath?.('');
                 }}
                 onAdd={onOpenAddRepo}
               />
-              {subRepos.length > 0 && onSelectSubpath && (
+              {!isResearch && subRepos.length > 0 && onSelectSubpath && (
                 <SubRepoSelect
                   subRepos={subRepos}
                   value={activeSubpath}
                   onChange={onSelectSubpath}
                 />
               )}
-              <Button
-                variant="ghost"
-                size="xs"
-                disabled={!isGitRepo}
-                onClick={() => isGitRepo && setUseWorktree((v) => !v)}
-                title={
-                  !isGitRepo
-                    ? 'Runs directly in this folder (initialize Git to enable isolated worktrees)'
-                    : useWorktree
-                      ? 'Runs in an isolated git worktree on a new branch (click to switch to Local)'
-                      : 'Runs directly in the main project folder (click to switch to Isolated worktree)'
-                }
-                className={cn(
-                  isGitRepo && useWorktree
-                    ? 'bg-accent/60 text-foreground'
-                    : 'text-muted-foreground hover:text-foreground',
-                )}
-              >
-                {isGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
-                {isGitRepo && useWorktree ? 'Isolated worktree' : 'Local'}
-              </Button>
+              {!isResearch && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={!isGitRepo}
+                  onClick={() => isGitRepo && setUseWorktree((v) => !v)}
+                  title={
+                    !isGitRepo
+                      ? 'Runs directly in this folder (initialize Git to enable isolated worktrees)'
+                      : useWorktree
+                        ? 'Runs in an isolated git worktree on a new branch (click to switch to Local)'
+                        : 'Runs directly in the main project folder (click to switch to Isolated worktree)'
+                  }
+                  className={cn(
+                    isGitRepo && useWorktree
+                      ? 'bg-accent/60 text-foreground'
+                      : 'text-muted-foreground hover:text-foreground',
+                  )}
+                >
+                  {isGitRepo && useWorktree ? <Split className="size-3.5" /> : <Folder className="size-3.5" />}
+                  {isGitRepo && useWorktree ? 'Isolated worktree' : 'Local'}
+                </Button>
+              )}
               <div className="ml-auto flex items-center gap-1">
-                {isGitRepo && useWorktree && (
+                {!isResearch && isGitRepo && useWorktree && (
                   <BranchSelect
                     branches={branches}
                     value={branches.includes(baseBranch) ? baseBranch : 'HEAD'}
@@ -352,11 +373,13 @@ function BranchSelect({
 function RepoSelect({
   workspaces,
   selected,
+  isResearch,
   onSelect,
   onAdd,
 }: {
   workspaces: Workspace[];
   selected: Workspace | null;
+  isResearch: boolean;
   onSelect: (id: string) => void;
   onAdd: () => void;
 }) {
@@ -364,12 +387,31 @@ function RepoSelect({
   return (
     <div ref={ref} className="relative">
       <Button variant="ghost" size="xs" onClick={() => setOpen((v) => !v)} className="text-foreground/90">
-        <Folder className="size-3.5" />
-        {selected?.name ?? 'Select repository'}
+        {isResearch ? <Brain className="size-3.5" /> : <Folder className="size-3.5" />}
+        {isResearch ? 'Research' : (selected?.name ?? 'Select repository')}
         <ChevronDown className="size-3 text-muted-foreground" />
       </Button>
       {open && (
         <div className="absolute left-0 top-full z-50 mt-1 w-56 rounded-lg border border-border bg-popover p-1 shadow-lg">
+          <button
+            type="button"
+            title="Standalone reasoning & research discussion without a project"
+            onClick={() => {
+              onSelect(RESEARCH_WORKSPACE_ID);
+              setOpen(false);
+            }}
+            className={cn(
+              'flex h-8 w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2 text-left text-xs',
+              isResearch ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
+            )}
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <Brain className="size-3.5 shrink-0 text-muted-foreground" />
+              <span className="truncate">Research</span>
+            </span>
+            <span className="shrink-0 text-[10px] text-muted-foreground">No project</span>
+          </button>
+          {workspaces.length > 0 && <div className="my-1 h-px bg-border" />}
           {workspaces.map((w) => (
             <button
               key={w.id}
@@ -381,7 +423,7 @@ function RepoSelect({
               }}
               className={cn(
                 'flex h-8 w-full cursor-pointer items-center gap-2 rounded-md px-2 text-left text-xs',
-                w.id === selected?.id ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
+                !isResearch && w.id === selected?.id ? 'bg-accent text-accent-foreground' : 'text-popover-foreground hover:bg-accent/60',
               )}
             >
               <Folder className="size-3.5 shrink-0 text-muted-foreground" />

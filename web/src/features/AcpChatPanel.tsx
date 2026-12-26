@@ -499,7 +499,7 @@ export function AcpChatPanel({
       }
       setInterrupting(false);
       setConnState('closed');
-      if (!opened && sessionChanged) {
+      if (!opened) {
         // Live stream not available (e.g. server restarted) — show persisted history.
         void loadPersistedHistory();
       }

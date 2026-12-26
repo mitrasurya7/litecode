@@ -157,12 +157,73 @@ function renderInline(
   return nodes;
 }
 
+type TableAlign = 'left' | 'center' | 'right';
+
 type Block =
   | { kind: 'code'; lang: string; content: string; closed: boolean }
   | { kind: 'heading'; level: number; text: string }
+  | { kind: 'table'; headers: string[]; aligns: TableAlign[]; rows: string[][] }
   | { kind: 'ul'; items: { text: string; indent: number }[] }
   | { kind: 'ol'; items: string[] }
   | { kind: 'p'; text: string };
+
+function splitTableRow(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) {
+    let backslashes = 0;
+    for (let k = s.length - 2; k >= 0 && s[k] === '\\'; k--) backslashes++;
+    if (backslashes % 2 === 0) s = s.slice(0, -1);
+  }
+
+  const cells: string[] = [];
+  let cell = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && s[i + 1] === '|') {
+      cell += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cell += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cell.trim());
+      cell = '';
+      continue;
+    }
+    cell += ch;
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+function parseTableAlign(line: string): TableAlign[] | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const aligns: TableAlign[] = [];
+  for (const c of cells) {
+    if (!/^:?-{1,}:?$/.test(c)) return null;
+    if (c.startsWith(':') && c.endsWith(':')) aligns.push('center');
+    else if (c.endsWith(':')) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+function parseTableHeader(lines: string[], idx: number): { headers: string[]; aligns: TableAlign[] } | null {
+  if (idx + 1 >= lines.length || !lines[idx].includes('|')) return null;
+  const aligns = parseTableAlign(lines[idx + 1]);
+  if (!aligns) return null;
+  const headers = splitTableRow(lines[idx]);
+  if (headers.length !== aligns.length) return null;
+  return { headers, aligns };
+}
 
 function parseBlocks(raw: string): Block[] {
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -251,6 +312,27 @@ function parseBlocks(raw: string): Block[] {
       continue;
     }
 
+    // GFM table (header row + delimiter row + optional body rows)
+    const tableHead = parseTableHeader(lines, i);
+    if (tableHead) {
+      const { headers, aligns } = tableHead;
+      const rows: string[][] = [];
+      i += 2;
+      while (
+        i < lines.length &&
+        lines[i].trim() !== '' &&
+        lines[i].includes('|') &&
+        !/^\s*```/.test(lines[i])
+      ) {
+        const rawRow = splitTableRow(lines[i]);
+        const row = headers.map((_, col) => rawRow[col] ?? '');
+        rows.push(row);
+        i++;
+      }
+      blocks.push({ kind: 'table', headers, aligns, rows });
+      continue;
+    }
+
     // Paragraph (join consecutive plain lines)
     const pLines: string[] = [];
     while (
@@ -259,7 +341,8 @@ function parseBlocks(raw: string): Block[] {
       !/^\s*```/.test(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !parseTableHeader(lines, i)
     ) {
       pLines.push(lines[i]);
       i++;
@@ -352,6 +435,44 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
             <h3 key={k} className={cls}>
               {renderInline(b.text, k, onOpenFile, basePaths)}
             </h3>
+          );
+        }
+        if (b.kind === 'table') {
+          const alignClass = (a: TableAlign) =>
+            a === 'center' ? 'text-center' : a === 'right' ? 'text-right tabular-nums' : 'text-left';
+          return (
+            <div key={k} className="overflow-x-auto rounded-lg border border-border bg-card">
+              <table className="w-full border-collapse text-[13px] leading-relaxed">
+                <thead className="border-b border-border bg-muted/40 text-[12px] font-semibold text-foreground">
+                  <tr>
+                    {b.headers.map((h, col) => (
+                      <th
+                        key={`${k}-h-${col}`}
+                        className={`whitespace-nowrap px-3 py-2 ${alignClass(b.aligns[col])}`}
+                      >
+                        {renderInline(h, `${k}-h-${col}`, onOpenFile, basePaths)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                {b.rows.length > 0 && (
+                  <tbody className="divide-y divide-border/70">
+                    {b.rows.map((row, r) => (
+                      <tr key={`${k}-r-${r}`} className="transition-colors hover:bg-muted/25">
+                        {row.map((cell, col) => (
+                          <td
+                            key={`${k}-r-${r}-c-${col}`}
+                            className={`px-3 py-2 align-top ${alignClass(b.aligns[col])}`}
+                          >
+                            {renderInline(cell, `${k}-r-${r}-c-${col}`, onOpenFile, basePaths)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                )}
+              </table>
+            </div>
           );
         }
         if (b.kind === 'ul') {

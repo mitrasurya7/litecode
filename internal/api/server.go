@@ -33,6 +33,7 @@ type Server struct {
 	upgrader        websocket.Upgrader
 	skillsDir       string
 	skillsDirCustom bool
+	researchDir     string
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -71,6 +72,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/dialog/folder", s.handlePickFolder)
 		r.Post("/attachments", s.handleUploadAttachment)
 		r.Get("/attachments/{name}", s.handleGetAttachment)
+		r.Post("/clipboard/image", s.handleClipboardImage)
 		r.Get("/ides", s.handleListIDEs)
 		r.Get("/shells", s.handleListShells)
 		r.Post("/open", s.handleOpenInIDE)
@@ -122,6 +124,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/sessions/{id}/files", s.handleSessionFiles)
 		r.Get("/sessions/{id}/search-files", s.handleSessionSearchFiles)
 		r.Get("/sessions/{id}/file", s.handleSessionFile)
+		r.Put("/sessions/{id}/file", s.handleUpdateSessionFile)
 		r.Get("/sessions/{id}/file/raw", s.handleSessionFileRaw)
 		r.Post("/sessions/{id}/merge", s.handleSessionMerge)
 		r.Delete("/sessions/{id}", s.handleDeleteSession)
@@ -424,19 +427,65 @@ func (s *Server) handleACPLogout(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
 }
 
+func (s *Server) SetResearchDir(dir string) {
+	s.researchDir = dir
+}
+
+func (s *Server) defaultResearchDir() string {
+	if s.researchDir != "" {
+		return s.researchDir
+	}
+	return filepath.Join(filepath.Dir(s.acpMgr.Home()), "research")
+}
+
+func (s *Server) ensureResearchWorkspace(ctx context.Context) (db.Workspace, error) {
+	dir := s.defaultResearchDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return db.Workspace{}, fmt.Errorf("create research directory: %w", err)
+	}
+	ws, err := s.store.GetWorkspace(ctx, db.ResearchWorkspaceID)
+	if err == nil {
+		if ws.RepoPath != "" {
+			_ = os.MkdirAll(ws.RepoPath, 0o755)
+		}
+		return ws, nil
+	}
+	if !errors.Is(err, db.ErrNotFound) {
+		return db.Workspace{}, err
+	}
+	ws, err = s.store.CreateWorkspace(ctx, db.Workspace{
+		ID:       db.ResearchWorkspaceID,
+		Name:     "Research",
+		RepoPath: dir,
+	})
+	if err != nil {
+		// Handle concurrent creation cleanly.
+		if existing, getErr := s.store.GetWorkspace(ctx, db.ResearchWorkspaceID); getErr == nil {
+			return existing, nil
+		}
+		return db.Workspace{}, err
+	}
+	return ws, nil
+}
+
 func (s *Server) handleListWorkspaces(w http.ResponseWriter, r *http.Request) {
 	list, err := s.store.ListWorkspaces(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	for i := range list {
-		list[i].IsGitRepo = git.ValidateRepo(r.Context(), list[i].RepoPath) == nil
-		if !list[i].IsGitRepo {
-			list[i].SubRepos = git.DiscoverSubRepos(r.Context(), list[i].RepoPath)
+	filtered := make([]db.Workspace, 0, len(list))
+	for _, ws := range list {
+		if ws.ID == db.ResearchWorkspaceID {
+			continue
 		}
+		ws.IsGitRepo = git.ValidateRepo(r.Context(), ws.RepoPath) == nil
+		if !ws.IsGitRepo {
+			ws.SubRepos = git.DiscoverSubRepos(r.Context(), ws.RepoPath)
+		}
+		filtered = append(filtered, ws)
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, filtered)
 }
 
 type createWorkspaceRequest struct {
@@ -509,6 +558,10 @@ func (s *Server) handleCreateWorkspace(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	if id == db.ResearchWorkspaceID {
+		writeError(w, http.StatusBadRequest, "cannot delete built-in research workspace")
+		return
+	}
 	ws, err := s.store.GetWorkspace(r.Context(), id)
 	if errors.Is(err, db.ErrNotFound) {
 		writeError(w, http.StatusNotFound, "workspace not found")
@@ -577,6 +630,10 @@ func (s *Server) resolveSessionBranches(ctx context.Context, sessions []db.Sessi
 		if ap, ok := approvals[sess.ID]; ok {
 			sess.PendingApproval = ap.Title
 			sess.PendingApprovalCount = ap.Count
+		}
+		if sess.WorkspaceID == db.ResearchWorkspaceID {
+			sess.BranchName = "research"
+			continue
 		}
 		repoPath := repoByWS[sess.WorkspaceID]
 		originRepo := sessionOriginRepo(repoPath, *sess)
@@ -721,19 +778,32 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if req.WorkspaceID == "" || req.AgentCommand == "" {
-		writeError(w, http.StatusBadRequest, "workspace_id and agent_command are required")
+	if req.AgentCommand == "" {
+		writeError(w, http.StatusBadRequest, "agent_command is required")
 		return
 	}
 
-	ws, err := s.store.GetWorkspace(r.Context(), req.WorkspaceID)
-	if errors.Is(err, db.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "workspace not found")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	isResearch := req.WorkspaceID == "" || req.WorkspaceID == db.ResearchWorkspaceID
+	var ws db.Workspace
+	if isResearch {
+		req.WorkspaceID = db.ResearchWorkspaceID
+		var err error
+		ws, err = s.ensureResearchWorkspace(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		var err error
+		ws, err = s.store.GetWorkspace(r.Context(), req.WorkspaceID)
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 
 	title := strings.TrimSpace(req.Title)
@@ -747,25 +817,43 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	launchCmd := buildAgentCommand(req.AgentCommand, req.Prompt)
 
-	originRepo, repoSubpath, err := resolveRepoSubpath(ws.RepoPath, req.RepoSubpath)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+	var originRepo, repoSubpath string
+	if isResearch {
+		if strings.TrimSpace(req.RepoSubpath) != "" {
+			writeError(w, http.StatusBadRequest, "repo_subpath is not supported for research threads")
+			return
+		}
+		originRepo = ws.RepoPath
+	} else {
+		var err error
+		originRepo, repoSubpath, err = resolveRepoSubpath(ws.RepoPath, req.RepoSubpath)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 
 	id := newID()
 	useWorktree := req.UseWorktree != nil && *req.UseWorktree
+	if isResearch && useWorktree {
+		writeError(w, http.StatusBadRequest, "research threads do not use git worktrees")
+		return
+	}
 	worktreePath := originRepo
 	branchName := ""
-	if parentSess != nil && !useWorktree && parentSess.RepoSubpath == repoSubpath {
-		worktreePath = parentSess.WorktreePath
-		branchName = parentSess.BranchName
-	}
-	if !useWorktree {
-		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
-			branchName = cur
-		} else if branchName == "" {
-			branchName = "local"
+	if isResearch {
+		branchName = "research"
+	} else {
+		if parentSess != nil && !useWorktree && parentSess.RepoSubpath == repoSubpath {
+			worktreePath = parentSess.WorktreePath
+			branchName = parentSess.BranchName
+		}
+		if !useWorktree {
+			if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+				branchName = cur
+			} else if branchName == "" {
+				branchName = "local"
+			}
 		}
 	}
 	if useWorktree {
@@ -822,7 +910,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if req.Prompt != "" {
 		skillPrefix, skillFingerprints = s.buildSkillContextPrefix(r.Context(), worktreePath, req.Prompt, nil, true)
 	}
-	wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+	var wsPrefix string
+	if isResearch {
+		wsPrefix = "Session context: This is a standalone Research & Reasoning discussion thread (not bound to a project repository). Focus on reasoning, technical analysis, brainstorming, and answering clearly without assuming a local codebase unless the user shares one."
+	} else {
+		wsPrefix = buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+	}
 	contextPrefix := combineContextPrefixes(wsPrefix, skillPrefix)
 
 	if pty.IsACPCommand(req.AgentCommand) {
@@ -929,6 +1022,9 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sess.WorkspaceID == db.ResearchWorkspaceID {
+		_ = os.MkdirAll(sess.WorktreePath, 0o755)
+	}
 	if _, err := os.Stat(sess.WorktreePath); err != nil {
 		writeError(w, http.StatusGone, "session worktree no longer exists")
 		return
@@ -1101,7 +1197,7 @@ type wsClientMessage struct {
 func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if acpProc, err := s.acpMgr.Get(id); err == nil {
-		s.streamACP(w, r, acpProc)
+		s.streamACP(w, r, id, acpProc)
 		return
 	}
 
@@ -1186,14 +1282,29 @@ func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 	<-writeDone
 }
 
-func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, proc *pty.ACPProcess) {
+func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID string, proc *pty.ACPProcess) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
 
-	snapshot, ch, unsub := proc.Subscribe()
+	snapshot, ch, unsub := proc.SubscribeWithHistory(func() []pty.ACPEvent {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		rawList, err := s.store.ListSessionEvents(ctx, sessionID)
+		if err != nil || len(rawList) == 0 {
+			return nil
+		}
+		events := make([]pty.ACPEvent, 0, len(rawList))
+		for _, raw := range rawList {
+			var ev pty.ACPEvent
+			if json.Unmarshal([]byte(raw), &ev) == nil {
+				events = append(events, ev)
+			}
+		}
+		return events
+	})
 	defer unsub()
 
 	writeDone := make(chan struct{})
@@ -1277,7 +1388,7 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := git.ValidateRepo(r.Context(), sess.WorktreePath); err != nil {
+	if sess.WorkspaceID == db.ResearchWorkspaceID || git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session_id":  sess.ID,
 			"branch_name": sess.BranchName,
@@ -1327,6 +1438,10 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sess.WorkspaceID == db.ResearchWorkspaceID {
+		writeError(w, http.StatusBadRequest, "research threads cannot be merged")
+		return
+	}
 	ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

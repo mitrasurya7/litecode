@@ -150,6 +150,16 @@ export function SettingsDialog({
                   onChange={(v) => onUpdatePrefs({ confirmDelete: v })}
                 />
               </Field>
+              <Field
+                label="Allow file editing"
+                hint="Enable editing text files directly in the file viewer (disabled by default)."
+              >
+                <Toggle
+                  ariaLabel="Allow file editing"
+                  checked={prefs.allowFileEditing}
+                  onChange={(v) => onUpdatePrefs({ allowFileEditing: v })}
+                />
+              </Field>
               <Field label="Default model for new threads" hint="Pre-selected in the new thread composer.">
                 <Select
                   ariaLabel="Default model for new threads"
@@ -290,7 +300,7 @@ export function SettingsDialog({
               <div className="flex items-center gap-2.5">
                 <LiteCodeLogo className="size-7" />
                 <p className="font-medium">
-                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.0 · alpha</span>
+                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.3 · alpha</span>
                 </p>
               </div>
               <p className="text-muted-foreground">

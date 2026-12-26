@@ -14,6 +14,10 @@ import (
 
 var ErrNotFound = errors.New("not found")
 
+// ResearchWorkspaceID is the reserved built-in workspace ID for standalone
+// reasoning/research discussions that are not bound to any project directory.
+const ResearchWorkspaceID = "__research__"
+
 type Workspace struct {
 	ID        string    `json:"id"`
 	Name      string    `json:"name"`

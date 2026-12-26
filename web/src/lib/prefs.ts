@@ -11,6 +11,7 @@ export interface LiteCodePrefs {
   defaultBaseBranch: string;
   defaultPermissionMode: PermissionMode;
   autoPrune: boolean;
+  allowFileEditing: boolean;
   pinnedIds: string[];
   archivedIds: string[];
 }
@@ -32,6 +33,7 @@ const DEFAULT_PREFS: LiteCodePrefs = {
   defaultBaseBranch: 'HEAD',
   defaultPermissionMode: 'approval-required',
   autoPrune: true,
+  allowFileEditing: false,
   pinnedIds: [],
   archivedIds: [],
 };

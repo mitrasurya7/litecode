@@ -74,6 +74,12 @@ export const api = {
     }
     return (await res.json()) as UploadedAttachment;
   },
+  pasteClipboardImage: async (): Promise<UploadedAttachment | null> => {
+    const res = await fetch('/api/clipboard/image', { method: 'POST' });
+    if (res.status === 204) return null;
+    if (!res.ok) return null;
+    return (await res.json()) as UploadedAttachment;
+  },
   listIDEs: () => request<{ ides: IDEInfo[] }>('/api/ides'),
   listProviders: () =>
     request<{ providers: import('./types/api').ProviderInfo[] }>('/api/providers'),
@@ -343,6 +349,11 @@ export const api = {
     request<SessionFileResponse>(
       `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
     ),
+  writeSessionFile: (id: string, path: string, content: string) =>
+    request<SessionFileResponse>(`/api/sessions/${encodeURIComponent(id)}/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path, content }),
+    }),
   sessionFileRawUrl: (id: string, path: string) =>
     `/api/sessions/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`,
   mergeSession: (id: string, message?: string, cleanup = false, target?: 'parent' | 'main') =>

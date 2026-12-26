@@ -829,7 +829,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.1.0",
+			"version": "0.1.3",
 		},
 	}, 20*time.Second)
 	if err != nil {
@@ -1761,10 +1761,67 @@ func (p *ACPProcess) emit(ev ACPEvent) {
 }
 
 func (p *ACPProcess) Subscribe() ([]ACPEvent, <-chan ACPEvent, func()) {
+	return p.SubscribeWithHistory(nil)
+}
+
+// SubscribeWithHistory atomically flushes pending streamed chunks, optionally
+// loads the full persisted event log (falling back to the bounded in-memory
+// buffer when load returns nil/empty), and registers a live subscriber channel
+// without missing or duplicating events.
+func (p *ACPProcess) SubscribeWithHistory(load func() []ACPEvent) ([]ACPEvent, <-chan ACPEvent, func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	snapshot := append([]ACPEvent(nil), p.events...)
+	p.flushLocked()
+
+	var snapshot []ACPEvent
+	if load != nil {
+		if persisted := load(); len(persisted) > 0 {
+			resolved := make(map[string]string)
+			var metaEvents []ACPEvent
+			var lastStatus *ACPEvent
+			for _, ev := range p.events {
+				switch ev.Type {
+				case "permission_request":
+					if ev.Status == "resolved" || ev.Status == "auto_approved" {
+						key := strings.TrimSpace(string(ev.RawID))
+						if key != "" {
+							resolved[key] = ev.Status + "\x00" + ev.Text
+						}
+					}
+				case "meta":
+					metaEvents = append(metaEvents, ev)
+				case "status":
+					e := ev
+					lastStatus = &e
+				}
+			}
+			snapshot = make([]ACPEvent, len(persisted), len(persisted)+len(metaEvents)+1)
+			copy(snapshot, persisted)
+			if len(resolved) > 0 {
+				for i := range snapshot {
+					if snapshot[i].Type == "permission_request" && snapshot[i].Status == "" {
+						key := strings.TrimSpace(string(snapshot[i].RawID))
+						if val, ok := resolved[key]; ok {
+							parts := strings.SplitN(val, "\x00", 2)
+							snapshot[i].Status = parts[0]
+							if len(parts) > 1 {
+								snapshot[i].Text = parts[1]
+							}
+						}
+					}
+				}
+			}
+			snapshot = append(snapshot, metaEvents...)
+			if lastStatus != nil {
+				snapshot = append(snapshot, *lastStatus)
+			}
+		}
+	}
+	if len(snapshot) == 0 {
+		snapshot = append([]ACPEvent(nil), p.events...)
+	}
+
 	ch := make(chan ACPEvent, 64)
 	if p.closed {
 		close(ch)

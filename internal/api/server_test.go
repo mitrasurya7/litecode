@@ -664,3 +664,110 @@ func TestMultipleSessionShellsLifecycle(t *testing.T) {
 		t.Fatalf("expected sh2 stopped on session delete, got err=%v", err)
 	}
 }
+
+func TestResearchSessionWithoutWorkspace(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	apiSrv := New(store, ptyMgr, nil)
+	apiSrv.SetResearchDir(filepath.Join(t.TempDir(), "research"))
+	srv := httptest.NewServer(apiSrv)
+	defer srv.Close()
+
+	// 1. Creating a research session with empty workspace_id succeeds with no projects registered.
+	reqBody, _ := json.Marshal(map[string]any{
+		"title":         "System design brainstorming",
+		"agent_command": "echo RESEARCH_OK && sleep 5",
+	})
+	resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(reqBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions (research): status=%v err=%v", resp.StatusCode, err)
+	}
+	var sess db.Session
+	if err := json.NewDecoder(resp.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+	resp.Body.Close()
+
+	if sess.WorkspaceID != db.ResearchWorkspaceID {
+		t.Fatalf("expected workspace_id %q, got %q", db.ResearchWorkspaceID, sess.WorkspaceID)
+	}
+	if sess.BranchName != "research" {
+		t.Fatalf("expected branch_name %q, got %q", "research", sess.BranchName)
+	}
+
+	// 2. Built-in research workspace is hidden from GET /api/workspaces.
+	resp, err = http.Get(srv.URL + "/api/workspaces")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/workspaces: status=%v err=%v", resp.StatusCode, err)
+	}
+	var wss []db.Workspace
+	if err := json.NewDecoder(resp.Body).Decode(&wss); err != nil {
+		t.Fatalf("decode workspaces: %v", err)
+	}
+	resp.Body.Close()
+	if len(wss) != 0 {
+		t.Fatalf("expected 0 user workspaces, got %d (%+v)", len(wss), wss)
+	}
+
+	// 3. Built-in research workspace cannot be deleted.
+	delWsReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/workspaces/"+db.ResearchWorkspaceID, nil)
+	delWsResp, err := http.DefaultClient.Do(delWsReq)
+	if err != nil {
+		t.Fatalf("DELETE research workspace: %v", err)
+	}
+	delWsResp.Body.Close()
+	if delWsResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting research workspace, got %d", delWsResp.StatusCode)
+	}
+
+	// 4. use_worktree is rejected for research threads.
+	badReq, _ := json.Marshal(map[string]any{
+		"workspace_id":  db.ResearchWorkspaceID,
+		"agent_command": "echo hi",
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(badReq))
+	if err != nil {
+		t.Fatalf("POST research with worktree: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for research worktree, got %d", resp.StatusCode)
+	}
+
+	// 5. Diff reports is_git_repo=false and merge is rejected.
+	resp, err = http.Get(srv.URL + "/api/sessions/" + sess.ID + "/diff")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET diff: status=%v err=%v", resp.StatusCode, err)
+	}
+	var diffBody map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&diffBody)
+	resp.Body.Close()
+	if isGit, _ := diffBody["is_git_repo"].(bool); isGit {
+		t.Fatalf("expected is_git_repo=false, got %+v", diffBody)
+	}
+
+	resp, err = http.Post(srv.URL+"/api/sessions/"+sess.ID+"/merge", "application/json", bytes.NewReader([]byte(`{}`)))
+	if err != nil {
+		t.Fatalf("POST merge: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 merging research session, got %d", resp.StatusCode)
+	}
+
+	// 6. Deleting research session cleans up cleanly.
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sess.ID, nil)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("DELETE session: status=%v err=%v", delResp.StatusCode, err)
+	}
+	delResp.Body.Close()
+}

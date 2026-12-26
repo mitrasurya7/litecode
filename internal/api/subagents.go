@@ -113,8 +113,9 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Sub-agents default to isolated worktrees on Git repos so parallel child tasks never collide,
-	// and share the target directory automatically on non-Git folders.
-	isGit := git.ValidateRepo(r.Context(), originRepo) == nil
+	// and share the target directory automatically on non-Git folders and research threads.
+	isResearch := ws.ID == db.ResearchWorkspaceID
+	isGit := !isResearch && git.ValidateRepo(r.Context(), originRepo) == nil
 	useWorktree := isGit
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
@@ -127,7 +128,9 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	id := newID()
 	branchName := ""
 	worktreePath := originRepo
-	if !useWorktree {
+	if isResearch {
+		branchName = "research"
+	} else if !useWorktree {
 		if parent.RepoSubpath == repoSubpath {
 			worktreePath = parent.WorktreePath
 			branchName = parent.BranchName
@@ -179,8 +182,10 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctxPrefix := s.buildSubagentContextPrefix(r.Context(), parent, role, req.InheritContext)
-	wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
-	ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
+	if !isResearch {
+		wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+		ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
+	}
 	var skillFPs map[string]string
 	if prompt != "" {
 		var skillPrefix string

@@ -12,9 +12,11 @@ interface OpenInIDEMenuProps {
   /** Absolute directory or file path inside a registered workspace or session worktree. */
   path: string;
   onError?: (msg: string) => void;
+  /** Responsive visibility class for the button label (defaults to `hidden sm:inline`). */
+  labelClassName?: string;
 }
 
-export function OpenInIDEMenu({ path, onError }: OpenInIDEMenuProps) {
+export function OpenInIDEMenu({ path, onError, labelClassName }: OpenInIDEMenuProps) {
   const { open, setOpen, ref } = usePopover();
   const [ides, setIdes] = useState<IDEInfo[]>([]);
   const [preferredId, setPreferredId] = useState<string>(() => {
@@ -72,15 +74,18 @@ export function OpenInIDEMenu({ path, onError }: OpenInIDEMenuProps) {
           size="sm"
           disabled={busy || !primary}
           title={primary ? `Open in ${primary.name}` : 'No IDE CLI detected on PATH'}
+          aria-label={primary ? `Open in ${primary.name}` : 'No IDE CLI detected on PATH'}
           onClick={() => primary && void launch(primary)}
-          className="h-7 rounded-none border-0 px-2.5 text-foreground"
+          className="h-7 rounded-none border-0 px-2 text-foreground"
         >
           {busy ? (
             <Loader2 className="size-3.5 animate-spin" />
           ) : primary ? (
             <IDEIcon id={primary.id} />
           ) : null}
-          <span className="hidden sm:inline">{primary ? 'Open' : 'No IDE'}</span>
+          <span className={cn(primary && (labelClassName ?? 'hidden sm:inline'))}>
+            {primary ? 'Open' : 'No IDE'}
+          </span>
         </Button>
         {ides.length > 0 && (
           <Button
