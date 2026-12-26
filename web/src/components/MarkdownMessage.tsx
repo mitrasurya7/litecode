@@ -1,5 +1,6 @@
 import { lazy, Suspense, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { FileIcon } from './FileIcon';
 import { highlightLine } from '../lib/highlight';
 
 const MermaidBlock = lazy(() => import('./MermaidBlock'));
@@ -99,6 +100,7 @@ function renderInline(
           );
         } else {
           const localPath = resolveLocalFilePath(href, basePaths);
+          const iconName = localPath ?? label;
           if (localPath && onOpenFile) {
             nodes.push(
               <button
@@ -106,20 +108,22 @@ function renderInline(
                 type="button"
                 title={localPath}
                 onClick={() => onOpenFile(localPath)}
-                className="inline cursor-pointer rounded px-1 py-0.5 font-mono text-[12px] text-info underline decoration-info/50 underline-offset-2 transition-colors hover:bg-info/10 hover:decoration-info"
+                className="inline-flex cursor-pointer items-center gap-1 rounded-[4px] px-1 py-px align-baseline font-mono text-[12px] text-info transition-colors hover:bg-info/10 hover:underline hover:underline-offset-2"
               >
-                {label}
+                <FileIcon name={iconName} className="size-3.5 shrink-0 translate-y-[1px]" />
+                <span>{label}</span>
               </button>,
             );
           } else {
             nodes.push(
-              <code
+              <span
                 key={k}
                 title={localPath ?? href}
-                className="rounded px-1 py-0.5 font-mono text-[12px] text-info"
+                className="inline-flex items-center gap-1 rounded-[4px] px-1 py-px align-baseline font-mono text-[12px] text-info"
               >
-                {label}
-              </code>,
+                <FileIcon name={iconName} className="size-3.5 shrink-0 translate-y-[1px]" />
+                <span>{label}</span>
+              </span>,
             );
           }
         }
@@ -130,7 +134,7 @@ function renderInline(
       nodes.push(
         <code
           key={k}
-          className="rounded bg-muted px-1.5 py-0.5 font-mono text-[12px]"
+          className="rounded-[4px] bg-muted/80 px-1.5 py-px font-mono text-[12px] text-foreground/95"
         >
           {tok.slice(1, -1)}
         </code>,
@@ -484,7 +488,13 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
                   className="flex items-start gap-2"
                   style={{ paddingLeft: `${it.indent * 16}px` }}
                 >
-                  <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/60" />
+                  <span
+                    className={
+                      it.indent === 0
+                        ? 'mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full bg-muted-foreground/70'
+                        : 'mt-[9px] h-1.5 w-1.5 shrink-0 rounded-full border border-muted-foreground/70 bg-transparent'
+                    }
+                  />
                   <span className="min-w-0 flex-1">
                     {renderInline(it.text, `${k}-${j}`, onOpenFile, basePaths)}
                   </span>
