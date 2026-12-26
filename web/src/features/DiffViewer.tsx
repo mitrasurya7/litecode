@@ -5,7 +5,6 @@ import {
   ChevronUp,
   CircleAlert,
   Columns2,
-  FileCode2,
   GitMerge,
   Loader2,
   MessageSquare,
@@ -19,11 +18,12 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { FileIcon } from '../components/FileIcon';
 import { MarkdownMessage } from '../components/MarkdownMessage';
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
-import { fileIconColor, getLang, highlightLine } from '../lib/highlight';
+import { getLang, highlightLine } from '../lib/highlight';
 import { cn } from '../lib/utils';
 import type {
   ACPEvent,
@@ -1100,7 +1100,7 @@ export function DiffViewer({
                   title={f.path}
                   className="flex h-7 items-center gap-2 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                 >
-                  <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(f.path))} />
+                  <FileIcon name={f.path} className="size-3.5" />
                   <span className="truncate">{f.path.split('/').pop()}</span>
                   {count > 0 && (
                     <span
@@ -1127,7 +1127,7 @@ export function DiffViewer({
                   title={`${p} (untracked)`}
                   className="flex h-7 items-center gap-2 rounded-md px-2 text-xs text-muted-foreground hover:bg-accent/60 hover:text-foreground"
                 >
-                  <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(p))} />
+                  <FileIcon name={p} className="size-3.5" />
                   <span className="truncate">{p.split('/').pop()}</span>
                   {count > 0 && (
                     <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-info/15 px-1 py-px font-mono text-[10px] text-info">
@@ -1216,7 +1216,7 @@ export function DiffViewer({
                     className="overflow-hidden rounded-lg border border-border"
                   >
                     <header className="sticky top-0 z-10 flex h-8 items-center gap-2 border-b border-border bg-card px-3 text-xs">
-                      <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(f.path))} />
+                      <FileIcon name={f.path} className="size-3.5" />
                       <span className="truncate font-mono">{f.path}</span>
                       <div className="ml-auto flex shrink-0 items-center gap-2">
                         <Button
@@ -1553,7 +1553,7 @@ export function DiffViewer({
                     className="overflow-hidden rounded-lg border border-border"
                   >
                     <header className="flex h-8 items-center gap-2 border-b border-border bg-card px-3 text-xs">
-                      <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(p))} />
+                      <FileIcon name={p} className="size-3.5" />
                       <span className="truncate font-mono">{p}</span>
                       <span className="rounded bg-success/15 px-1.5 py-px text-[10px] font-medium text-success">
                         untracked

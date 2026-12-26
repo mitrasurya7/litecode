@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Brain, Check, ChevronDown, Folder, FolderPlus, GitBranch, Split } from 'lucide-react';
 import { api } from '../api';
-import { Composer, formatPromptWithAttachments } from '../components/Composer';
+import { Composer, formatPromptWithAttachments, parseDelegatedModel } from '../components/Composer';
 import {
   buildLaunchModels,
   ModelPickerPopover,
@@ -17,6 +17,7 @@ import {
   type ProviderInfo,
   type Skill,
   type UploadedAttachment,
+  type VoiceLanguage,
   type Workspace,
 } from '../types/api';
 
@@ -27,10 +28,12 @@ interface NewThreadComposerProps {
   selectedSubpath?: string;
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
+  providerModels?: Record<string, ACPOption[]>;
   acpModes: ACPOption[];
   providers: ProviderInfo[];
   skills?: Skill[];
   onOpenSkills?: () => void;
+  onOpenProviderSetup?: () => void;
   defaultModelId?: string;
   onModelChange?: (modelId: string) => void;
   defaultBaseBranch?: string;
@@ -49,6 +52,8 @@ interface NewThreadComposerProps {
     repoSubpath?: string,
   ) => Promise<void>;
   onOpenAddRepo: () => void;
+  voiceEnabled?: boolean;
+  voiceLanguage?: VoiceLanguage;
 }
 
 export function NewThreadComposer({
@@ -58,10 +63,12 @@ export function NewThreadComposer({
   selectedSubpath = '',
   acpModels,
   codexModels = [],
+  providerModels = {},
   acpModes,
   providers,
   skills = [],
   onOpenSkills,
+  onOpenProviderSetup,
   defaultModelId = '',
   onModelChange,
   defaultBaseBranch = 'HEAD',
@@ -71,6 +78,8 @@ export function NewThreadComposer({
   onSelectSubpath,
   onLaunch,
   onOpenAddRepo,
+  voiceEnabled = false,
+  voiceLanguage = 'auto',
 }: NewThreadComposerProps) {
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
@@ -86,6 +95,14 @@ export function NewThreadComposer({
   useEffect(() => {
     setSelectedModelId(defaultModelId);
   }, [defaultModelId]);
+
+  useEffect(() => {
+    setPermissionMode(defaultPermissionMode);
+  }, [defaultPermissionMode]);
+
+  useEffect(() => {
+    setBaseBranch(defaultBaseBranch);
+  }, [defaultBaseBranch]);
 
   const subRepos = isResearch ? [] : (selectedWorkspace?.sub_repos ?? []);
   const activeSubpath = subRepos.includes(selectedSubpath) ? selectedSubpath : '';
@@ -117,8 +134,8 @@ export function NewThreadComposer({
   }, [selectedWorkspace?.id, activeSubpath, isGitRepo]);
 
   const pickerModels = useMemo(
-    () => buildLaunchModels(acpModels, providers, codexModels),
-    [acpModels, providers, codexModels],
+    () => buildLaunchModels(acpModels, providers, codexModels, providerModels),
+    [acpModels, providers, codexModels, providerModels],
   );
 
   const selectedModel =
@@ -138,7 +155,6 @@ export function NewThreadComposer({
     ? selectedRightId
     : (rightOptions[0]?.id ?? '');
   const sandbox = permissionMode !== 'full-access';
-  const effectiveCommand = resolveLaunchCommand(selectedModel, sandbox);
 
   function handleModelChange(modelId: string) {
     setSelectedModelId(modelId);
@@ -158,15 +174,24 @@ export function NewThreadComposer({
     setSubmitting(true);
     setError(null);
     try {
+      const mention = parseDelegatedModel(prompt, pickerModels);
+      const targetModel = mention?.model ?? selectedModel;
+      const effectivePrompt = mention ? mention.rest : prompt;
+      const targetIsPrimaryAcp =
+        targetModel?.provider === 'acp' &&
+        (!targetModel.command || /^agy(\s|$)/.test(targetModel.command));
+      const targetCommand = resolveLaunchCommand(targetModel, sandbox);
       const modelToSend =
-        selectedModel?.provider === 'acp' && (!selectedModel.command || selectedModel.isModel) ? activeModelId : undefined;
+        targetModel?.provider === 'acp' && targetModel.isModel
+          ? (targetModel.rawModelId ?? targetModel.id)
+          : undefined;
       const modeToSend =
-        isPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
-      const fullPrompt = formatPromptWithAttachments(prompt, attachments);
+        targetIsPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
+      const fullPrompt = formatPromptWithAttachments(effectivePrompt, attachments);
       await onLaunch(
         isResearch ? RESEARCH_WORKSPACE_ID : selectedWorkspace!.id,
         fullPrompt,
-        effectiveCommand,
+        targetCommand,
         modelToSend,
         modeToSend,
         permissionMode,
@@ -222,9 +247,12 @@ export function NewThreadComposer({
               onChange={setPrompt}
               onSubmit={() => void submit()}
               skills={skills}
+              models={pickerModels}
               onOpenSkills={onOpenSkills}
               attachments={attachments}
               onAttachmentsChange={setAttachments}
+              voiceEnabled={voiceEnabled}
+              voiceLanguage={voiceLanguage}
               submitting={submitting}
               rows={3}
               placeholder={
@@ -241,6 +269,9 @@ export function NewThreadComposer({
                   rightOptions={rightOptions}
                   selectedRightId={activeRightId}
                   onSelectRight={setSelectedRightId}
+                  permissionMode={permissionMode}
+                  onPermissionModeChange={handlePermissionModeChange}
+                  onOpenProviderSetup={onOpenProviderSetup}
                 />
               }
             />

@@ -18,6 +18,8 @@ import type {
   Skill,
   SkillsResponse,
   UploadedAttachment,
+  VoiceLanguage,
+  VoiceStatus,
   Workspace,
 } from './types/api';
 
@@ -45,9 +47,21 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getSettings: () => request<Record<string, unknown>>('/api/settings'),
+  saveSettings: (patch: Record<string, unknown>) =>
+    request<Record<string, unknown>>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
   getACPStatus: () => request<ACPStatus>('/api/acp/status'),
   getACPModels: () =>
-    request<{ models: ACPOption[]; modes: ACPOption[]; codex_models?: ACPOption[]; source: string }>('/api/acp/models'),
+    request<{
+      models: ACPOption[];
+      modes: ACPOption[];
+      codex_models?: ACPOption[];
+      provider_models?: Record<string, ACPOption[]>;
+      source: string;
+    }>('/api/acp/models'),
   startACPLogin: () =>
     request<{ session_id: string; acp_home: string }>('/api/acp/login', {
       method: 'POST',
@@ -81,6 +95,12 @@ export const api = {
     if (res.status === 204) return null;
     if (!res.ok) return null;
     return (await res.json()) as UploadedAttachment;
+  },
+  readClipboardText: async (): Promise<string | null> => {
+    const res = await fetch('/api/clipboard/text');
+    if (res.status === 204 || !res.ok) return null;
+    const body = (await res.json()) as { text?: string };
+    return typeof body.text === 'string' ? body.text : null;
   },
   listIDEs: () => request<{ ides: IDEInfo[] }>('/api/ides'),
   listProviders: () =>
@@ -323,6 +343,13 @@ export const api = {
     permissionMode?: string,
     modelId?: string,
     modeId?: string,
+    switchOpts?: {
+      agentCommand?: string;
+      fromMark?: string;
+      fromLabel?: string;
+      toMark?: string;
+      toLabel?: string;
+    },
   ) =>
     request<Session>(`/api/sessions/${encodeURIComponent(id)}/resume`, {
       method: 'POST',
@@ -331,7 +358,30 @@ export const api = {
         ...(permissionMode ? { permission_mode: permissionMode } : {}),
         ...(modelId ? { model_id: modelId } : {}),
         ...(modeId ? { mode_id: modeId } : {}),
+        ...(switchOpts?.agentCommand ? { agent_command: switchOpts.agentCommand } : {}),
+        ...(switchOpts?.fromMark !== undefined ? { from_mark: switchOpts.fromMark } : {}),
+        ...(switchOpts?.fromLabel ? { from_label: switchOpts.fromLabel } : {}),
+        ...(switchOpts?.toMark !== undefined ? { to_mark: switchOpts.toMark } : {}),
+        ...(switchOpts?.toLabel ? { to_label: switchOpts.toLabel } : {}),
       }),
+    }),
+  updateSessionModel: (id: string, modelId: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/model`, {
+      method: 'PATCH',
+      body: JSON.stringify({ model_id: modelId }),
+    }),
+  updateSessionTitle: (id: string, title: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/title`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+  regenerateSessionTitle: (id: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/generate-title`, {
+      method: 'POST',
+    }),
+  stopSession: (id: string) =>
+    request<Session>(`/api/sessions/${encodeURIComponent(id)}/stop`, {
+      method: 'POST',
     }),
   getSessionEvents: (id: string) =>
     request<ACPEvent[]>(`/api/sessions/${encodeURIComponent(id)}/events`),
@@ -386,4 +436,60 @@ export const api = {
     }),
   deleteMCPServer: (id: string) =>
     request<void>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getVoiceStatus: () => request<VoiceStatus>('/api/voice/status'),
+  downloadVoiceModel: (model: 'base' | 'small' | 'large-v3-turbo') =>
+    request<VoiceStatus>('/api/voice/download-model', {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    }),
+  getTTSStatus: (lang?: VoiceLanguage) =>
+    request<import('./types/api').TTSStatus>(
+      lang ? `/api/voice/tts/status?lang=${encodeURIComponent(lang)}` : '/api/voice/tts/status',
+    ),
+  downloadTTSModel: (model: import('./types/api').TTSModelId) =>
+    request<import('./types/api').TTSStatus>('/api/voice/tts/download-model', {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    }),
+  synthesizeSpeech: async (
+    text: string,
+    lang: VoiceLanguage,
+    rate: number,
+    signal?: AbortSignal,
+  ): Promise<Blob> => {
+    const res = await fetch('/api/voice/tts/speak', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, lang, rate }),
+      signal,
+    });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // keep status text
+      }
+      throw new Error(msg);
+    }
+    return res.blob();
+  },
+  transcribeVoice: async (audio: Blob, lang: VoiceLanguage): Promise<{ text: string }> => {
+    const form = new FormData();
+    form.append('audio', audio, 'voice.webm');
+    form.append('lang', lang);
+    const res = await fetch('/api/voice/transcribe', { method: 'POST', body: form });
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      try {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      } catch {
+        // keep status text
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as { text: string };
+  },
 };

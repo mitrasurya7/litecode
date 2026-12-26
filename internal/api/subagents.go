@@ -82,8 +82,12 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	agentCmd := strings.TrimSpace(req.AgentCommand)
+	modelID := strings.TrimSpace(req.ModelID)
 	if agentCmd == "" {
 		agentCmd = parent.AgentCommand
+		if modelID == "" {
+			modelID = parent.ModelID
+		}
 	}
 	role := strings.TrimSpace(req.Role)
 	prompt := strings.TrimSpace(req.Prompt)
@@ -173,6 +177,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		BranchName:      branchName,
 		WorktreePath:    worktreePath,
 		AgentCommand:    agentCmd,
+		ModelID:         modelID,
 		Status:          "running",
 	})
 	if err != nil {
@@ -197,7 +202,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	if pty.IsACPCommand(agentCmd) {
 		opts := pty.ACPStartOptions{
 			InitialPrompt:            prompt,
-			InitialModel:             req.ModelID,
+			InitialModel:             modelID,
 			InitialMode:              req.ModeID,
 			PermissionMode:           req.PermissionMode,
 			ContextPrefix:            ctxPrefix,

@@ -93,6 +93,9 @@ func main() {
 			ProgramName:      "LiteCode",
 			WebviewGpuPolicy: linux.WebviewGpuPolicyNever,
 		},
+		OnDomReady: func(_ context.Context) {
+			enableWebViewZoom()
+		},
 		OnShutdown: func(_ context.Context) {
 			var wg sync.WaitGroup
 			wg.Add(2)

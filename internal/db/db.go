@@ -37,6 +37,7 @@ type Session struct {
 	BranchName           string    `json:"branch_name"`
 	WorktreePath         string    `json:"worktree_path"`
 	AgentCommand         string    `json:"agent_command"`
+	ModelID              string    `json:"model_id,omitempty"`
 	Status               string    `json:"status"`
 	IsWorking            bool      `json:"is_working"`
 	PendingApproval      string    `json:"pending_approval,omitempty"`
@@ -125,6 +126,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     branch_name TEXT NOT NULL,
     worktree_path TEXT NOT NULL,
     agent_command TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
     status TEXT CHECK(status IN ('running', 'idle', 'completed', 'error')),
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -166,6 +168,12 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     headers_json TEXT NOT NULL DEFAULT '[]',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 `
 	if _, err := s.db.Exec(schema); err != nil {
@@ -213,6 +221,11 @@ func (s *Store) migrateSessionColumns() error {
 	}
 	if !cols["repo_subpath"] {
 		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN repo_subpath TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	if !cols["model_id"] {
+		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN model_id TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -285,9 +298,9 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 		parentID = sql.NullString{String: sess.ParentSessionID, Valid: true}
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.Status,
+		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.ModelID, sess.Status,
 	)
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
@@ -297,10 +310,10 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 
 func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) {
 	var sess Session
-	var parentID, role, repoSubpath, title sql.NullString
+	var parentID, role, repoSubpath, title, modelID sql.NullString
 	if err := scanner.Scan(
 		&sess.ID, &sess.WorkspaceID, &parentID, &role, &repoSubpath, &title, &sess.BranchName,
-		&sess.WorktreePath, &sess.AgentCommand, &sess.Status, &sess.CreatedAt,
+		&sess.WorktreePath, &sess.AgentCommand, &modelID, &sess.Status, &sess.CreatedAt,
 	); err != nil {
 		return Session{}, err
 	}
@@ -308,12 +321,13 @@ func scanSession(scanner interface{ Scan(dest ...any) error }) (Session, error) 
 	sess.Role = role.String
 	sess.RepoSubpath = repoSubpath.String
 	sess.Title = title.String
+	sess.ModelID = modelID.String
 	return sess, nil
 }
 
 func (s *Store) GetSession(ctx context.Context, id string) (Session, error) {
 	row := s.db.QueryRowContext(ctx,
-		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
+		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status, created_at
 		 FROM sessions WHERE id = ?`, id,
 	)
 	sess, err := scanSession(row)
@@ -333,12 +347,12 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 	)
 	if workspaceID != "" {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status, created_at
 			 FROM sessions WHERE workspace_id = ? ORDER BY created_at DESC`, workspaceID,
 		)
 	} else {
 		rows, err = s.db.QueryContext(ctx,
-			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
+			`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status, created_at
 			 FROM sessions ORDER BY created_at DESC`,
 		)
 	}
@@ -360,7 +374,7 @@ func (s *Store) ListSessions(ctx context.Context, workspaceID string) ([]Session
 
 func (s *Store) ListChildSessions(ctx context.Context, parentID string) ([]Session, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, status, created_at
+		`SELECT id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status, created_at
 		 FROM sessions WHERE parent_session_id = ? ORDER BY created_at ASC`, parentID,
 	)
 	if err != nil {
@@ -413,6 +427,33 @@ func (s *Store) UpdateSessionStatus(ctx context.Context, id, status string) erro
 	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET status = ? WHERE id = ?`, status, id)
 	if err != nil {
 		return fmt.Errorf("update session status: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateSessionAgent(ctx context.Context, id, agentCommand, modelID, status string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE sessions SET agent_command = ?, model_id = ?, status = ? WHERE id = ?`,
+		agentCommand, modelID, status, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update session agent: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) UpdateSessionModel(ctx context.Context, id, modelID string) error {
+	res, err := s.db.ExecContext(ctx, `UPDATE sessions SET model_id = ? WHERE id = ?`, modelID, id)
+	if err != nil {
+		return fmt.Errorf("update session model: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
@@ -679,6 +720,37 @@ func (s *Store) DeleteMCPServer(ctx context.Context, id string) error {
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) ListAppSettings(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM app_settings`)
+	if err != nil {
+		return nil, fmt.Errorf("list app settings: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var k, v string
+		if err := rows.Scan(&k, &v); err != nil {
+			return nil, fmt.Errorf("scan app setting: %w", err)
+		}
+		out[k] = v
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO app_settings (key, value, updated_at)
+		 VALUES (?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
+		key, value,
+	)
+	if err != nil {
+		return fmt.Errorf("set app setting: %w", err)
 	}
 	return nil
 }

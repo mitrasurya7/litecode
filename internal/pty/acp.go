@@ -93,14 +93,18 @@ func buildACPMCPServers(servers []MCPServer) []any {
 }
 
 type ACPEvent struct {
-	Type         string                `json:"type"`
-	ID           string                `json:"id,omitempty"`
-	Text         string                `json:"text,omitempty"`
-	Title        string                `json:"title,omitempty"`
-	Status       string                `json:"status,omitempty"`
-	Options      []ACPPermissionOption `json:"options,omitempty"`
-	RawID        json.RawMessage       `json:"raw_id,omitempty"`
-	Models       []ACPOption           `json:"models,omitempty"`
+	Type                  string                `json:"type"`
+	ID                    string                `json:"id,omitempty"`
+	Text                  string                `json:"text,omitempty"`
+	Title                 string                `json:"title,omitempty"`
+	Status                string                `json:"status,omitempty"`
+	FromMark              string                `json:"from_mark,omitempty"`
+	FromLabel             string                `json:"from_label,omitempty"`
+	ToMark                string                `json:"to_mark,omitempty"`
+	ToLabel               string                `json:"to_label,omitempty"`
+	Options               []ACPPermissionOption `json:"options,omitempty"`
+	RawID                 json.RawMessage       `json:"raw_id,omitempty"`
+	Models                []ACPOption           `json:"models,omitempty"`
 	CurrentModel          string                `json:"current_model,omitempty"`
 	Modes                 []ACPOption           `json:"modes,omitempty"`
 	CurrentMode           string                `json:"current_mode,omitempty"`
@@ -182,6 +186,7 @@ type ACPProcess struct {
 	idleTimer          *time.Timer
 	lastActive         time.Time
 	idleClosed         atomic.Bool
+	suppressExit       atomic.Bool
 	onIdleClose        func()
 	onBecomeIdle       func()
 }
@@ -213,9 +218,10 @@ type ACPManager struct {
 	maxIdle           int
 	onPersist          func(sessionID string, ev ACPEvent)
 	mcpServersProvider func() []MCPServer
-	cachedModels       []ACPOption
-	cachedModes       []ACPOption
-	cachedCodexModels []ACPOption
+	cachedModels         []ACPOption
+	cachedModes          []ACPOption
+	cachedCodexModels    []ACPOption
+	cachedProviderModels map[string][]ACPOption
 }
 
 // DefaultACPHome returns LiteCode's isolated home directory for ACP servers
@@ -477,6 +483,28 @@ func (m *ACPManager) cacheCodexModels(models []ACPOption) {
 	m.mu.Unlock()
 }
 
+func (m *ACPManager) CachedProviderModels() map[string][]ACPOption {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make(map[string][]ACPOption, len(m.cachedProviderModels))
+	for k, v := range m.cachedProviderModels {
+		out[k] = append([]ACPOption(nil), v...)
+	}
+	return out
+}
+
+func (m *ACPManager) cacheProviderModels(providerID string, models []ACPOption) {
+	if providerID == "" || len(models) == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.cachedProviderModels == nil {
+		m.cachedProviderModels = make(map[string][]ACPOption)
+	}
+	m.cachedProviderModels[providerID] = append([]ACPOption(nil), models...)
+	m.mu.Unlock()
+}
+
 type ACPStartOptions struct {
 	InitialPrompt            string
 	InitialModel             string
@@ -657,6 +685,14 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 			m.cacheMeta(models, modes)
 		} else if proc.codex && len(models) > 0 {
 			m.cacheCodexModels(models)
+		} else if len(models) > 0 {
+			if proc.claude {
+				m.cacheProviderModels("claude", models)
+			} else if isOpenCodeCommand(fields) {
+				m.cacheProviderModels("opencode", models)
+			} else if isOMPCommand(fields) {
+				m.cacheProviderModels("omp", models)
+			}
 		}
 		if mdl := strings.TrimSpace(opts.InitialModel); mdl != "" {
 			if err := proc.SetModel(mdl); err != nil {
@@ -876,6 +912,22 @@ func (m *ACPManager) Stop(sessionID string) error {
 	if !ok {
 		return nil
 	}
+	return p.Close()
+}
+
+// StopSilent terminates the ACP process without invoking its onExit handler
+// (used when replacing a running session process during a provider switch).
+func (m *ACPManager) StopSilent(sessionID string) error {
+	m.mu.Lock()
+	p, ok := m.procs[sessionID]
+	if ok {
+		delete(m.procs, sessionID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	p.suppressExit.Store(true)
 	return p.Close()
 }
 
@@ -1163,7 +1215,7 @@ func (p *ACPProcess) promptWithContext(text, contextPrefix string) error {
 	p.mu.Unlock()
 	if pendingPrefix != "" {
 		if strings.TrimSpace(contextPrefix) != "" {
-			contextPrefix = pendingPrefix + "\n\n" + contextPrefix
+			contextPrefix = strings.TrimRight(contextPrefix, "\n") + "\n\n" + pendingPrefix + "\n\n"
 		} else {
 			contextPrefix = pendingPrefix + "\n\n"
 		}
@@ -1453,7 +1505,7 @@ func (m *ACPManager) readLoop(p *ACPProcess, onExit ExitHandler) {
 		waitErr = ErrIdleClosed
 	}
 
-	if onExit != nil {
+	if onExit != nil && !p.suppressExit.Load() {
 		onExit(exitCode, waitErr)
 	}
 }
@@ -1812,7 +1864,7 @@ func (p *ACPProcess) emit(ev ACPEvent) {
 				p.pendingAssistant.Reset()
 			}
 			p.pendingThought.WriteString(ev.Text)
-		case "user", "tool_call", "permission_request", "error", "usage":
+		case "user", "tool_call", "permission_request", "error", "usage", "handoff":
 			p.flushLocked()
 			p.onPersist(p.id, ev)
 		case "turn_done":

@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeftRight,
   Brain,
   Check,
   ChevronDown,
@@ -17,7 +18,9 @@ import {
   Quote,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Terminal,
+  Volume2,
   Wrench,
   X,
   Zap,
@@ -25,17 +28,26 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
-import { Composer, formatPromptWithAttachments } from '../components/Composer';
+import { Composer, formatPromptWithAttachments, parseDelegatedModel } from '../components/Composer';
 import { MarkdownMessage } from '../components/MarkdownMessage';
-import { ModelPickerPopover } from '../components/ModelPickerPopover';
+import {
+  buildLaunchModels,
+  detectProviderIdFromCommand,
+  formatModelHandoffLabel,
+  ModelPickerPopover,
+  ProviderMark,
+  resolveLaunchCommand,
+} from '../components/ModelPickerPopover';
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { QuestionCard, parseQuestions } from '../components/QuestionCard';
 import { SpawnProposalCard, parseSpawnProposals } from '../components/SpawnProposalCard';
 import { Button } from '../components/ui/button';
+import { Tooltip } from '../components/ui/tooltip';
 import { cn } from '../lib/utils';
+import { useVoiceOutput } from '../hooks/useVoiceOutput';
 import { BtwSidechat, type BtwTurn } from './BtwSidechat';
 import { ChatSelectionComment, parseQuotedUserMessage } from './ChatSelectionComment';
-import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, CreateSubagentRequest, PermissionMode, Session, Skill, UploadedAttachment } from '../types/api';
+import type { ACPEvent, ACPOption, ACPPermissionOption, BtwMessage, CreateSubagentRequest, PermissionMode, ProviderInfo, Session, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
 
 interface QueuedMessage {
   id: string;
@@ -48,13 +60,18 @@ interface AcpChatPanelProps {
   session: Session;
   acpModels?: ACPOption[];
   codexModels?: ACPOption[];
+  providerModels?: Record<string, ACPOption[]>;
+  providers?: ProviderInfo[];
   skills?: Skill[];
   onOpenSkills?: () => void;
+  onOpenProviderSetup?: () => void;
   workspacePath?: string;
   subRepos?: string[];
   defaultPermissionMode?: PermissionMode;
   onModelChange?: (modelId: string) => void;
   onPermissionModeChange?: (mode: PermissionMode) => void;
+  onSessionUpdated?: (session: Session) => void;
+  onRefreshModels?: () => void;
   onSpawnProposedSubagents?: (requests: CreateSubagentRequest[]) => Promise<void>;
   onOpenFile?: (path: string) => void;
   onWorkingChange?: (working: boolean) => void;
@@ -63,6 +80,11 @@ interface AcpChatPanelProps {
   onApprovalResolved?: () => void;
   onStreamClosed: () => void;
   jumpToTurn?: { turn: number; nonce: number } | null;
+  voiceEnabled?: boolean;
+  voiceLanguage?: VoiceLanguage;
+  voiceOutputEnabled?: boolean;
+  voiceOutputAutoRead?: boolean;
+  voiceOutputRate?: number;
 }
 
 type ChatItem =
@@ -78,6 +100,14 @@ type ChatItem =
       title: string;
       options: ACPPermissionOption[];
       resolved?: string;
+    }
+  | {
+      kind: 'handoff';
+      key: string;
+      fromMark: string;
+      fromLabel: string;
+      toMark: string;
+      toLabel: string;
     }
   | { kind: 'error'; key: string; text: string };
 
@@ -145,7 +175,22 @@ function applyEvent(items: ChatItem[], ev: ACPEvent, seq: number): ChatItem[] {
                 : undefined,
         },
       ];
-      case 'error':
+    case 'handoff': {
+      const nextItem: ChatItem = {
+        kind: 'handoff',
+        key,
+        fromMark: ev.from_mark ?? '',
+        fromLabel: ev.from_label ?? '',
+        toMark: ev.to_mark ?? '',
+        toLabel: ev.to_label ?? '',
+      };
+      const last = items[items.length - 1];
+      if (last && last.kind === 'handoff') {
+        return [...items.slice(0, -1), nextItem];
+      }
+      return [...items, nextItem];
+    }
+    case 'error':
       return [...items, { kind: 'error', key, text: ev.text ?? 'Unknown error' }];
     default:
       return items;
@@ -232,13 +277,18 @@ export function AcpChatPanel({
   session,
   acpModels = [],
   codexModels = [],
+  providerModels = {},
+  providers = [],
   skills = [],
   onOpenSkills,
+  onOpenProviderSetup,
   workspacePath,
   subRepos,
   defaultPermissionMode = 'approval-required',
   onModelChange,
   onPermissionModeChange,
+  onSessionUpdated,
+  onRefreshModels,
   onSpawnProposedSubagents,
   onOpenFile,
   onWorkingChange,
@@ -247,10 +297,21 @@ export function AcpChatPanel({
   onApprovalResolved,
   onStreamClosed,
   jumpToTurn,
+  voiceEnabled = false,
+  voiceLanguage = 'auto',
+  voiceOutputEnabled = false,
+  voiceOutputAutoRead = false,
+  voiceOutputRate = 1,
 }: AcpChatPanelProps) {
+  const voiceOutput = useVoiceOutput({
+    enabled: voiceOutputEnabled,
+    language: voiceLanguage,
+    rate: voiceOutputRate,
+  });
+  const [autoReadNonce, setAutoReadNonce] = useState(0);
   const [items, setItems] = useState<ChatItem[]>([]);
   const [models, setModels] = useState<ACPOption[]>([]);
-  const [currentModel, setCurrentModel] = useState<string>('');
+  const [currentModel, setCurrentModel] = useState<string>(session.model_id ?? '');
   const [modes, setModes] = useState<ACPOption[]>([]);
   const [currentMode, setCurrentMode] = useState<string>('');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(defaultPermissionMode);
@@ -259,6 +320,7 @@ export function AcpChatPanel({
   );
   const [connState, setConnState] = useState<'connecting' | 'open' | 'closed'>('connecting');
   const [resuming, setResuming] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
   const [resumeTick, setResumeTick] = useState(0);
   const [prompt, setPrompt] = useState('');
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
@@ -290,10 +352,13 @@ export function AcpChatPanel({
   const agentStatusRef = useRef(agentStatus);
   agentStatusRef.current = agentStatus;
   const manualStopRef = useRef(false);
+  const switchingProviderRef = useRef(false);
   const interruptTimerRef = useRef<number | null>(null);
   const readyDispatchTimerRef = useRef<number | null>(null);
   const onStreamClosedRef = useRef(onStreamClosed);
   onStreamClosedRef.current = onStreamClosed;
+  const onRefreshModelsRef = useRef(onRefreshModels);
+  onRefreshModelsRef.current = onRefreshModels;
   const onWorkingChangeRef = useRef(onWorkingChange);
   onWorkingChangeRef.current = onWorkingChange;
   const onTurnDoneRef = useRef(onTurnDone);
@@ -302,6 +367,10 @@ export function AcpChatPanel({
   onApprovalRequiredRef.current = onApprovalRequired;
   const onApprovalResolvedRef = useRef(onApprovalResolved);
   onApprovalResolvedRef.current = onApprovalResolved;
+
+  useEffect(() => {
+    setPermissionMode(defaultPermissionMode);
+  }, [defaultPermissionMode]);
 
   useEffect(() => {
     const sessionChanged = lastSessionIdRef.current !== session.id;
@@ -322,6 +391,10 @@ export function AcpChatPanel({
       setInterrupting(false);
       setQueuePaused(false);
       setItems([]);
+      setModels([]);
+      setCurrentModel(session.model_id ?? '');
+      setModes([]);
+      setCurrentMode('');
       seqRef.current = 0;
       turnStartRef.current = null;
       btwAbortRef.current?.abort();
@@ -363,6 +436,7 @@ export function AcpChatPanel({
 
     let opened = false;
     let replaying = true;
+    let replayItems: ChatItem[] = [];
     const ws = new WebSocket(url);
     wsRef.current = ws;
 
@@ -380,6 +454,12 @@ export function AcpChatPanel({
       }
       if (ev.type === 'snapshot_done') {
         replaying = false;
+        const committed =
+          agentStatusRef.current === 'thinking'
+            ? replayItems
+            : settleTools(replayItems, 'completed');
+        replayItems = [];
+        setItems(committed);
         if (agentStatusRef.current === 'thinking' && turnStartRef.current === null) {
           turnStartRef.current = Date.now();
           setElapsedSec(0);
@@ -427,7 +507,10 @@ export function AcpChatPanel({
         return;
       }
       if (ev.type === 'meta') {
-        if (ev.models && ev.models.length > 0) setModels(ev.models);
+        if (ev.models && ev.models.length > 0) {
+          setModels(ev.models);
+          if (!replaying) onRefreshModelsRef.current?.();
+        }
         if (ev.current_model) setCurrentModel(ev.current_model);
         if (ev.modes && ev.modes.length > 0) setModes(ev.modes);
         if (ev.current_mode) setCurrentMode(ev.current_mode);
@@ -439,7 +522,7 @@ export function AcpChatPanel({
           turnStartRef.current = null;
           agentStatusRef.current = 'ready';
           setAgentStatus('ready');
-          setItems((prev) => settleTools(prev, 'completed'));
+          replayItems = settleTools(replayItems, 'completed');
           return;
         }
         if (interruptTimerRef.current !== null) {
@@ -460,6 +543,7 @@ export function AcpChatPanel({
           return finalSec !== null ? insertWorktimeAfterLastUser(settled, wtKey, finalSec) : settled;
         });
         onTurnDoneRef.current?.(finalSec);
+        setAutoReadNonce((n) => n + 1);
 
         if (manualStopRef.current) {
           manualStopRef.current = false;
@@ -485,7 +569,11 @@ export function AcpChatPanel({
         const reqKey = JSON.stringify(ev.raw_id ?? `${ev.title ?? ''}-${seq}`);
         onApprovalRequiredRef.current?.(ev.title || 'Approval required', reqKey);
       }
-      setItems((prev) => applyEvent(prev, ev, seq));
+      if (replaying) {
+        replayItems = applyEvent(replayItems, ev, seq);
+      } else {
+        setItems((prev) => applyEvent(prev, ev, seq));
+      }
     };
     ws.onclose = () => {
       if (wsRef.current === ws) wsRef.current = null;
@@ -498,6 +586,7 @@ export function AcpChatPanel({
         readyDispatchTimerRef.current = null;
       }
       setInterrupting(false);
+      if (switchingProviderRef.current) return;
       setConnState('closed');
       if (!opened) {
         // Live stream not available (e.g. server restarted) — show persisted history.
@@ -525,6 +614,18 @@ export function AcpChatPanel({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [items, agentStatus]);
 
+  useEffect(() => {
+    if (!autoReadNonce || !voiceOutputEnabled || !voiceOutputAutoRead) return;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === 'assistant' && it.text.trim()) {
+        voiceOutput.speak(it.key, it.text);
+        break;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoReadNonce]);
+
   async function sendText(
     text: string,
     rawPrompt = text,
@@ -532,6 +633,7 @@ export function AcpChatPanel({
     clearComposer = true,
   ) {
     if (!text || resuming) return;
+    voiceOutput.stop();
     if (wsRef.current?.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ type: 'prompt', text }));
       if (clearComposer) {
@@ -553,7 +655,7 @@ export function AcpChatPanel({
         session.id,
         text,
         permissionMode,
-        currentModel || undefined,
+        currentModel || session.model_id || undefined,
         currentMode || undefined,
       );
       forceConnectRef.current = true;
@@ -690,10 +792,52 @@ export function AcpChatPanel({
     return true;
   }
 
+  async function tryHandleModelMention(
+    rawPrompt: string,
+    prevAttachments: UploadedAttachment[],
+  ): Promise<boolean> {
+    const delegated = parseDelegatedModel(rawPrompt, pickerModels);
+    if (!delegated) return false;
+    const { model: target, rest } = delegated;
+
+    if (!rest && prevAttachments.length === 0) {
+      setPrompt('');
+      await handleModelChange(target.id);
+      return true;
+    }
+
+    if (!onSpawnProposedSubagents) return false;
+
+    const fullTask = formatPromptWithAttachments(rest, prevAttachments);
+    const title = (rest.split('\n')[0] || target.name).slice(0, 64);
+    setPrompt('');
+    setAttachments([]);
+    try {
+      await onSpawnProposedSubagents([
+        {
+          title,
+          role: target.name,
+          repo_subpath: session.repo_subpath || undefined,
+          agent_command: resolveLaunchCommand(target, permissionMode !== 'full-access'),
+          prompt: fullTask,
+          model_id: target.isModel ? (target.rawModelId ?? target.id) : undefined,
+          permission_mode: permissionMode,
+          inherit_context: true,
+        },
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delegate to model';
+      const seq = ++seqRef.current;
+      setItems((prev) => [...prev, { kind: 'error', key: `delegate-err-${seq}`, text: msg }]);
+    }
+    return true;
+  }
+
   async function sendPrompt() {
     const rawPrompt = prompt;
     if (tryHandleBtwCommand(rawPrompt)) return;
     const prevAttachments = attachments;
+    if (await tryHandleModelMention(rawPrompt, prevAttachments)) return;
     const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
     if (!text || resuming) return;
 
@@ -846,11 +990,132 @@ export function AcpChatPanel({
     wsRef.current.send(JSON.stringify({ type: 'cancel' }));
   }
 
-  function handleModelChange(modelId: string) {
-    setCurrentModel(modelId);
-    onModelChange?.(modelId);
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: 'set_model', model_id: modelId }));
+  const currentProviderId = detectProviderIdFromCommand(session.agent_command);
+  const effectiveAcpModels = currentProviderId === 'agy' && models.length > 0 ? models : acpModels;
+  const effectiveCodexModels = currentProviderId === 'codex' && models.length > 0 ? models : codexModels;
+  const effectiveProviderModels = useMemo(() => {
+    if (
+      models.length > 0 &&
+      currentProviderId !== 'agy' &&
+      currentProviderId !== 'codex' &&
+      currentProviderId !== 'terminal'
+    ) {
+      return { ...providerModels, [currentProviderId]: models };
+    }
+    return providerModels;
+  }, [providerModels, currentProviderId, models]);
+
+  const pickerModels = useMemo(
+    () =>
+      buildLaunchModels(
+        effectiveAcpModels,
+        providers,
+        effectiveCodexModels,
+        effectiveProviderModels,
+        { includeTerminal: false },
+      ),
+    [effectiveAcpModels, providers, effectiveCodexModels, effectiveProviderModels],
+  );
+
+  const selectedPickerModel = useMemo(() => {
+    if (currentModel) {
+      const byCurrentProvider = pickerModels.find(
+        (m) =>
+          m.providerId === currentProviderId &&
+          (m.rawModelId === currentModel || m.id === currentModel),
+      );
+      if (byCurrentProvider) return byCurrentProvider;
+      const byAny = pickerModels.find(
+        (m) => m.id === currentModel || m.rawModelId === currentModel,
+      );
+      if (byAny) return byAny;
+    }
+    return (
+      pickerModels.find((m) => m.providerId === currentProviderId && m.installed !== false) ??
+      pickerModels.find((m) => m.installed !== false) ??
+      pickerModels[0]
+    );
+  }, [pickerModels, currentModel, currentProviderId]);
+
+  async function handleModelChange(pickerModelId: string) {
+    const target = pickerModels.find((m) => m.id === pickerModelId);
+    if (!target || target.installed === false) return;
+
+    const targetProviderId = target.providerId || 'agy';
+    const rawModelId = target.isModel ? (target.rawModelId ?? target.id) : '';
+
+    if (targetProviderId === currentProviderId) {
+      if (rawModelId) {
+        setCurrentModel(rawModelId);
+        onModelChange?.(target.id);
+        onSessionUpdated?.({ ...session, model_id: rawModelId });
+        if (wsRef.current?.readyState === WebSocket.OPEN) {
+          wsRef.current.send(JSON.stringify({ type: 'set_model', model_id: rawModelId }));
+        } else {
+          void api
+            .updateSessionModel(session.id, rawModelId)
+            .then((updated) => onSessionUpdated?.(updated))
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (switchingProvider || resuming) return;
+    const nextCommand = resolveLaunchCommand(target, permissionMode !== 'full-access');
+    const fromMark = selectedPickerModel?.mark ?? '';
+    const fromLabel = formatModelHandoffLabel(
+      selectedPickerModel?.name || currentModel || currentProviderId,
+    );
+    const toMark = target.mark ?? '';
+    const toLabel = formatModelHandoffLabel(target.name);
+
+    switchingProviderRef.current = true;
+    setSwitchingProvider(true);
+    setResuming(true);
+    setAgentStatus('initializing');
+    setInterrupting(false);
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // ignore close errors
+      }
+      wsRef.current = null;
+    }
+    try {
+      const updated = await api.resumeSession(
+        session.id,
+        undefined,
+        permissionMode,
+        rawModelId || undefined,
+        targetProviderId === 'agy' ? currentMode || undefined : undefined,
+        {
+          agentCommand: nextCommand,
+          fromMark,
+          fromLabel,
+          toMark,
+          toLabel,
+        },
+      );
+      setModels([]);
+      setModes([]);
+      setCurrentModel(rawModelId);
+      setCurrentMode('');
+      onModelChange?.(target.id);
+      onSessionUpdated?.(updated);
+      forceConnectRef.current = true;
+      setResumeTick((t) => t + 1);
+      onRefreshModels?.();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to switch AI provider';
+      const seq = ++seqRef.current;
+      setItems((prev) => [...prev, { kind: 'error', key: `switch-err-${seq}`, text: msg }]);
+      setAgentStatus(session.status);
+    } finally {
+      switchingProviderRef.current = false;
+      setSwitchingProvider(false);
+      setResuming(false);
     }
   }
 
@@ -1013,7 +1278,7 @@ export function AcpChatPanel({
           {items.length === 0 && (
             <p className="py-16 text-center text-[13px] text-muted-foreground">
               {agentStatus === 'initializing'
-                ? 'Starting Antigravity ACP session…'
+                ? `Starting ${selectedPickerModel?.group || 'AI'} session…`
                 : connState === 'open'
                   ? 'Connected. Send a message to start.'
                   : `Session ended (${session.status}).`}
@@ -1149,7 +1414,29 @@ export function AcpChatPanel({
                       onSubmit={(answer) => void sendText(answer)}
                     />
                   )}
-                  <CopyButton text={item.text} />
+                  <div className="flex items-center gap-0.5">
+                    <CopyButton text={item.text} />
+                    {voiceOutput.supported && cleanText && (
+                      <Button
+                        variant="ghost"
+                        size="icon-xs"
+                        title={voiceOutput.speakingId === item.key ? 'Stop reading' : 'Read aloud'}
+                        aria-label={voiceOutput.speakingId === item.key ? 'Stop reading' : 'Read aloud'}
+                        className={cn(
+                          voiceOutput.speakingId === item.key
+                            ? 'text-primary opacity-100'
+                            : 'opacity-0 group-hover:opacity-100',
+                        )}
+                        onClick={() => voiceOutput.speak(item.key, cleanText)}
+                      >
+                        {voiceOutput.speakingId === item.key ? (
+                          <Square className="size-3 fill-current" />
+                        ) : (
+                          <Volume2 className="size-3" />
+                        )}
+                      </Button>
+                    )}
+                  </div>
                 </div>
               );
             }
@@ -1184,6 +1471,28 @@ export function AcpChatPanel({
                       </Button>
                     </div>
                   )}
+                </div>
+              );
+            }
+            if (item.kind === 'handoff') {
+              return (
+                <div
+                  key={item.key}
+                  className="flex flex-wrap items-center gap-2 py-1 text-xs text-muted-foreground"
+                >
+                  <ArrowLeftRight className="size-3.5 shrink-0 text-muted-foreground/80" />
+                  <span>Context handoff</span>
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
+                    <ProviderMark mark={item.fromMark || undefined} className="size-3.5" />
+                    <span>{item.fromLabel}</span>
+                  </span>
+                  <span aria-hidden="true" className="text-muted-foreground/70">
+                    →
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 font-medium text-foreground/85">
+                    <ProviderMark mark={item.toMark || undefined} className="size-3.5" />
+                    <span>{item.toLabel}</span>
+                  </span>
                 </div>
               );
             }
@@ -1357,9 +1666,13 @@ export function AcpChatPanel({
             onSubmitImmediate={sendPromptImmediate}
             sessionId={session.id}
             skills={skills}
+            models={pickerModels}
+            delegatesSubagent={Boolean(onSpawnProposedSubagents)}
             onOpenSkills={onOpenSkills}
             attachments={attachments}
             onAttachmentsChange={setAttachments}
+            voiceEnabled={voiceEnabled}
+            voiceLanguage={voiceLanguage}
             focusNonce={composerFocusNonce}
             disabled={resuming || connState === 'connecting'}
             submitting={resuming}
@@ -1373,51 +1686,23 @@ export function AcpChatPanel({
                   ? 'Send a follow-up…'
                   : 'Send a follow-up to continue this thread…'
             }
-            toolbar={(() => {
-              const isOMP = /^\s*omp(\s|$)/.test(session.agent_command);
-              const isCodex = /^\s*codex(\s|$)/.test(session.agent_command);
-              const isClaude = /^\s*claude(\s|$)/.test(session.agent_command);
-              const isOpenCode = /^\s*opencode(\s|$)/.test(session.agent_command);
-              const availableModels =
-                models.length > 0
-                  ? models
-                  : isCodex
-                    ? codexModels
-                    : isOMP || isClaude || isOpenCode
-                      ? []
-                      : acpModels;
-              if (availableModels.length === 0) return undefined;
-              return (
+            toolbar={
+              pickerModels.length > 0 ? (
                 <ModelPickerPopover
-                  models={availableModels.map((m) => ({
-                    id: m.id,
-                    name: m.name,
-                    provider: 'acp',
-                    description: m.description,
-                  }))}
-                  selectedModelId={currentModel || availableModels[0]?.id || ''}
-                  onSelectModel={handleModelChange}
+                  models={pickerModels}
+                  selectedModelId={selectedPickerModel?.id ?? ''}
+                  onSelectModel={(id) => void handleModelChange(id)}
                   rightLabel="Mode"
-                  rightOptions={modes}
+                  rightOptions={currentProviderId === 'agy' ? modes : []}
                   selectedRightId={currentMode}
                   onSelectRight={handleModeChange}
-                  providerLabel={
-                    isOMP
-                      ? 'OMP (Oh My Pi)'
-                      : isCodex
-                        ? 'Codex'
-                        : isClaude
-                          ? 'Claude Code'
-                          : isOpenCode
-                            ? 'OpenCode'
-                            : 'Antigravity'
-                  }
-                  providerMark={
-                    isOMP ? 'Om' : isCodex ? 'Cx' : isClaude ? 'Cl' : isOpenCode ? 'Oc' : undefined
-                  }
+                  permissionMode={permissionMode}
+                  onPermissionModeChange={handlePermissionModeChange}
+                  onOpenProviderSetup={onOpenProviderSetup}
+                  disabled={switchingProvider || resuming}
                 />
-              );
-            })()}
+              ) : undefined
+            }
             toolbarRight={
               <div className="flex items-center gap-1">
                 <Button
@@ -1695,19 +1980,17 @@ function ActivityGroup({
               }
               if (it.kind === 'permission') {
                 return (
-                  <div
-                    key={it.key}
-                    title={it.title}
-                    className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground"
-                  >
-                    <ActivityRowIcon item={it} spinning={false} />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/65">
-                      {it.title}
-                    </span>
-                    <span className="shrink-0 text-[10.5px] text-muted-foreground/75">
-                      {it.resolved}
-                    </span>
-                  </div>
+                  <Tooltip key={it.key} content={it.title}>
+                    <div className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground">
+                      <ActivityRowIcon item={it} spinning={false} />
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/65">
+                        {it.title}
+                      </span>
+                      <span className="shrink-0 text-[10.5px] text-muted-foreground/75">
+                        {it.resolved}
+                      </span>
+                    </div>
+                  </Tooltip>
                 );
               }
 
@@ -1721,21 +2004,19 @@ function ActivityGroup({
                   : it.status;
 
               return (
-                <div
-                  key={it.key}
-                  title={it.title}
-                  className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground"
-                >
-                  <ActivityRowIcon item={it} status={displayStatus} spinning={isBusy} />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/75">
-                    {it.title}
-                  </span>
-                  {awaiting && (
-                    <span className="shrink-0 text-[10.5px] font-medium text-warning">
-                      Awaiting approval
+                <Tooltip key={it.key} content={it.title}>
+                  <div className="flex items-center gap-2 rounded px-1 py-0.5 text-xs text-muted-foreground">
+                    <ActivityRowIcon item={it} status={displayStatus} spinning={isBusy} />
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-foreground/75">
+                      {it.title}
                     </span>
-                  )}
-                </div>
+                    {awaiting && (
+                      <span className="shrink-0 text-[10.5px] font-medium text-warning">
+                        Awaiting approval
+                      </span>
+                    )}
+                  </div>
+                </Tooltip>
               );
             })}
           </div>
