@@ -10,7 +10,7 @@ import (
 //go:embed all:dist
 var distFS embed.FS
 
-//go:embed src/assets/litecode-logo.png
+//go:embed src/assets/litecode-app-icon.png
 var IconPNG []byte
 
 // Handler serves the embedded React SPA with index.html fallback for client routes.

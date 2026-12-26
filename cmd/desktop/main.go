@@ -17,6 +17,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 	"github.com/wailsapp/wails/v2/pkg/options/linux"
+	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"litecode/internal/api"
 	"litecode/internal/db"
@@ -32,52 +33,30 @@ func main() {
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	flag.Parse()
 
-	ln, err := net.Listen("tcp", *addr)
-	if err != nil {
-		log.Fatalf("listen %s: %v", *addr, err)
-	}
-	defer ln.Close()
-
-	store, err := db.Open(*dbPath)
-	if err != nil {
-		log.Fatalf("open db: %v", err)
-	}
-	defer store.Close()
-
-	_ = store.MarkRunningSessionsIdle(context.Background())
-
-	ptyMgr := pty.NewManager()
-	handler := api.New(store, ptyMgr, web.Handler())
-
-	srv := &http.Server{
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("http server: %v", err)
-		}
-	}()
-
-	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-	if !ok {
-		log.Fatalf("unexpected listener address type: %T", ln.Addr())
-	}
-	localURL := fmt.Sprintf("http://127.0.0.1:%d/", tcpAddr.Port)
-	log.Printf("LiteCode desktop serving %s (db: %s)", localURL, *dbPath)
+	var (
+		appCtx   context.Context
+		ln       net.Listener
+		store    *db.Store
+		ptyMgr   *pty.Manager
+		handler  *api.Server
+		srv      *http.Server
+		localURL string
+		ready    = make(chan struct{})
+	)
 
 	// Redirect the native WebView from wails:// to the local HTTP origin so
 	// fetch, SSE, and WebSocket upgrades work identically to a browser.
-	redirectHTML := fmt.Sprintf(
-		`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0a0a0a}</style><script>location.replace(%q)</script></head><body></body></html>`,
-		localURL,
-	)
 	bootstrapHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-ready
+		redirectHTML := fmt.Sprintf(
+			`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;background:#0a0a0a}</style><script>location.replace(%q)</script></head><body></body></html>`,
+			localURL,
+		)
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(redirectHTML))
 	})
 
-	err = wails.Run(&options.App{
+	err := wails.Run(&options.App{
 		Title:            "LiteCode",
 		Width:            1280,
 		Height:           820,
@@ -88,15 +67,66 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Handler: bootstrapHandler,
 		},
+		SingleInstanceLock: &options.SingleInstanceLock{
+			UniqueId: "com.litecode.desktop",
+			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
+				if appCtx != nil {
+					wailsRuntime.WindowUnminimise(appCtx)
+					wailsRuntime.Show(appCtx)
+				}
+			},
+		},
 		Linux: &linux.Options{
 			Icon:             web.IconPNG,
 			ProgramName:      "LiteCode",
 			WebviewGpuPolicy: linux.WebviewGpuPolicyNever,
 		},
+		// Start DB and HTTP server after Wails acquires the single-instance lock
+		// so a second launch exits before touching active session state.
+		OnStartup: func(ctx context.Context) {
+			appCtx = ctx
+			var err error
+			ln, err = net.Listen("tcp", *addr)
+			if err != nil {
+				log.Fatalf("listen %s: %v", *addr, err)
+			}
+
+			store, err = db.Open(*dbPath)
+			if err != nil {
+				log.Fatalf("open db: %v", err)
+			}
+			_ = store.MarkRunningSessionsIdle(context.Background())
+
+			ptyMgr = pty.NewManager()
+			handler = api.New(store, ptyMgr, web.Handler())
+			srv = &http.Server{
+				Handler:           handler,
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+					log.Printf("http server: %v", err)
+				}
+			}()
+
+			tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+			if !ok {
+				log.Fatalf("unexpected listener address type: %T", ln.Addr())
+			}
+			localURL = fmt.Sprintf("http://127.0.0.1:%d/", tcpAddr.Port)
+			log.Printf("LiteCode desktop serving %s (db: %s)", localURL, *dbPath)
+			close(ready)
+		},
 		OnDomReady: func(_ context.Context) {
 			enableWebViewZoom()
 		},
 		OnShutdown: func(_ context.Context) {
+			if store == nil {
+				return
+			}
+			defer store.Close()
+			defer ln.Close()
+
 			var wg sync.WaitGroup
 			wg.Add(2)
 			go func() {

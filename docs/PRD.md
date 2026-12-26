@@ -4,7 +4,7 @@
 | --- | --- |
 | **Version** | 1.0 (MVP) |
 | **Target Platforms** | Linux (Pop!_OS / Ubuntu), macOS, Windows (single binary) |
-| **Core Tech Stack** | Go (Backend & Server), React + Vite + TypeScript (Frontend), SQLite (Pure Go via `modernc.org/sqlite`) |
+| **Core Tech Stack** | Go (Backend & Server), React + Vite + TypeScript (Frontend), SQLite (Pure Go via `modernc.org/sqlite`)|
 
 ## 1. Product Vision & Goals
 
