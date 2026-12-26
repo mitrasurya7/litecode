@@ -21,7 +21,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 	srv := New(store, pty.NewManager(), nil)
 
 	// Invalid transport
-	req := httptest.NewRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(`{"name":"bad","transport":"ws","url":"ws://x"}`))
+	req := newLocalRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(`{"name":"bad","transport":"ws","url":"ws://x"}`))
 	rec := httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -36,7 +36,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 		"args": ["-y", "@modelcontextprotocol/server-github"],
 		"env": [{"name": "GITHUB_TOKEN", "value": "ghp_supersecret"}]
 	}`
-	req = httptest.NewRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(createBody))
+	req = newLocalRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(createBody))
 	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -60,7 +60,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 		"url": "https://example.com/mcp",
 		"headers": [{"name": "Authorization", "value": "Bearer topsecret"}]
 	}`
-	req = httptest.NewRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(httpBody))
+	req = newLocalRequest(http.MethodPost, "/api/mcp-servers", bytes.NewBufferString(httpBody))
 	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -70,7 +70,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &httpCreated)
 
 	// List must not leak secret values
-	req = httptest.NewRequest(http.MethodGet, "/api/mcp-servers", nil)
+	req = newLocalRequest(http.MethodGet, "/api/mcp-servers", nil)
 	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -81,7 +81,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 	}
 
 	// Disable stdio server
-	req = httptest.NewRequest(http.MethodPatch, "/api/mcp-servers/"+created.ID+"/toggle", bytes.NewBufferString(`{"enabled":false}`))
+	req = newLocalRequest(http.MethodPatch, "/api/mcp-servers/"+created.ID+"/toggle", bytes.NewBufferString(`{"enabled":false}`))
 	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -98,7 +98,7 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 	}
 
 	// Delete
-	req = httptest.NewRequest(http.MethodDelete, "/api/mcp-servers/"+httpCreated.ID, nil)
+	req = newLocalRequest(http.MethodDelete, "/api/mcp-servers/"+httpCreated.ID, nil)
 	rec = httptest.NewRecorder()
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {

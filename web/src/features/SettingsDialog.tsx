@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Bell, Blocks, GitBranch, Info, Keyboard, Monitor, Moon, Plug, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { Bell, Blocks, Check, Copy, Download, GitBranch, Info, Keyboard, Loader2, Mic, Monitor, Moon, Plug, RefreshCw, Sparkles, Sun, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
 import { buildLaunchModels, ProviderMark } from '../components/ModelPickerPopover';
@@ -10,12 +10,13 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, Skill } from '../types/api';
+import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
+  providerModels?: Record<string, ACPOption[]>;
   skills: Skill[];
   skillsDir: string;
   prefs: LiteCodePrefs;
@@ -25,10 +26,11 @@ interface SettingsDialogProps {
   onOpenSkills: () => void;
 }
 
-type Section = 'general' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+type Section = 'general' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor className="size-3.5" /> },
+  { id: 'voice', label: 'Voice', icon: <Mic className="size-3.5" /> },
   { id: 'skills', label: 'Skills', icon: <Sparkles className="size-3.5" /> },
   { id: 'mcp', label: 'MCP Servers', icon: <Plug className="size-3.5" /> },
   { id: 'providers', label: 'Providers', icon: <Blocks className="size-3.5" /> },
@@ -50,6 +52,7 @@ export function SettingsDialog({
   acpStatus,
   acpModels,
   codexModels = [],
+  providerModels = {},
   skills,
   skillsDir,
   prefs,
@@ -172,7 +175,7 @@ export function SettingsDialog({
                   contentClassName="max-w-[280px]"
                   options={[
                     { value: '', label: 'Auto (first available)' },
-                    ...buildLaunchModels(acpModels, providers, codexModels)
+                    ...buildLaunchModels(acpModels, providers, codexModels, providerModels)
                       .filter((m) => m.installed !== false)
                       .map((m) => ({
                         value: m.id,
@@ -183,6 +186,10 @@ export function SettingsDialog({
                 />
               </Field>
             </>
+          )}
+
+          {section === 'voice' && (
+            <VoiceSection prefs={prefs} onUpdatePrefs={onUpdatePrefs} />
           )}
 
           {section === 'skills' && (
@@ -371,6 +378,431 @@ function parseKeyValueLines(raw: string): MCPKeyValue[] {
       return { name: line.slice(0, idx).trim(), value: line.slice(idx + 1).trim() };
     })
     .filter((kv) => kv.name.length > 0);
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '';
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  return `${Math.round(bytes / (1024 * 1024))} MB`;
+}
+
+function CopyCommand({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    void navigator.clipboard?.writeText(command).then(() => {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    });
+  };
+  return (
+    <div className="flex items-start gap-2 rounded-md bg-muted/50 p-2 text-[11px] text-muted-foreground">
+      <code className="min-w-0 flex-1 break-all font-mono">{command}</code>
+      <Button
+        variant="ghost"
+        size="icon-xs"
+        className="shrink-0"
+        title={copied ? 'Copied' : 'Copy command'}
+        aria-label={copied ? 'Copied' : 'Copy command'}
+        onClick={copy}
+      >
+        {copied ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+      </Button>
+    </div>
+  );
+}
+
+function VoiceSection({
+  prefs,
+  onUpdatePrefs,
+}: {
+  prefs: LiteCodePrefs;
+  onUpdatePrefs: (patch: Partial<LiteCodePrefs>) => void;
+}) {
+  const [status, setStatus] = useState<VoiceStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [ttsStatus, setTTSStatus] = useState<TTSStatus | null>(null);
+  const [ttsLoading, setTTSLoading] = useState(false);
+  const [ttsError, setTTSError] = useState<string | null>(null);
+
+  const refresh = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setStatus(await api.getVoiceStatus());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to check voice status');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const refreshTTS = async () => {
+    setTTSLoading(true);
+    setTTSError(null);
+    try {
+      setTTSStatus(await api.getTTSStatus(prefs.voiceLanguage));
+    } catch (e) {
+      setTTSError(e instanceof Error ? e.message : 'Failed to check TTS status');
+    } finally {
+      setTTSLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refresh();
+    void refreshTTS();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (!status?.downloading) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getVoiceStatus()
+        .then(setStatus)
+        .catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [status?.downloading]);
+
+  useEffect(() => {
+    if (!ttsStatus?.downloading) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getTTSStatus(prefs.voiceLanguage)
+        .then(setTTSStatus)
+        .catch(() => {});
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [ttsStatus?.downloading, prefs.voiceLanguage]);
+
+  const startDownload = async (model: 'base' | 'small' | 'large-v3-turbo') => {
+    setError(null);
+    try {
+      setStatus(await api.downloadVoiceModel(model));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to start download');
+    }
+  };
+
+  const startTTSDownload = async (model: TTSModelId) => {
+    setTTSError(null);
+    try {
+      setTTSStatus(await api.downloadTTSModel(model));
+    } catch (e) {
+      setTTSError(e instanceof Error ? e.message : 'Failed to start download');
+    }
+  };
+
+  const whisperReady = Boolean(status?.ffmpeg_installed && status?.whisper_installed && status?.model_path);
+  const piperReady = Boolean(ttsStatus?.piper_installed && ttsStatus?.model_path);
+  const whisperCmd = `git clone https://github.com/ggml-org/whisper.cpp && cmake -B whisper.cpp/build whisper.cpp && cmake --build whisper.cpp/build -j && cp whisper.cpp/build/bin/whisper-cli ${status?.model_dir || '~/.litecode/whisper'}/`;
+
+  return (
+    <div className="space-y-4">
+      <Field label="Language" hint="Used for both dictation (Whisper) and read aloud (Piper / browser).">
+        <Select
+          ariaLabel="Voice language"
+          size="default"
+          align="right"
+          value={prefs.voiceLanguage}
+          onValueChange={(v) => onUpdatePrefs({ voiceLanguage: v as VoiceLanguage })}
+          options={[
+            { value: 'auto', label: 'Auto detect' },
+            { value: 'id', label: 'Bahasa Indonesia (id)' },
+            { value: 'en', label: 'English (en)' },
+          ]}
+        />
+      </Field>
+
+      {/* Section 1: Dictation (Speech -> Text) */}
+      <div className="space-y-2 border-t border-border pt-3">
+        <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          Dictation (Speech → Text)
+        </div>
+        <Field
+          label="Enable voice input"
+          hint="Shows the mic button in composers. Off by default."
+        >
+          <Toggle
+            ariaLabel="Enable voice input"
+            checked={prefs.voiceEnabled}
+            onChange={(v) => onUpdatePrefs({ voiceEnabled: v })}
+          />
+        </Field>
+
+        {prefs.voiceEnabled && (
+          <div className="space-y-3 rounded-lg border border-border p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[13px] font-medium">Local Whisper (optional)</span>
+                  <Badge variant={whisperReady ? 'success' : 'outline'}>
+                    {whisperReady ? 'Active' : 'Using browser fallback'}
+                  </Badge>
+                </div>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  More accurate for Indonesian and coding terms. Requires both steps below.
+                </div>
+              </div>
+              <Button variant="ghost" size="icon-xs" title="Refresh status" disabled={loading} onClick={() => void refresh()}>
+                <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
+              </Button>
+            </div>
+
+            {status && (
+              <div className="space-y-2 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">
+                    1. Engine: <code className="font-mono">whisper-cli</code> + <code className="font-mono">ffmpeg</code>
+                  </span>
+                  <Badge variant={status.whisper_installed && status.ffmpeg_installed ? 'success' : 'warning'}>
+                    {status.whisper_installed && status.ffmpeg_installed
+                      ? 'Installed'
+                      : !status.ffmpeg_installed && !status.whisper_installed
+                        ? 'Both missing'
+                        : !status.whisper_installed
+                          ? 'whisper-cli missing'
+                          : 'ffmpeg missing'}
+                  </Badge>
+                </div>
+                {!status.whisper_installed && (
+                  <div className="space-y-1">
+                    <div className="text-[11px] text-muted-foreground">
+                      Run in your terminal, then click Refresh above:
+                    </div>
+                    <CopyCommand command={whisperCmd} />
+                  </div>
+                )}
+
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  <span className="truncate text-muted-foreground">
+                    2. Model:{' '}
+                    <code className="font-mono">
+                      {status.model_name ? `${status.model_name} (${formatBytes(status.model_size_bytes)})` : 'none yet'}
+                    </code>
+                  </span>
+                  <Badge variant={status.model_path ? 'success' : 'warning'}>
+                    {status.model_path ? 'Downloaded' : 'Missing'}
+                  </Badge>
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  ['base', 'base (~142 MB)'],
+                  ['small', 'small (~466 MB)'],
+                  ['large-v3-turbo', 'large-v3-turbo (~1.6 GB)'],
+                ] as const
+              ).map(([id, label]) => {
+                const isCurrent = Boolean(status?.model_name?.includes(id));
+                return (
+                  <Button
+                    key={id}
+                    variant={isCurrent ? 'secondary' : 'outline'}
+                    size="xs"
+                    disabled={Boolean(status?.downloading)}
+                    onClick={() => void startDownload(id)}
+                  >
+                    {status?.downloading && status.download_model === id ? (
+                      <Loader2 className="size-3 animate-spin" />
+                    ) : isCurrent ? (
+                      <Check className="size-3 text-emerald-500" />
+                    ) : (
+                      <Download className="size-3" />
+                    )}
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
+
+            {status?.model_path && !status.whisper_installed && (
+              <p className="text-[11px] text-amber-500">
+                Model downloaded — finish step 1 above, then click Refresh to activate local Whisper.
+              </p>
+            )}
+
+            {status?.downloading && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] text-muted-foreground">
+                  <span>Downloading {status.download_model}…</span>
+                  <span>{status.download_progress}%</span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                  <div
+                    className="h-full bg-primary transition-all"
+                    style={{ width: `${Math.max(2, status.download_progress)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            {(error || status?.download_error) && (
+              <p className="text-xs text-destructive">{error || status?.download_error}</p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Section 2: Read Aloud (Text -> Speech) */}
+      <div className="space-y-2 border-t border-border pt-3">
+        <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+          Read Aloud (Text → Speech)
+        </div>
+        <Field
+          label="Enable voice output"
+          hint={
+            typeof window !== 'undefined' && 'speechSynthesis' in window
+              ? 'Read agent replies aloud. Works immediately with browser voice (0 download).'
+              : 'Speech synthesis is not supported in this browser.'
+          }
+        >
+          <Toggle
+            ariaLabel="Enable voice output"
+            checked={prefs.voiceOutputEnabled}
+            onChange={(v) => onUpdatePrefs({ voiceOutputEnabled: v })}
+          />
+        </Field>
+        {prefs.voiceOutputEnabled && (
+          <>
+            <Field
+              label="Auto-read replies"
+              hint="Automatically read the latest assistant reply when a turn finishes."
+            >
+              <Toggle
+                ariaLabel="Auto-read replies"
+                checked={prefs.voiceOutputAutoRead}
+                onChange={(v) => onUpdatePrefs({ voiceOutputAutoRead: v })}
+              />
+            </Field>
+            <Field label="Speech speed" hint="Playback rate for read-aloud replies.">
+              <Select
+                ariaLabel="Speech speed"
+                size="default"
+                align="right"
+                value={String(prefs.voiceOutputRate)}
+                onValueChange={(v) => onUpdatePrefs({ voiceOutputRate: Number(v) || 1 })}
+                options={[
+                  { value: '0.75', label: '0.75×' },
+                  { value: '1', label: '1×' },
+                  { value: '1.25', label: '1.25×' },
+                  { value: '1.5', label: '1.5×' },
+                ]}
+              />
+            </Field>
+
+            <div className="space-y-3 rounded-lg border border-border p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-medium">Natural voice via Piper (optional)</span>
+                    <Badge variant={piperReady ? 'success' : 'outline'}>
+                      {piperReady ? 'Active' : 'Using browser voice'}
+                    </Badge>
+                  </div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">
+                    Replaces robotic browser voice with offline neural speech. Requires both steps below.
+                  </div>
+                </div>
+                <Button variant="ghost" size="icon-xs" title="Refresh TTS status" disabled={ttsLoading} onClick={() => void refreshTTS()}>
+                  <RefreshCw className={cn('size-3.5', ttsLoading && 'animate-spin')} />
+                </Button>
+              </div>
+
+              {ttsStatus && (
+                <div className="space-y-2 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted-foreground">
+                      1. Engine: <code className="font-mono">piper</code>
+                    </span>
+                    <Badge variant={ttsStatus.piper_installed ? 'success' : 'warning'}>
+                      {ttsStatus.piper_installed ? 'Installed' : 'Missing'}
+                    </Badge>
+                  </div>
+                  {!ttsStatus.piper_installed && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-muted-foreground">
+                        Run in your terminal, then click Refresh above:
+                      </div>
+                      <CopyCommand command="pip install --user piper-tts" />
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-2 pt-1">
+                    <span className="truncate text-muted-foreground">
+                      2. Voice model:{' '}
+                      <code className="font-mono">
+                        {ttsStatus.model_name ? `${ttsStatus.model_name} (${formatBytes(ttsStatus.model_size_bytes)})` : 'none yet'}
+                      </code>
+                    </span>
+                    <Badge variant={ttsStatus.model_path ? 'success' : 'warning'}>
+                      {ttsStatus.model_path ? 'Downloaded' : 'Missing'}
+                    </Badge>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    ['id_ID-news_tts-medium', 'Indonesian (~63 MB)'],
+                    ['en_US-lessac-medium', 'English US (~63 MB)'],
+                  ] as const
+                ).map(([id, label]) => {
+                  const isCurrent = Boolean(ttsStatus?.model_name?.startsWith(id));
+                  return (
+                    <Button
+                      key={id}
+                      variant={isCurrent ? 'secondary' : 'outline'}
+                      size="xs"
+                      disabled={Boolean(ttsStatus?.downloading)}
+                      onClick={() => void startTTSDownload(id)}
+                    >
+                      {ttsStatus?.downloading && ttsStatus.download_model === id ? (
+                        <Loader2 className="size-3 animate-spin" />
+                      ) : isCurrent ? (
+                        <Check className="size-3 text-emerald-500" />
+                      ) : (
+                        <Download className="size-3" />
+                      )}
+                      {label}
+                    </Button>
+                  );
+                })}
+              </div>
+
+              {ttsStatus?.model_path && !ttsStatus.piper_installed && (
+                <p className="text-[11px] text-amber-500">
+                  Model downloaded — finish step 1 above, then click Refresh to switch from browser voice.
+                </p>
+              )}
+
+              {ttsStatus?.downloading && (
+                <div className="space-y-1">
+                  <div className="flex justify-between text-[11px] text-muted-foreground">
+                    <span>Downloading {ttsStatus.download_model}…</span>
+                    <span>{ttsStatus.download_progress}%</span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all"
+                      style={{ width: `${Math.max(2, ttsStatus.download_progress)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+              {(ttsError || ttsStatus?.download_error) && (
+                <p className="text-xs text-destructive">{ttsError || ttsStatus?.download_error}</p>
+              )}
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function MCPServersSection() {

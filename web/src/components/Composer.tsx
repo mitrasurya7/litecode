@@ -3,9 +3,9 @@ import {
   ArrowUp,
   AtSign,
   Clock,
-  FileCode2,
   ListChecks,
   Loader2,
+  Mic,
   Paperclip,
   Sparkles,
   Square,
@@ -14,11 +14,34 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../api';
-import { fileIconColor } from '../lib/highlight';
+import { useVoiceInput } from '../hooks/useVoiceInput';
+import { FileIcon, FolderIcon } from './FileIcon';
+import { ProviderMark, type PickerModel } from './ModelPickerPopover';
 import { cn } from '../lib/utils';
-import type { FileEntry, Skill, UploadedAttachment } from '../types/api';
+import type { FileEntry, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
 import { Button } from './ui/button';
 import { Separator } from './ui/input';
+
+export function modelMentionToken(model: PickerModel): string {
+  return model.id.trim().replace(/\s+/g, '-');
+}
+
+export function parseDelegatedModel(
+  rawPrompt: string,
+  models: PickerModel[],
+): { model: PickerModel; rest: string } | null {
+  const m = /^\s*@([^\s]+)(?:\s+([\s\S]*))?$/.exec(rawPrompt);
+  if (!m) return null;
+  const token = m[1].toLowerCase();
+  const target = models.find(
+    (model) =>
+      model.installed !== false &&
+      (modelMentionToken(model).toLowerCase() === token ||
+        (model.rawModelId?.toLowerCase() === token && model.provider === 'acp')),
+  );
+  if (!target) return null;
+  return { model: target, rest: (m[2] ?? '').trim() };
+}
 
 export function formatPromptWithAttachments(prompt: string, attachments: UploadedAttachment[]): string {
   const text = prompt.trim();
@@ -32,8 +55,10 @@ interface Suggestion {
   label: string;
   hint: string;
   insert: string;
-  kind: 'command' | 'skill' | 'file';
+  kind: 'command' | 'skill' | 'model' | 'file';
   badge?: string;
+  provider?: PickerModel['provider'];
+  mark?: string;
 }
 
 const SLASH_COMMANDS: Suggestion[] = [
@@ -90,6 +115,10 @@ interface ComposerProps {
   sessionId?: string;
   /** Installed global & workspace skills for @mention autocomplete and active badge. */
   skills?: Skill[];
+  /** Available AI models for @mention switching / sub-agent delegation. */
+  models?: PickerModel[];
+  /** Show a subtle delegation hint badge when the prompt starts with @model. */
+  delegatesSubagent?: boolean;
   /** Opens the Skills manager modal. */
   onOpenSkills?: () => void;
   attachments?: UploadedAttachment[];
@@ -109,6 +138,8 @@ interface ComposerProps {
   toolbarRight?: ReactNode;
   /** Incrementing this counter focuses the composer textarea and moves the cursor to the end. */
   focusNonce?: number;
+  voiceEnabled?: boolean;
+  voiceLanguage?: VoiceLanguage;
   className?: string;
 }
 
@@ -120,6 +151,8 @@ export function Composer({
   placeholder,
   sessionId,
   skills = [],
+  models = [],
+  delegatesSubagent = false,
   onOpenSkills,
   attachments = [],
   onAttachmentsChange,
@@ -133,6 +166,8 @@ export function Composer({
   toolbar,
   toolbarRight,
   focusNonce,
+  voiceEnabled = false,
+  voiceLanguage = 'auto',
   className,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -145,6 +180,7 @@ export function Composer({
   const [planMode, setPlanMode] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [attachError, setAttachError] = useState<string | null>(null);
+  const voice = useVoiceInput(value, onChange, { enabled: voiceEnabled, language: voiceLanguage });
 
   const trigger = useMemo(() => {
     if (disabled) return null;
@@ -213,6 +249,30 @@ export function Composer({
       if (installedIds.has(id)) return false;
       return !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q);
     });
+    const modelItems: Suggestion[] = models
+      .filter((m) => m.installed !== false)
+      .filter((m) => {
+        if (!q) return true;
+        const token = modelMentionToken(m).toLowerCase();
+        return (
+          token.includes(q) ||
+          m.name.toLowerCase().includes(q) ||
+          (m.group?.toLowerCase().includes(q) ?? false) ||
+          (m.providerId?.toLowerCase().includes(q) ?? false) ||
+          (m.description?.toLowerCase().includes(q) ?? false)
+        );
+      })
+      .slice(0, 12)
+      .map((m) => ({
+        key: `model:${m.id}`,
+        label: `@${modelMentionToken(m)}`,
+        hint: delegatesSubagent ? `${m.name} · delegate` : m.name,
+        insert: `@${modelMentionToken(m)} `,
+        kind: 'model',
+        badge: m.group || m.providerId || 'Model',
+        provider: m.provider,
+        mark: m.mark,
+      }));
     const files: Suggestion[] = fileResults.map((f) => ({
       key: `file:${f.path}`,
       label: f.path,
@@ -220,8 +280,8 @@ export function Composer({
       insert: `@${f.path} `,
       kind: 'file',
     }));
-    return [...dynamicSkills, ...contextItems, ...files];
-  }, [trigger, fileResults, skills]);
+    return [...modelItems, ...dynamicSkills, ...contextItems, ...files];
+  }, [trigger, fileResults, skills, models, delegatesSubagent]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -425,6 +485,7 @@ export function Composer({
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (!effectiveCanSubmit || submitting) return;
+      voice.stop();
       if (busy && (e.ctrlKey || e.metaKey) && onSubmitImmediate) {
         onSubmitImmediate();
       } else {
@@ -440,6 +501,10 @@ export function Composer({
   };
 
   const isBtwDraft = /^\s*\/btw(?:\s|$)/i.test(value);
+  const delegatedDraft = useMemo(
+    () => (models.length > 0 ? parseDelegatedModel(value, models) : null),
+    [value, models],
+  );
 
   return (
     <div className={cn('relative', className)}>
@@ -449,7 +514,13 @@ export function Composer({
           className="absolute bottom-full left-0 z-50 mb-2 max-h-64 w-full max-w-[460px] overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
           <div className="flex items-center justify-between px-2 py-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-            <span>{trigger.kind === 'slash' ? 'Commands' : 'Skills & Files'}</span>
+            <span>
+              {trigger.kind === 'slash'
+                ? 'Commands'
+                : models.length > 0
+                  ? 'Models, Skills & Files'
+                  : 'Skills & Files'}
+            </span>
             {searchingFiles && <Loader2 className="size-3 animate-spin" />}
           </div>
           {suggestions.map((s, i) => {
@@ -472,10 +543,14 @@ export function Composer({
               >
                 {s.kind === 'command' ? (
                   <Terminal className="size-3.5 shrink-0 text-violet-300" />
+                ) : s.kind === 'model' ? (
+                  <ProviderMark provider={s.provider} mark={s.mark} className="size-3.5" />
                 ) : s.kind === 'skill' ? (
                   <Sparkles className="size-3.5 shrink-0 text-amber-300" />
+                ) : s.hint === 'Folder' ? (
+                  <FolderIcon name={s.label} className="size-3.5" />
                 ) : (
-                  <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(s.label))} />
+                  <FileIcon name={s.label} className="size-3.5" />
                 )}
                 <span className="shrink-0 font-mono text-[11.5px] font-medium">{s.label}</span>
                 {s.badge && (
@@ -500,14 +575,17 @@ export function Composer({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          if (effectiveCanSubmit && !submitting) onSubmit();
+          if (effectiveCanSubmit && !submitting) {
+            voice.stop();
+            onSubmit();
+          }
         }}
         className={cn(
           'rounded-xl border border-input bg-card shadow-xs transition-colors focus-within:border-ring/60',
           disabled && 'opacity-60',
         )}
       >
-        {(attachments.length > 0 || uploadingCount > 0 || attachError) && (
+        {(attachments.length > 0 || uploadingCount > 0 || attachError || voice.error) && (
           <div className="flex flex-wrap items-center gap-2 px-3 pt-2.5">
             {attachments.map((att) => (
               <div
@@ -538,6 +616,7 @@ export function Composer({
               </div>
             )}
             {attachError && <span className="text-[11px] text-destructive">{attachError}</span>}
+            {voice.error && <span className="text-[11px] text-destructive">{voice.error}</span>}
           </div>
         )}
         <textarea
@@ -588,7 +667,7 @@ export function Composer({
           <Button
             variant="ghost"
             size="icon-sm"
-            title="Mention skill or file (@)"
+            title="Mention model, skill, or file (@)"
             disabled={disabled}
             onClick={() => insertTrigger('@')}
           >
@@ -640,8 +719,46 @@ export function Composer({
                 /btw sidechat
               </span>
             )}
+            {!isBtwDraft && delegatedDraft && (
+              <span className="hidden max-w-[180px] truncate rounded-md border border-border bg-secondary/70 px-1.5 py-0.5 text-[10px] font-medium text-foreground sm:inline-flex">
+                {delegatesSubagent
+                  ? delegatedDraft.rest
+                    ? `→ ${delegatedDraft.model.name}`
+                    : `switch → ${delegatedDraft.model.name}`
+                  : `model: ${delegatedDraft.model.name}`}
+              </span>
+            )}
             {toolbarRight}
-            {busy && !isBtwDraft ? (
+            {voice.supported && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                title={
+                  voice.transcribing
+                    ? 'Transcribing audio…'
+                    : voice.listening
+                      ? 'Stop voice input'
+                      : voice.whisperReady
+                        ? 'Voice input (local Whisper)'
+                        : 'Voice input (browser fallback)'
+                }
+                aria-label={voice.listening ? 'Stop voice input' : 'Start voice input'}
+                aria-pressed={voice.listening}
+                disabled={disabled || voice.transcribing}
+                onClick={voice.toggle}
+                className={cn(
+                  'rounded-full',
+                  voice.listening && 'bg-destructive/15 text-destructive hover:bg-destructive/20 hover:text-destructive',
+                )}
+              >
+                {voice.transcribing ? (
+                  <Loader2 className="size-4 animate-spin" />
+                ) : (
+                  <Mic className={cn('size-4', voice.listening && 'animate-pulse')} />
+                )}
+              </Button>
+            )}
+            {busy && !isBtwDraft && !delegatedDraft ? (
               <>
                 {effectiveCanSubmit && onSubmitImmediate && (
                   <Button

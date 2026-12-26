@@ -22,21 +22,6 @@ if (import.meta.env.PROD) {
     },
     true,
   );
-
-  window.addEventListener(
-    'contextmenu',
-    (e) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        target?.closest('input, textarea, [contenteditable="true"], .xterm') ||
-        window.getSelection()?.toString()
-      ) {
-        return;
-      }
-      e.preventDefault();
-    },
-    true,
-  );
 }
 
 createRoot(document.getElementById('root')!).render(

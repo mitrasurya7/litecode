@@ -747,8 +747,10 @@ func cleanGeneratedTitle(raw string, maxLen int) string {
 		line = strings.TrimSuffix(line, ".")
 		line = strings.TrimSpace(line)
 		if line != "" {
-			if maxLen > 0 && len(line) > maxLen {
-				line = strings.TrimSpace(line[:maxLen])
+			if maxLen > 0 {
+				if runes := []rune(line); len(runes) > maxLen {
+					line = strings.TrimSpace(string(runes[:maxLen]))
+				}
 			}
 			return line
 		}

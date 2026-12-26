@@ -6,8 +6,6 @@ import {
   Copy,
   Download,
   Eye,
-  FileCode2,
-  Image as ImageIcon,
   Loader2,
   Maximize2,
   Minimize2,
@@ -20,10 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { FileIcon } from '../components/FileIcon';
 import { MarkdownMessage } from '../components/MarkdownMessage';
 import { OpenInIDEMenu } from '../components/OpenInIDEMenu';
 import { Button } from '../components/ui/button';
-import { fileIconColor, getLang, highlightLine, isImageFile } from '../lib/highlight';
+import { getLang, highlightLine, isImageFile } from '../lib/highlight';
 import { cn } from '../lib/utils';
 import type { Session, SessionFileResponse } from '../types/api';
 import { WorktreeFileTree } from './WorktreeFileTree';
@@ -259,7 +258,6 @@ export function FileViewer({
           {openTabs.map((tabPath) => {
             const active = tabPath === path;
             const name = tabPath.split('/').pop() || tabPath;
-            const tabImg = isImageFile(tabPath);
             return (
               <div
                 key={tabPath}
@@ -275,11 +273,7 @@ export function FileViewer({
                   onClick={() => handleSelectFile(tabPath)}
                   className="flex cursor-pointer items-center gap-1.5"
                 >
-                  {tabImg ? (
-                    <ImageIcon className={cn('size-3.5 shrink-0', fileIconColor(name))} />
-                  ) : (
-                    <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(name))} />
-                  )}
+                  <FileIcon name={name} className="size-3.5" />
                   <span className="max-w-[160px] truncate">{name}</span>
                 </button>
                 <button

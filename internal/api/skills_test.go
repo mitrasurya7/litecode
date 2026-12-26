@@ -70,7 +70,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 	srv, skillsDir := newTestSkillsServer(t)
 
 	// 1. Initial list returns built-in templates including ponytail.
-	req := httptest.NewRequest(http.MethodGet, "/api/skills", nil)
+	req := newLocalRequest(http.MethodGet, "/api/skills", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -100,7 +100,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 
 	// 2. Install ponytail template enabled globally.
 	body := bytes.NewBufferString(`{"template_id":"ponytail","enabled":true}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/skills/install-template", body)
+	req = newLocalRequest(http.MethodPost, "/api/skills/install-template", body)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -119,7 +119,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 
 	// 3. Create custom global skill.
 	body = bytes.NewBufferString(`{"name":"Go Idioms","description":"Prefer idiomatic Go.","body":"# Go Idioms\nUse errors.Is and table-driven tests.","enabled":false}`)
-	req = httptest.NewRequest(http.MethodPost, "/api/skills", body)
+	req = newLocalRequest(http.MethodPost, "/api/skills", body)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -135,7 +135,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 
 	// 4. Toggle custom skill ON.
 	body = bytes.NewBufferString(`{"enabled":true}`)
-	req = httptest.NewRequest(http.MethodPatch, "/api/skills/go-idioms/toggle", body)
+	req = newLocalRequest(http.MethodPatch, "/api/skills/go-idioms/toggle", body)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -144,7 +144,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 
 	// 5. Update custom skill content.
 	body = bytes.NewBufferString(`{"content":"---\nname: go-idioms\ndescription: Updated Go rules\n---\n\nAlways check errors.\n"}`)
-	req = httptest.NewRequest(http.MethodPut, "/api/skills/go-idioms", body)
+	req = newLocalRequest(http.MethodPut, "/api/skills/go-idioms", body)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -159,7 +159,7 @@ func TestSkillsInstallTemplateCRUDAndToggle(t *testing.T) {
 	}
 
 	// 6. Delete custom skill.
-	req = httptest.NewRequest(http.MethodDelete, "/api/skills/go-idioms", nil)
+	req = newLocalRequest(http.MethodDelete, "/api/skills/go-idioms", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
@@ -201,7 +201,7 @@ func TestSkillsImportFromURLAndCandidates(t *testing.T) {
 		"source":  remote.URL + "/SKILL.md",
 		"enabled": true,
 	})
-	req := httptest.NewRequest(http.MethodPost, "/api/skills/import", bytes.NewReader(payload))
+	req := newLocalRequest(http.MethodPost, "/api/skills/import", bytes.NewReader(payload))
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {

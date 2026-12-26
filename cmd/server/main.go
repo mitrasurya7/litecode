@@ -30,7 +30,7 @@ const (
 )
 
 func main() {
-	addr := flag.String("addr", ":27480", "HTTP listen address")
+	addr := flag.String("addr", "127.0.0.1:27480", "HTTP listen address (keep on loopback: the API has no auth)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window (auto-exits when closed)")
 	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode (implies -open)")

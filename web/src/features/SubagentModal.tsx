@@ -25,10 +25,12 @@ interface SubagentModalProps {
   subRepos?: string[];
   acpModels: ACPOption[];
   codexModels?: ACPOption[];
+  providerModels?: Record<string, ACPOption[]>;
   acpModes: ACPOption[];
   providers: ProviderInfo[];
   defaultModelId?: string;
   defaultPermissionMode?: PermissionMode;
+  onOpenProviderSetup?: () => void;
   onClose: () => void;
   onSpawn: (
     parentId: string,
@@ -51,16 +53,18 @@ export function SubagentModal({
   subRepos = [],
   acpModels,
   codexModels = [],
+  providerModels = {},
   acpModes,
   providers,
   defaultModelId = '',
   defaultPermissionMode = 'approval-required',
+  onOpenProviderSetup,
   onClose,
   onSpawn,
 }: SubagentModalProps) {
   const pickerModels = useMemo(
-    () => buildLaunchModels(acpModels, providers, codexModels),
-    [acpModels, providers, codexModels],
+    () => buildLaunchModels(acpModels, providers, codexModels, providerModels),
+    [acpModels, providers, codexModels, providerModels],
   );
 
   const [role, setRole] = useState('Implementer');
@@ -104,7 +108,9 @@ export function SubagentModal({
     setError(null);
     try {
       const modelToSend =
-        selectedModel?.provider === 'acp' && (!selectedModel.command || selectedModel.isModel) ? activeModelId : undefined;
+        selectedModel?.provider === 'acp' && selectedModel.isModel
+          ? (selectedModel.rawModelId ?? activeModelId)
+          : undefined;
       const modeToSend =
         isPrimaryAcp && acpModes.length > 0 ? activeRightId : undefined;
 
@@ -238,6 +244,9 @@ export function SubagentModal({
             rightOptions={rightOptions}
             selectedRightId={activeRightId}
             onSelectRight={setSelectedRightId}
+            permissionMode={permissionMode}
+            onPermissionModeChange={setPermissionMode}
+            onOpenProviderSetup={onOpenProviderSetup}
           />
           <PermissionPickerPopover value={permissionMode} onChange={setPermissionMode} />
         </div>
