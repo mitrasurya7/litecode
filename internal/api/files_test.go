@@ -176,6 +176,46 @@ func TestSessionFilesAndFileSecurity(t *testing.T) {
 	if len(searchResp.Entries) != 1 || searchResp.Entries[0].Path != "src/hello.go" {
 		t.Fatalf("expected [src/hello.go], got %+v", searchResp.Entries)
 	}
+
+	// 8. Update existing file succeeds and persists content.
+	putJSON := func(path, content string) *http.Response {
+		body, _ := json.Marshal(map[string]string{"path": path, "content": content})
+		req, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/sessions/"+sess.ID+"/file", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("PUT file %q: %v", path, err)
+		}
+		return res
+	}
+	resp = putJSON("src/hello.go", "package main\n\nfunc main() {}\n")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for PUT src/hello.go, got %d", resp.StatusCode)
+	}
+	var updated sessionFileResponse
+	_ = json.NewDecoder(resp.Body).Decode(&updated)
+	resp.Body.Close()
+	if updated.Content != "package main\n\nfunc main() {}\n" || updated.Size != int64(len(updated.Content)) {
+		t.Fatalf("unexpected updated response: %+v", updated)
+	}
+	disk, err := os.ReadFile(filepath.Join(subDir, "hello.go"))
+	if err != nil || string(disk) != updated.Content {
+		t.Fatalf("disk content mismatch: got %q err=%v", string(disk), err)
+	}
+
+	// 9. Reject traversal, symlink escape, directory, .git, and binary writes.
+	for _, bad := range []string{"../secret.txt", "escape.txt", "src", ".git"} {
+		resp = putJSON(bad, "nope")
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for PUT %q, got %d", bad, resp.StatusCode)
+		}
+	}
+	resp = putJSON("src/hello.go", "abc\x00def")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for binary PUT, got %d", resp.StatusCode)
+	}
 }
 
 func TestUploadAndGetAttachment(t *testing.T) {

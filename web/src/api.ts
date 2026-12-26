@@ -3,11 +3,13 @@ import type {
   ACPOption,
   ACPStatus,
   BtwMessage,
+  CreateMCPServerRequest,
   CreateSessionRequest,
   CreateSkillRequest,
   CreateSubagentRequest,
   CreateWorkspaceRequest,
   IDEInfo,
+  MCPServer,
   ReportToParentResponse,
   Session,
   SessionDiffResponse,
@@ -72,6 +74,12 @@ export const api = {
       }
       throw new Error(msg);
     }
+    return (await res.json()) as UploadedAttachment;
+  },
+  pasteClipboardImage: async (): Promise<UploadedAttachment | null> => {
+    const res = await fetch('/api/clipboard/image', { method: 'POST' });
+    if (res.status === 204) return null;
+    if (!res.ok) return null;
     return (await res.json()) as UploadedAttachment;
   },
   listIDEs: () => request<{ ides: IDEInfo[] }>('/api/ides'),
@@ -343,6 +351,11 @@ export const api = {
     request<SessionFileResponse>(
       `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,
     ),
+  writeSessionFile: (id: string, path: string, content: string) =>
+    request<SessionFileResponse>(`/api/sessions/${encodeURIComponent(id)}/file`, {
+      method: 'PUT',
+      body: JSON.stringify({ path, content }),
+    }),
   sessionFileRawUrl: (id: string, path: string) =>
     `/api/sessions/${encodeURIComponent(id)}/file/raw?path=${encodeURIComponent(path)}`,
   mergeSession: (id: string, message?: string, cleanup = false, target?: 'parent' | 'main') =>
@@ -359,4 +372,18 @@ export const api = {
     ),
   deleteSession: (id: string) =>
     request<void>(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listMCPServers: () =>
+    request<{ servers: MCPServer[] }>('/api/mcp-servers'),
+  createMCPServer: (payload: CreateMCPServerRequest) =>
+    request<MCPServer>('/api/mcp-servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleMCPServer: (id: string, enabled: boolean) =>
+    request<MCPServer>(`/api/mcp-servers/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteMCPServer: (id: string) =>
+    request<void>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };
