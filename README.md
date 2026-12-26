@@ -1,18 +1,21 @@
 # LiteCode
 
-A lightweight local orchestrator for running AI coding agents (such as **Google Antigravity `agy`**, other CLI agents, or a shell) **isolated per `git worktree`** inside a **single native binary**—no Electron or Chromium required.
+A lightweight local orchestrator for running AI coding agents (**Google Antigravity `agy`**, **Claude Code**, **Codex**, or a local shell) in **local mode** or **isolated `git worktree`s** inside a **single native binary**—no Electron or Chromium required.
 
 - **Stack:** Go (`chi`, `creack/pty`, CGO-free `modernc.org/sqlite`) + React 19 + Vite + TypeScript + Tailwind CSS (embedded via `//go:embed`).
 - **Lightweight targets:** `< 40 MB` idle RAM, `< 200 ms` startup, `< 25 MB` single binary.
 
 ## Key Features
 
-- **Isolated Git Worktrees** — Every thread runs on its own branch and worktree (`.litecode/worktrees/<session-id>`). Supports auto `git init` via an in-app modal for non-git folders.
-- **ACP Chat + Auto-Resume** — Streaming chat, tool call logs, permission approvals (`Allow`/`Deny`/`Cancel`), collapsible thinking blocks, and automatic resume for existing threads (including after server restarts).
-- **Slash Commands (`/`) & Mentions (`@`)** — Autocomplete for `/plan`, `/usage`, `/review`, `/compact`, `/goal`, etc., plus live worktree file search (`@src/...`).
-- **Terminal Drawer & PTY** — Embedded `sh` terminal directly beneath the ACP chat, plus a full terminal thread mode.
-- **Files Tree, Code Highlighting & Image Preview** — Lazy-loaded worktree file explorer, lightweight syntax highlighting, and image preview (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.svg` with CSP sandboxing).
-- **Diff Viewer & PR** — Unified & side-by-side split diffs, commit & merge back to the main repository, automatic worktree cleanup, and **Create PR** integration (via the `gh` CLI).
+- **Local Mode & Isolated Git Worktrees** — Defaults to local mode (including non-git folders, with optional in-app `git init`). Switch to isolated worktrees (`.litecode/worktrees/<session-id>`) per thread, including multi-repo subfolder worktrees and spawn approval cards.
+- **Multi-Provider Streaming Chat + Auto-Resume** — Streaming ACP chat (`agy`) and native streaming for Claude Code / Codex, with built-in provider installer, tool call logs, permission approvals (`Allow`/`Deny`/`Cancel`), collapsible thinking blocks, auto-resume across restarts, and idle ACP session eviction.
+- **Subagents, `/btw` Sidechat & Research Mode** — Spawn subagents, ask quick side questions via `/btw`, or run standalone research mode.
+- **Rich Markdown & Comments** — GFM tables, Mermaid diagrams, chat selection comments, and diff comments.
+- **Slash Commands (`/`) & Mentions (`@`)** — Autocomplete for `/plan`, `/usage`, `/review`, `/compact`, `/goal`, etc., plus `@model` switching/sub-agent delegation, `@skill`, and live file search (`@src/...`).
+- **MCP Servers & Skills Management** — Configure MCP servers for ACP sessions and manage skills directly from the UI.
+- **Terminal Drawer & PTY** — Multi-shell tabs and a terminal/shell picker directly beneath the chat, plus a full terminal thread mode.
+- **Files Tree, Inline Editing & Image Preview** — Lazy-loaded file explorer, syntax highlighting, inline file editing, and image preview (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.ico`, `.svg` with CSP sandboxing).
+- **Diff Viewer & PR** — Unified & side-by-side split diffs, live branch resolution, commit & merge back to the main repository, automatic worktree cleanup, and **Create PR** integration (via the `gh` CLI).
 - **Open in IDE** — Detect and open a worktree or repository directly in Zed, Cursor, VS Code, Windsurf, Antigravity IDE, JetBrains, Sublime Text, or your File Manager.
 - **Thread Management & Settings** — Pin, archive, search (`Ctrl/⌘+K`), per-turn checkpoints, usage estimates, and Dark / Light / System themes.
 
@@ -22,9 +25,10 @@ A lightweight local orchestrator for running AI coding agents (such as **Google 
 - **Node.js** 18+ & **npm**
 - **Git**
 - Optional:
-  - **`agy`** CLI on `PATH` (for Antigravity ACP sessions).
+  - Agent CLIs on `PATH` (**`agy`**, **`claude`**, **`codex`**). Some providers can also be installed via the in-app provider installer.
   - Authenticated **`gh`** CLI (for the **Create PR** button).
   - IDE CLIs (`code`, `cursor`, `zed`, `windsurf`, `antigravity`, etc.) on `PATH` (for the **Open** button).
+  - For the Wails desktop build (`make build-desktop` / `make build-deb` on Linux): `CGO_ENABLED=1`, `libgtk-3-0`, and `libwebkit2gtk-4.1-0` development headers (`dpkg-deb` for `.deb`).
 
 ## Running in Development Mode
 
@@ -54,6 +58,13 @@ make build
 ./bin/litecode
 ```
 
+### Build the Wails desktop app (Linux)
+Uses the system WebKitGTK webview (no bundled Chromium):
+```bash
+make build-desktop   # bin/litecode-desktop (CGO_ENABLED=1, webkit2_41)
+make build-deb       # bin/litecode-desktop_<VERSION>_amd64.deb
+```
+
 ### Cross-compile for other platforms
 ```bash
 make build-linux     # bin/litecode-linux-amd64
@@ -77,6 +88,13 @@ litecode
 
 *(Make sure `~/.local/bin` is on your `PATH`.)*
 
+### Start automatically on login (Linux, binary only)
+```bash
+litecode -install-autostart     # writes ~/.config/systemd/user/litecode.service and starts it
+litecode -uninstall-autostart   # stops and removes it
+```
+The service runs headless on `http://127.0.0.1:27480` and restarts on failure. Your current shell `PATH` is captured so agent CLIs (nvm, `npm -g`) are found; re-run `-install-autostart` if it changes. `-addr` / `-db` passed alongside are forwarded. After replacing the binary, run `systemctl --user restart litecode`. To start at boot before login: `loginctl enable-linger $USER`.
+
 ### Run as a lightweight desktop app (optional)
 Since LiteCode is a local single binary without Electron, you can launch it directly in a maximized or fullscreen standalone browser window (`--app` mode) using the `-open` / `-fullscreen` flags:
 ```bash
@@ -97,7 +115,7 @@ litecode
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-addr` | `:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
+| `-addr` | `127.0.0.1:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
 | `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
 | `-open` | `false` | Open LiteCode in a maximized standalone browser window and auto-exit when all windows close. |
 | `-fullscreen` | `false` | Launch in fullscreen mode (`--start-fullscreen`), implies `-open`. |
@@ -125,7 +143,9 @@ make clean
 
 ```text
 LiteCode/
-├── cmd/server/       # HTTP server entry point & startup
+├── cmd/
+│   ├── server/       # HTTP server entry point & startup
+│   └── desktop/      # Wails desktop wrapper (system WebKitGTK)
 ├── internal/
 │   ├── api/          # HTTP/WS handlers (workspaces, sessions, files, IDE, PR)
 │   ├── db/           # SQLite schema & queries

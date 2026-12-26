@@ -37,7 +37,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 
 	// Reject non-http(s) base URL.
 	badBody := `{"name":"Bad","base_url":"ftp://example.com","model":"x"}`
-	req := httptest.NewRequest(http.MethodPost, "/api/custom-providers", strings.NewReader(badBody))
+	req := newLocalRequest(http.MethodPost, "/api/custom-providers", strings.NewReader(badBody))
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -52,7 +52,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 		"api_key":  secret,
 		"model":    "gpt-4o-mini",
 	})
-	req = httptest.NewRequest(http.MethodPost, "/api/custom-providers", bytes.NewReader(createBody))
+	req = newLocalRequest(http.MethodPost, "/api/custom-providers", bytes.NewReader(createBody))
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
@@ -73,7 +73,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 	}
 
 	// Test endpoint connection.
-	req = httptest.NewRequest(http.MethodPost, "/api/custom-providers/"+created.ID+"/test", nil)
+	req = newLocalRequest(http.MethodPost, "/api/custom-providers/"+created.ID+"/test", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -94,7 +94,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 	}
 
 	// List must not leak secret.
-	req = httptest.NewRequest(http.MethodGet, "/api/custom-providers", nil)
+	req = newLocalRequest(http.MethodGet, "/api/custom-providers", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -105,7 +105,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 	}
 
 	// Delete provider.
-	req = httptest.NewRequest(http.MethodDelete, "/api/custom-providers/"+created.ID, nil)
+	req = newLocalRequest(http.MethodDelete, "/api/custom-providers/"+created.ID, nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
@@ -117,7 +117,7 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 		"base_url": mockAPI.URL + "/v1",
 		"api_key":  secret,
 	})
-	req = httptest.NewRequest(http.MethodPost, "/api/custom-providers/fetch-models", bytes.NewReader(fetchBody))
+	req = newLocalRequest(http.MethodPost, "/api/custom-providers/fetch-models", bytes.NewReader(fetchBody))
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -141,7 +141,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	srv := New(store, pty.NewManager(), nil)
 
 	// /api/accounts exposes install_cmd for claude, codex, opencode, and omp (not agy).
-	req := httptest.NewRequest(http.MethodGet, "/api/accounts", nil)
+	req := newLocalRequest(http.MethodGet, "/api/accounts", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -167,7 +167,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	}
 
 	// /api/providers exposes dynamic launch metadata (kind, launch_cmd, mark) so UI doesn't hardcode CLI providers.
-	req = httptest.NewRequest(http.MethodGet, "/api/providers", nil)
+	req = newLocalRequest(http.MethodGet, "/api/providers", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -197,7 +197,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	}
 
 	// Unknown provider -> 404.
-	req = httptest.NewRequest(http.MethodPost, "/api/accounts/nonexistent/install", nil)
+	req = newLocalRequest(http.MethodPost, "/api/accounts/nonexistent/install", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
@@ -205,7 +205,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	}
 
 	// Provider without built-in installer (agy) -> 400.
-	req = httptest.NewRequest(http.MethodPost, "/api/accounts/agy/install", nil)
+	req = newLocalRequest(http.MethodPost, "/api/accounts/agy/install", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
@@ -221,7 +221,7 @@ func TestGHStatusEndpoint(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	srv := New(store, pty.NewManager(), nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/gh/status", nil)
+	req := newLocalRequest(http.MethodGet, "/api/gh/status", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

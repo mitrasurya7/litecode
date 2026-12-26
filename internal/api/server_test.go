@@ -771,3 +771,155 @@ func TestResearchSessionWithoutWorkspace(t *testing.T) {
 	}
 	delResp.Body.Close()
 }
+
+func TestAppSettingsAndSessionModelEndpoints(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	h := New(store, ptyMgr, nil)
+	h.researchDir = t.TempDir()
+	defer h.Close()
+
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	// PUT and GET /api/settings persist in SQLite.
+	putReq, _ := http.NewRequest(
+		http.MethodPut,
+		srv.URL+"/api/settings",
+		bytes.NewReader([]byte(`{"prefs":{"defaultModelId":"Gemini Neon (Low)"},"fav_models":["Gemini Neon (Low)"]}`)),
+	)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil || putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/settings: status=%v err=%v", putResp.StatusCode, err)
+	}
+	putResp.Body.Close()
+
+	getResp, err := http.Get(srv.URL + "/api/settings")
+	if err != nil || getResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/settings: status=%v err=%v", getResp.StatusCode, err)
+	}
+	var settings struct {
+		Prefs struct {
+			DefaultModelID string `json:"defaultModelId"`
+		} `json:"prefs"`
+		FavModels []string `json:"fav_models"`
+	}
+	if err := json.NewDecoder(getResp.Body).Decode(&settings); err != nil {
+		t.Fatalf("decode settings: %v", err)
+	}
+	getResp.Body.Close()
+	if settings.Prefs.DefaultModelID != "Gemini Neon (Low)" || len(settings.FavModels) != 1 {
+		t.Fatalf("unexpected settings response: %+v", settings)
+	}
+
+	// Invalid key must be rejected.
+	badPut, _ := http.NewRequest(http.MethodPut, srv.URL+"/api/settings", bytes.NewReader([]byte(`{"bad key!":1}`)))
+	badPut.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(badPut)
+	if err != nil {
+		t.Fatalf("PUT bad key: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid setting key, got %d", badResp.StatusCode)
+	}
+
+	// Session model_id persists on create and PATCH /api/sessions/{id}/model.
+	createBody, _ := json.Marshal(map[string]any{
+		"workspace_id":  db.ResearchWorkspaceID,
+		"agent_command": "echo hi",
+		"model_id":      "Gemini Neon (Medium)",
+	})
+	resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(createBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", resp.StatusCode, err)
+	}
+	var sess db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&sess)
+	resp.Body.Close()
+	if sess.ModelID != "Gemini Neon (Medium)" {
+		t.Fatalf("expected model_id on create, got %q", sess.ModelID)
+	}
+
+	patchReq, _ := http.NewRequest(
+		http.MethodPatch,
+		srv.URL+"/api/sessions/"+sess.ID+"/model",
+		bytes.NewReader([]byte(`{"model_id":"Gemini Neon (Low)"}`)),
+	)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchResp, err := http.DefaultClient.Do(patchReq)
+	if err != nil || patchResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH session model: status=%v err=%v", patchResp.StatusCode, err)
+	}
+	var updated db.Session
+	_ = json.NewDecoder(patchResp.Body).Decode(&updated)
+	patchResp.Body.Close()
+	if updated.ModelID != "Gemini Neon (Low)" {
+		t.Fatalf("expected updated model_id, got %q", updated.ModelID)
+	}
+
+	// PATCH /api/sessions/{id}/title updates title and rejects empty title.
+	titleReq, _ := http.NewRequest(
+		http.MethodPatch,
+		srv.URL+"/api/sessions/"+sess.ID+"/title",
+		bytes.NewReader([]byte(`{"title":"Custom Thread Title"}`)),
+	)
+	titleReq.Header.Set("Content-Type", "application/json")
+	titleResp, err := http.DefaultClient.Do(titleReq)
+	if err != nil || titleResp.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH session title: status=%v err=%v", titleResp.StatusCode, err)
+	}
+	var titled db.Session
+	_ = json.NewDecoder(titleResp.Body).Decode(&titled)
+	titleResp.Body.Close()
+	if titled.Title != "Custom Thread Title" {
+		t.Fatalf("expected updated title, got %q", titled.Title)
+	}
+
+	emptyTitleReq, _ := http.NewRequest(
+		http.MethodPatch,
+		srv.URL+"/api/sessions/"+sess.ID+"/title",
+		bytes.NewReader([]byte(`{"title":"   "}`)),
+	)
+	emptyTitleReq.Header.Set("Content-Type", "application/json")
+	emptyTitleResp, err := http.DefaultClient.Do(emptyTitleReq)
+	if err != nil {
+		t.Fatalf("PATCH empty title: %v", err)
+	}
+	emptyTitleResp.Body.Close()
+	if emptyTitleResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty title, got %d", emptyTitleResp.StatusCode)
+	}
+
+	// POST /api/sessions/{id}/stop terminates a running PTY session and sets status to idle.
+	sleepBody, _ := json.Marshal(map[string]any{
+		"workspace_id":  db.ResearchWorkspaceID,
+		"agent_command": "sleep 30",
+	})
+	sleepResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sleepBody))
+	if err != nil || sleepResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST sleep session: status=%v err=%v", sleepResp.StatusCode, err)
+	}
+	var runningSess db.Session
+	_ = json.NewDecoder(sleepResp.Body).Decode(&runningSess)
+	sleepResp.Body.Close()
+
+	stopResp, err := http.Post(srv.URL+"/api/sessions/"+runningSess.ID+"/stop", "application/json", nil)
+	if err != nil || stopResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST stop session: status=%v err=%v", stopResp.StatusCode, err)
+	}
+	var stopped db.Session
+	_ = json.NewDecoder(stopResp.Body).Decode(&stopped)
+	stopResp.Body.Close()
+	if stopped.Status != "idle" || stopped.IsWorking {
+		t.Fatalf("expected idle & not working after stop, got status=%q is_working=%v", stopped.Status, stopped.IsWorking)
+	}
+}

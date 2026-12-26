@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from './api';
+import { ContextMenu } from './components/ContextMenu';
 import { OpenInIDEMenu } from './components/OpenInIDEMenu';
 import { SplashScreen } from './components/SplashScreen';
 import { Badge } from './components/ui/badge';
@@ -233,6 +234,7 @@ export function App() {
   const [acpStatus, setAcpStatus] = useState<ACPStatus | null>(null);
   const [acpModels, setAcpModels] = useState<ACPOption[]>([]);
   const [codexModels, setCodexModels] = useState<ACPOption[]>([]);
+  const [providerModels, setProviderModels] = useState<Record<string, ACPOption[]>>({});
   const [acpModes, setAcpModes] = useState<ACPOption[]>([]);
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
@@ -309,6 +311,7 @@ export function App() {
       setAcpModels(m.models ?? []);
       setAcpModes(m.modes ?? []);
       setCodexModels(m.codex_models ?? []);
+      setProviderModels(m.provider_models ?? {});
     } catch {
       // ignore if backend unavailable
     }
@@ -579,6 +582,40 @@ export function App() {
     await executeDeleteSession(id);
   }
 
+  async function handleRenameSession(id: string, title: string) {
+    try {
+      const updated = await api.updateSessionTitle(id, title);
+      setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, ...updated } : s)));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to rename thread');
+      throw err;
+    }
+  }
+
+  async function handleRegenerateTitle(id: string) {
+    try {
+      const updated = await api.regenerateSessionTitle(id);
+      setSessions((prev) => prev.map((s) => (s.id === id ? { ...s, ...updated } : s)));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to regenerate title');
+    }
+  }
+
+  async function handleStopSession(id: string) {
+    try {
+      const updated = await api.stopSession(id);
+      setWorkingSessionIds((prev) => ({ ...prev, [id]: false }));
+      setSessions((prev) =>
+        prev.map((s) => (s.id === id ? { ...s, ...updated, is_working: false } : s)),
+      );
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to stop agent');
+    }
+  }
+
   async function loadTerminalOptions() {
     const [shellsRes, idesRes] = await Promise.allSettled([api.listShells(), api.listIDEs()]);
     if (shellsRes.status === 'fulfilled') {
@@ -811,6 +848,9 @@ export function App() {
             setActiveTab('main');
           }}
           onSpawnSubagent={(parent) => setSubagentParent(parent)}
+          onRenameSession={handleRenameSession}
+          onRegenerateTitle={handleRegenerateTitle}
+          onStopSession={handleStopSession}
           onDeleteSession={handleDeleteSession}
           onOpenAddRepo={handleOpenAddRepo}
           onOpenAccount={() => setShowAccountModal(true)}
@@ -1085,24 +1125,35 @@ export function App() {
                   session={selectedSession}
                   acpModels={acpModels}
                   codexModels={codexModels}
+                  providerModels={providerModels}
+                  providers={providers}
                   skills={skills}
                   jumpToTurn={jumpToTurn}
                   onOpenSkills={() => {
                     setShowSkillsModal(true);
                     void loadSkills();
                   }}
+                  onOpenProviderSetup={() => setShowAccountModal(true)}
                   workspacePath={selectedWorkspace?.repo_path}
                   subRepos={selectedWorkspace?.sub_repos}
                   defaultPermissionMode={prefs.defaultPermissionMode}
+                  voiceEnabled={prefs.voiceEnabled}
+                  voiceLanguage={prefs.voiceLanguage}
+                  voiceOutputEnabled={prefs.voiceOutputEnabled}
+                  voiceOutputAutoRead={prefs.voiceOutputAutoRead}
+                  voiceOutputRate={prefs.voiceOutputRate}
                   onModelChange={(modelId) => {
-                    if (
-                      acpModels.some((m) => m.id === modelId) ||
-                      codexModels.some((m) => m.id === modelId)
-                    ) {
+                    if (modelId) {
                       updatePrefs({ defaultModelId: modelId });
                     }
                   }}
                   onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
+                  onSessionUpdated={(updated) => {
+                    setSessions((prev) =>
+                      prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)),
+                    );
+                  }}
+                  onRefreshModels={() => void loadACPStatus()}
                   onSpawnProposedSubagents={async (requests) => {
                     for (let i = 0; i < requests.length; i++) {
                       await handleSpawnSubagent(selectedSession.id, requests[i], i === 0 && requests.length === 1);
@@ -1199,6 +1250,7 @@ export function App() {
                 selectedSubpath={selectedSubpath}
                 acpModels={acpModels}
                 codexModels={codexModels}
+                providerModels={providerModels}
                 acpModes={acpModes}
                 providers={providers}
                 skills={skills}
@@ -1206,10 +1258,13 @@ export function App() {
                   setShowSkillsModal(true);
                   void loadSkills();
                 }}
+                onOpenProviderSetup={() => setShowAccountModal(true)}
                 defaultModelId={prefs.defaultModelId}
                 onModelChange={(modelId) => updatePrefs({ defaultModelId: modelId })}
                 defaultBaseBranch={prefs.defaultBaseBranch}
                 defaultPermissionMode={prefs.defaultPermissionMode}
+                voiceEnabled={prefs.voiceEnabled}
+                voiceLanguage={prefs.voiceLanguage}
                 onPermissionModeChange={(mode) => updatePrefs({ defaultPermissionMode: mode })}
                 onSelectWorkspace={setSelectedWorkspaceId}
                 onSelectSubpath={setSelectedSubpath}
@@ -1432,6 +1487,7 @@ export function App() {
           acpStatus={acpStatus}
           acpModels={acpModels}
           codexModels={codexModels}
+          providerModels={providerModels}
           skills={skills}
           skillsDir={skillsDir}
           prefs={prefs}
@@ -1469,10 +1525,15 @@ export function App() {
           subRepos={workspaces.find((w) => w.id === subagentParent.workspace_id)?.sub_repos}
           acpModels={acpModels}
           codexModels={codexModels}
+          providerModels={providerModels}
           acpModes={acpModes}
           providers={providers}
           defaultModelId={prefs.defaultModelId}
           defaultPermissionMode={prefs.defaultPermissionMode}
+          onOpenProviderSetup={() => {
+            setSubagentParent(null);
+            setShowAccountModal(true);
+          }}
           onClose={() => setSubagentParent(null)}
           onSpawn={handleSpawnSubagent}
         />
@@ -1651,6 +1712,7 @@ export function App() {
           </button>
         </div>
       )}
+      <ContextMenu />
       <SplashScreen ready={bootReady} />
     </div>
   );

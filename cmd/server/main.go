@@ -30,13 +30,35 @@ const (
 )
 
 func main() {
-	addr := flag.String("addr", ":27480", "HTTP listen address")
+	addr := flag.String("addr", "127.0.0.1:27480", "HTTP listen address (keep on loopback: the API has no auth)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window (auto-exits when closed)")
 	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode (implies -open)")
 	keepAlive := flag.Bool("keep-alive", false, "Keep server running in background after GUI windows close")
 	autoExit := flag.Bool("auto-exit", false, "Automatically exit when all connected browser windows close")
+	installAuto := flag.Bool("install-autostart", false, "Linux: install a systemd user service that starts LiteCode on login/boot, then exit")
+	uninstallAuto := flag.Bool("uninstall-autostart", false, "Linux: remove the systemd user service, then exit")
 	flag.Parse()
+
+	if *installAuto || *uninstallAuto {
+		var err error
+		if *uninstallAuto {
+			err = uninstallAutostart()
+		} else {
+			// Forward only the server flags that make sense for a headless service.
+			var args []string
+			flag.Visit(func(f *flag.Flag) {
+				if f.Name == "addr" || f.Name == "db" {
+					args = append(args, "-"+f.Name+"="+f.Value.String())
+				}
+			})
+			err = installAutostart(args)
+		}
+		if err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	guiMode := *openApp || *fullscreen
 	shouldAutoExit := (guiMode || *autoExit) && !*keepAlive

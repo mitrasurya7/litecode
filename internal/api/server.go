@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -64,18 +65,27 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.RealIP)
 	r.Use(middleware.Recoverer)
+	r.Use(localOnly)
 	r.Use(localCORS)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/settings", s.handleGetSettings)
+		r.Put("/settings", s.handlePutSettings)
+		r.Get("/voice/status", s.handleVoiceStatus)
+		r.Post("/voice/download-model", s.handleVoiceDownloadModel)
+		r.Post("/voice/transcribe", s.handleVoiceTranscribe)
+		r.Get("/voice/tts/status", s.handleTTSStatus)
+		r.Post("/voice/tts/download-model", s.handleTTSDownloadModel)
+		r.Post("/voice/tts/speak", s.handleTTSSpeak)
 		r.Get("/gh/status", s.handleGHStatus)
 		r.Get("/lifecycle", s.handleLifecycle)
 		r.Post("/dialog/folder", s.handlePickFolder)
 		r.Post("/attachments", s.handleUploadAttachment)
 		r.Get("/attachments/{name}", s.handleGetAttachment)
 		r.Post("/clipboard/image", s.handleClipboardImage)
+		r.Get("/clipboard/text", s.handleClipboardText)
 		r.Get("/ides", s.handleListIDEs)
 		r.Get("/shells", s.handleListShells)
 		r.Post("/open", s.handleOpenInIDE)
@@ -123,6 +133,10 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/sessions/{id}/events", s.handleSessionEvents)
 		r.Get("/sessions/{id}/stream", s.handleSessionStream)
 		r.Post("/sessions/{id}/resume", s.handleResumeSession)
+		r.Post("/sessions/{id}/stop", s.handleStopSession)
+		r.Patch("/sessions/{id}/model", s.handleUpdateSessionModel)
+		r.Patch("/sessions/{id}/title", s.handleUpdateSessionTitle)
+		r.Post("/sessions/{id}/generate-title", s.handleRegenerateSessionTitle)
 		r.Get("/sessions/{id}/diff", s.handleSessionDiff)
 		r.Post("/sessions/{id}/pr", s.handleSessionCreatePR)
 		r.Post("/sessions/{id}/pr/generate-title", s.handleSessionGeneratePRTitle)
@@ -171,6 +185,60 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"status":  "ok",
 		"service": "litecode",
 	})
+}
+
+func isValidSettingKey(k string) bool {
+	if len(k) == 0 || len(k) > 64 {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	raw, err := s.store.ListAppSettings(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make(map[string]json.RawMessage, len(raw))
+	for k, v := range raw {
+		if json.Valid([]byte(v)) {
+			out[k] = json.RawMessage(v)
+		} else if encoded, err := json.Marshal(v); err == nil {
+			out[k] = json.RawMessage(encoded)
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	var patch map[string]json.RawMessage
+	if err := decodeJSON(w, r, &patch); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	for k, v := range patch {
+		if !isValidSettingKey(k) {
+			writeError(w, http.StatusBadRequest, "invalid setting key")
+			return
+		}
+		trimmed := strings.TrimSpace(string(v))
+		if trimmed == "" || !json.Valid([]byte(trimmed)) {
+			writeError(w, http.StatusBadRequest, "invalid setting value for "+k)
+			return
+		}
+		if err := s.store.SetAppSetting(r.Context(), k, trimmed); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	s.handleGetSettings(w, r)
 }
 
 func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
@@ -305,23 +373,26 @@ func readCodexModelsCache(path string) []pty.ACPOption {
 
 func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
 	codexModels := s.codexModelsPayload()
+	providerModels := s.acpMgr.CachedProviderModels()
 	models, modes := s.acpMgr.CachedMeta()
 	if len(models) > 0 {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"models":       models,
-			"modes":        modes,
-			"codex_models": codexModels,
-			"source":       "acp_live",
+			"models":          models,
+			"modes":           modes,
+			"codex_models":    codexModels,
+			"provider_models": providerModels,
+			"source":          "acp_live",
 		})
 		return
 	}
 
 	if _, err := exec.LookPath("agy"); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"models":       []pty.ACPOption{},
-			"modes":        []pty.ACPOption{},
-			"codex_models": codexModels,
-			"source":       "none",
+			"models":          []pty.ACPOption{},
+			"modes":           []pty.ACPOption{},
+			"codex_models":    codexModels,
+			"provider_models": providerModels,
+			"source":          "none",
 		})
 		return
 	}
@@ -338,20 +409,22 @@ func (s *Server) handleACPModels(w http.ResponseWriter, r *http.Request) {
 		parsed := parseAgyModelsOutput(string(out))
 		if len(parsed) > 0 {
 			writeJSON(w, http.StatusOK, map[string]any{
-				"models":       parsed,
-				"modes":        modes,
-				"codex_models": codexModels,
-				"source":       "agy_models",
+				"models":          parsed,
+				"modes":           modes,
+				"codex_models":    codexModels,
+				"provider_models": providerModels,
+				"source":          "agy_models",
 			})
 			return
 		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"models":       []pty.ACPOption{},
-		"modes":        modes,
-		"codex_models": codexModels,
-		"source":       "none",
+		"models":          []pty.ACPOption{},
+		"modes":           modes,
+		"codex_models":    codexModels,
+		"provider_models": providerModels,
+		"source":          "none",
 	})
 }
 
@@ -903,6 +976,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		BranchName:      branchName,
 		WorktreePath:    worktreePath,
 		AgentCommand:    req.AgentCommand,
+		ModelID:         strings.TrimSpace(req.ModelID),
 		Status:          "running",
 	})
 	if err != nil {
@@ -973,6 +1047,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) sessionOnExit(id string) pty.ExitHandler {
 	return func(exitCode int, err error) {
+		if _, activeErr := s.acpMgr.Get(id); activeErr == nil {
+			return
+		}
 		status := "completed"
 		if errors.Is(err, pty.ErrIdleClosed) {
 			status = "idle"
@@ -987,9 +1064,52 @@ func (s *Server) sessionOnExit(id string) pty.ExitHandler {
 
 type resumeSessionRequest struct {
 	Prompt         string `json:"prompt,omitempty"`
+	AgentCommand   string `json:"agent_command,omitempty"`
 	ModelID        string `json:"model_id,omitempty"`
 	ModeID         string `json:"mode_id,omitempty"`
 	PermissionMode string `json:"permission_mode,omitempty"`
+	FromMark       string `json:"from_mark,omitempty"`
+	FromLabel      string `json:"from_label,omitempty"`
+	ToMark         string `json:"to_mark,omitempty"`
+	ToLabel        string `json:"to_label,omitempty"`
+}
+
+func sameAgentProvider(cmdA, cmdB string) bool {
+	fa := strings.Fields(strings.TrimSpace(cmdA))
+	fb := strings.Fields(strings.TrimSpace(cmdB))
+	if len(fa) == 0 || len(fb) == 0 {
+		return false
+	}
+	return filepath.Base(fa[0]) == filepath.Base(fb[0])
+}
+
+func hasConversationTurns(rawEvents []string) bool {
+	for _, raw := range rawEvents {
+		var ev pty.ACPEvent
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			continue
+		}
+		if (ev.Type == "user" || ev.Type == "assistant_chunk") && strings.TrimSpace(ev.Text) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func lastPersistedHandoff(rawEvents []string) *pty.ACPEvent {
+	for i := len(rawEvents) - 1; i >= 0; i-- {
+		var ev pty.ACPEvent
+		if json.Unmarshal([]byte(rawEvents[i]), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "handoff":
+			return &ev
+		case "user", "assistant_chunk", "tool_call":
+			return nil
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
@@ -1003,10 +1123,6 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !pty.IsACPCommand(sess.AgentCommand) {
-		writeError(w, http.StatusBadRequest, "only ACP sessions can be resumed")
-		return
-	}
 
 	var req resumeSessionRequest
 	if r.Body != nil && r.ContentLength != 0 {
@@ -1016,18 +1132,51 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if proc, err := s.acpMgr.Get(id); err == nil {
-		if p := strings.TrimSpace(req.Prompt); p != "" {
-			skillPrefix, skillFPs := s.buildSkillContextPrefix(r.Context(), sess.WorktreePath, p, proc, true)
-			if err := proc.PromptWithContext(p, skillPrefix); err != nil {
-				writeError(w, http.StatusConflict, err.Error())
+	nextCmd := strings.TrimSpace(req.AgentCommand)
+	if nextCmd != "" {
+		if !pty.IsACPCommand(nextCmd) {
+			writeError(w, http.StatusBadRequest, "only ACP commands are supported")
+			return
+		}
+		if p, ok := findProviderByCommand(nextCmd); ok {
+			if _, lookErr := pty.LookupCLI(p.cmd); lookErr != nil {
+				writeError(w, http.StatusBadRequest, p.cmd+" CLI was not found on PATH")
 				return
 			}
-			proc.MarkSkillsInjected(skillFPs)
 		}
-		s.resolveSessionBranch(r.Context(), &sess)
-		writeJSON(w, http.StatusOK, sess)
+	} else if !pty.IsACPCommand(sess.AgentCommand) {
+		writeError(w, http.StatusBadRequest, "only ACP sessions can be resumed")
 		return
+	}
+
+	providerChanged := nextCmd != "" && !sameAgentProvider(sess.AgentCommand, nextCmd)
+	cmdChanged := nextCmd != "" && nextCmd != strings.TrimSpace(sess.AgentCommand)
+	nextModel := strings.TrimSpace(req.ModelID)
+
+	if !cmdChanged {
+		if proc, err := s.acpMgr.Get(id); err == nil {
+			if nextModel != "" {
+				if err := proc.SetModel(nextModel); err == nil {
+					_ = s.store.UpdateSessionModel(r.Context(), id, nextModel)
+					sess.ModelID = nextModel
+				}
+			}
+			if p := strings.TrimSpace(req.Prompt); p != "" {
+				skillPrefix, skillFPs := s.buildSkillContextPrefix(r.Context(), sess.WorktreePath, p, proc, true)
+				if err := proc.PromptWithContext(p, skillPrefix); err != nil {
+					writeError(w, http.StatusConflict, err.Error())
+					return
+				}
+				proc.MarkSkillsInjected(skillFPs)
+			}
+			s.resolveSessionBranch(r.Context(), &sess)
+			writeJSON(w, http.StatusOK, sess)
+			return
+		}
+	}
+
+	if !cmdChanged && nextModel == "" {
+		nextModel = sess.ModelID
 	}
 
 	if sess.WorkspaceID == db.ResearchWorkspaceID {
@@ -1038,10 +1187,50 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var ctxPrefix string
-	if rawEvents, err := s.store.ListSessionEvents(r.Context(), id); err == nil && len(rawEvents) > 0 {
-		ctxPrefix = buildResumeContext(rawEvents, 4000)
+	if cmdChanged {
+		_ = s.ptyMgr.Stop(id)
+		_ = s.acpMgr.StopSilent(id)
+		sess.AgentCommand = nextCmd
 	}
+
+	rawEvents, _ := s.store.ListSessionEvents(r.Context(), id)
+	if providerChanged && hasConversationTurns(rawEvents) && (req.FromLabel != "" || req.ToLabel != "") {
+		fromMark := strings.TrimSpace(req.FromMark)
+		fromLabel := strings.TrimSpace(req.FromLabel)
+		toMark := strings.TrimSpace(req.ToMark)
+		toLabel := strings.TrimSpace(req.ToLabel)
+		if prev := lastPersistedHandoff(rawEvents); prev != nil && prev.FromLabel != "" {
+			fromMark = prev.FromMark
+			fromLabel = prev.FromLabel
+		}
+		if fromLabel != toLabel || fromMark != toMark {
+			ev := pty.ACPEvent{
+				Type:         "handoff",
+				FromMark:     fromMark,
+				FromLabel:    fromLabel,
+				ToMark:       toMark,
+				ToLabel:      toLabel,
+				CurrentModel: strings.TrimSpace(req.ModelID),
+			}
+			if raw, mErr := json.Marshal(ev); mErr == nil {
+				_ = s.store.AppendSessionEvent(r.Context(), id, string(raw))
+			}
+		}
+	}
+
+	var wsPrefix string
+	if sess.WorkspaceID == db.ResearchWorkspaceID {
+		wsPrefix = "Session context: This is a standalone Research & Reasoning discussion thread (not bound to a project repository). Focus on reasoning, technical analysis, brainstorming, and answering clearly without assuming a local codebase unless the user shares one."
+	} else if ws, wsErr := s.store.GetWorkspace(r.Context(), sess.WorkspaceID); wsErr == nil {
+		wsPrefix = buildWorkspaceContextPrefix(r.Context(), ws, sess.RepoSubpath, sess.WorktreePath)
+	}
+
+	var ctxPrefix string
+	if len(rawEvents) > 0 {
+		ctxPrefix = buildResumeContext(rawEvents, 12000)
+	}
+	ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
+
 	var skillFPs map[string]string
 	if strings.TrimSpace(req.Prompt) != "" {
 		var skillPrefix string
@@ -1049,15 +1238,30 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		ctxPrefix = combineContextPrefixes(skillPrefix, ctxPrefix)
 	}
 
-	if err := s.store.UpdateSessionStatus(r.Context(), id, "running"); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if cmdChanged {
+		if err := s.store.UpdateSessionAgent(r.Context(), id, sess.AgentCommand, nextModel, "running"); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		sess.ModelID = nextModel
+	} else {
+		if nextModel != sess.ModelID {
+			if err := s.store.UpdateSessionModel(r.Context(), id, nextModel); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			sess.ModelID = nextModel
+		}
+		if err := s.store.UpdateSessionStatus(r.Context(), id, "running"); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	sess.Status = "running"
 
 	opts := pty.ACPStartOptions{
 		InitialPrompt:            req.Prompt,
-		InitialModel:             req.ModelID,
+		InitialModel:             nextModel,
 		InitialMode:              req.ModeID,
 		PermissionMode:           req.PermissionMode,
 		ContextPrefix:            ctxPrefix,
@@ -1069,6 +1273,189 @@ func (s *Server) handleResumeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.resolveSessionBranch(r.Context(), &sess)
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleUpdateSessionModel(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		ModelID string `json:"model_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	modelID := strings.TrimSpace(req.ModelID)
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if proc, err := s.acpMgr.Get(id); err == nil && modelID != "" {
+		if setErr := proc.SetModel(modelID); setErr != nil {
+			writeError(w, http.StatusInternalServerError, "set model: "+setErr.Error())
+			return
+		}
+	}
+	if err := s.store.UpdateSessionModel(r.Context(), id, modelID); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess.ModelID = modelID
+	s.resolveSessionBranch(r.Context(), &sess)
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleUpdateSessionTitle(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if runes := []rune(title); len(runes) > 120 {
+		title = strings.TrimSpace(string(runes[:120]))
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpdateSessionTitle(r.Context(), id, title); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess.Title = title
+	s.resolveSessionBranch(r.Context(), &sess)
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleRegenerateSessionTitle(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	var events []pty.ACPEvent
+	if proc, err := s.acpMgr.Get(sess.ID); err == nil {
+		events = proc.SnapshotEvents()
+	}
+	if len(events) == 0 {
+		if rawList, err := s.store.ListSessionEvents(r.Context(), sess.ID); err == nil {
+			events = make([]pty.ACPEvent, 0, len(rawList))
+			for _, raw := range rawList {
+				var ev pty.ACPEvent
+				if json.Unmarshal([]byte(raw), &ev) == nil {
+					events = append(events, ev)
+				}
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	convo := summarizeEventsForBtw(events, 4000)
+	var gitContext string
+	if convo == "" && sess.WorktreePath != "" && sess.WorkspaceID != db.ResearchWorkspaceID {
+		statusOut, _ := runGitIn(ctx, sess.WorktreePath, "status", "--short")
+		logOut, _ := runGitIn(ctx, sess.WorktreePath, "log", "-n", "5", "--oneline")
+		gitContext = strings.TrimSpace(string(statusOut) + "\n" + string(logOut))
+	}
+
+	if convo == "" && gitContext == "" && strings.TrimSpace(sess.Title) == "" {
+		writeError(w, http.StatusBadRequest, "no conversation or changes found to summarize")
+		return
+	}
+
+	var b strings.Builder
+	b.WriteString("Generate a single short, clear title summarizing this coding/chat session.\n")
+	b.WriteString("Rules:\n")
+	b.WriteString("- Output ONLY the single-line title text (3 to 7 words, maximum 60 characters).\n")
+	b.WriteString("- Match the user's primary language in the conversation.\n")
+	b.WriteString("- No quotes, no backticks, no markdown, no prefixes, no trailing period.\n")
+	b.WriteString("- Do NOT run shell commands, invoke tools, or modify files.\n\n")
+	if sess.Title != "" {
+		b.WriteString("Current title: " + sess.Title + "\n")
+	}
+	if convo != "" {
+		b.WriteString("\nConversation:\n" + convo + "\n")
+	} else if gitContext != "" {
+		b.WriteString("\nRepository activity:\n" + gitContext + "\n")
+	}
+
+	cmd := sess.AgentCommand
+	if !pty.IsACPCommand(cmd) {
+		cmd = "agy acp --stdio --sandbox"
+	}
+
+	raw, err := s.acpMgr.GenerateTextStream(ctx, sess.WorktreePath, cmd, sess.ModelID, b.String(), nil)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "failed to generate title: "+err.Error())
+		return
+	}
+
+	title := cleanGeneratedTitle(raw, 72)
+	if title == "" {
+		writeError(w, http.StatusBadGateway, "AI returned an empty title")
+		return
+	}
+
+	if err := s.store.UpdateSessionTitle(r.Context(), id, title); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess.Title = title
+	s.resolveSessionBranch(r.Context(), &sess)
+	writeJSON(w, http.StatusOK, sess)
+}
+
+func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if proc, err := s.acpMgr.Get(id); err == nil {
+		_ = proc.Cancel()
+		_ = s.acpMgr.StopSilent(id)
+	}
+	_ = s.ptyMgr.Stop(id)
+
+	if err := s.store.UpdateSessionStatus(r.Context(), id, "idle"); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess.Status = "idle"
+	sess.IsWorking = false
 	s.resolveSessionBranch(r.Context(), &sess)
 	writeJSON(w, http.StatusOK, sess)
 }
@@ -1364,9 +1751,14 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 		case "permission_response":
 			_ = proc.RespondPermission(ctrl.RawID, ctrl.OptionID)
 		case "set_model":
-			if err := proc.SetModel(ctrl.ModelID); err != nil {
+			modelID := strings.TrimSpace(ctrl.ModelID)
+			if err := proc.SetModel(modelID); err != nil {
 				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: "set model: " + err.Error()})
+			} else if modelID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = s.store.UpdateSessionModel(ctx, sessionID, modelID)
+				cancel()
 			}
 		case "set_mode":
 			if err := proc.SetMode(ctrl.ModeID); err != nil {
@@ -1619,8 +2011,28 @@ func allowLocalOrigin(r *http.Request) bool {
 	if err != nil {
 		return false
 	}
-	host := u.Hostname()
+	return isLoopbackHost(u.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+}
+
+// localOnly rejects DNS-rebinding requests (non-loopback Host) and cross-site
+// state-changing requests (non-loopback Origin). CORS headers alone don't stop
+// "simple" cross-origin POSTs from executing.
+func localOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if !isLoopbackHost(strings.Trim(host, "[]")) || !allowLocalOrigin(r) {
+			writeError(w, http.StatusForbidden, "forbidden: non-local request")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func localCORS(next http.Handler) http.Handler {

@@ -1,19 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Archive,
+  ArchiveRestore,
   Brain,
   ChevronRight,
+  Copy,
   Folder,
   FolderOpen,
   FolderPlus,
   GitFork,
   Loader2,
   PanelLeftClose,
+  Pencil,
   Pin,
+  PinOff,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
   Sparkles,
+  Square,
   SquarePen,
   Trash2,
   UserRound,
@@ -21,7 +27,8 @@ import {
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
 import { AntigravityMark, ProviderMark } from '../components/ModelPickerPopover';
 import { Button } from '../components/ui/button';
-import { Kbd } from '../components/ui/input';
+import { Dialog } from '../components/ui/dialog';
+import { Input, Kbd } from '../components/ui/input';
 import { cn, relativeTime } from '../lib/utils';
 import {
   RESEARCH_WORKSPACE_ID,
@@ -45,6 +52,9 @@ interface ThreadSidebarProps {
   onSelectSession: (session: Session) => void;
   onNewThread: (workspaceId?: string, repoSubpath?: string) => void;
   onSpawnSubagent: (parentSession: Session) => void;
+  onRenameSession: (id: string, title: string) => Promise<void>;
+  onRegenerateTitle: (id: string) => Promise<void>;
+  onStopSession: (id: string) => Promise<void>;
   onDeleteSession: (id: string) => Promise<void>;
   onOpenAddRepo: () => void;
   onOpenAccount: () => void;
@@ -84,6 +94,9 @@ export function ThreadSidebar({
   onSelectSession,
   onNewThread,
   onSpawnSubagent,
+  onRenameSession,
+  onRegenerateTitle,
+  onStopSession,
   onDeleteSession,
   onOpenAddRepo,
   onOpenAccount,
@@ -96,6 +109,14 @@ export function ThreadSidebar({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [showArchived, setShowArchived] = useState(false);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ sessionId: string; x: number; y: number } | null>(null);
+  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const [regeneratingIds, setRegeneratingIds] = useState<Set<string>>(new Set());
+  const [stoppingIds, setStoppingIds] = useState<Set<string>>(new Set());
+  const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [renaming, setRenaming] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -107,6 +128,101 @@ export function ThreadSidebar({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, []);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onPointerDown = (e: globalThis.MouseEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      setContextMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setContextMenu(null);
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [contextMenu]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const margin = 8;
+    const left = Math.max(margin, Math.min(contextMenu.x, window.innerWidth - rect.width - margin));
+    const top = Math.max(margin, Math.min(contextMenu.y, window.innerHeight - rect.height - margin));
+    setMenuPos({ left, top });
+  }, [contextMenu]);
+
+  function openContextMenu(session: Session, e: MouseEvent) {
+    e.preventDefault();
+    setMenuPos({ left: e.clientX, top: e.clientY });
+    setContextMenu({ sessionId: session.id, x: e.clientX, y: e.clientY });
+  }
+
+  function handleTriggerRegenerate(id: string) {
+    if (regeneratingIds.has(id)) return;
+    setRegeneratingIds((prev) => new Set(prev).add(id));
+    void onRegenerateTitle(id).finally(() => {
+      setRegeneratingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    });
+  }
+
+  function handleTriggerStop(id: string) {
+    if (stoppingIds.has(id)) return;
+    setStoppingIds((prev) => new Set(prev).add(id));
+    void onStopSession(id).finally(() => {
+      setStoppingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    });
+  }
+
+  function openRenameDialog(session: Session) {
+    setRenameTarget({ id: session.id, title: session.title || session.branch_name });
+    setRenameValue(session.title || session.branch_name);
+  }
+
+  async function submitRename() {
+    if (!renameTarget || renaming) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed) return;
+    setRenaming(true);
+    try {
+      await onRenameSession(renameTarget.id, trimmed);
+      setRenameTarget(null);
+    } finally {
+      setRenaming(false);
+    }
+  }
+
+  const menuSession = contextMenu ? (sessions.find((s) => s.id === contextMenu.sessionId) ?? null) : null;
+  const menuWorking = menuSession
+    ? workingSessionIds[menuSession.id] !== undefined
+      ? workingSessionIds[menuSession.id]
+      : menuSession.is_working !== undefined
+        ? menuSession.is_working
+        : menuSession.status === 'running'
+    : false;
+  const canStopMenuSession = Boolean(
+    menuSession && (menuWorking || menuSession.status === 'running') && !stoppingIds.has(menuSession.id),
+  );
 
   const pinnedSet = useMemo(() => new Set(pinnedIds), [pinnedIds]);
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds]);
@@ -251,6 +367,9 @@ export function ThreadSidebar({
                   session={s}
                   workspaceName={workspaceNames.get(s.workspace_id)}
                   working={workingSessionIds[s.id]}
+                  regenerating={regeneratingIds.has(s.id)}
+                  stopping={stoppingIds.has(s.id)}
+                  contextOpen={contextMenu?.sessionId === s.id}
                   active={s.id === selectedSessionId}
                   pinned
                   archived={false}
@@ -259,6 +378,7 @@ export function ThreadSidebar({
                   onSelect={() => onSelectSession(s)}
                   onSpawnSubagent={() => onSpawnSubagent(s)}
                   onDelete={() => void onDeleteSession(s.id)}
+                  onContextMenu={(e) => openContextMenu(s, e)}
                 />
               ))}
             </ul>
@@ -322,6 +442,9 @@ export function ThreadSidebar({
                           workspaceName="Research"
                           childrenByParent={childrenByParent}
                           workingSessionIds={workingSessionIds}
+                          regeneratingIds={regeneratingIds}
+                          stoppingIds={stoppingIds}
+                          contextMenuSessionId={contextMenu?.sessionId ?? null}
                           selectedSessionId={selectedSessionId}
                           pinnedSet={pinnedSet}
                           onTogglePin={onTogglePin}
@@ -329,6 +452,7 @@ export function ThreadSidebar({
                           onSelectSession={onSelectSession}
                           onSpawnSubagent={onSpawnSubagent}
                           onDeleteSession={onDeleteSession}
+                          onContextMenu={openContextMenu}
                           depth={0}
                         />
                       ))}
@@ -411,6 +535,9 @@ export function ThreadSidebar({
                                 workspaceName={g.name}
                                 childrenByParent={childrenByParent}
                                 workingSessionIds={workingSessionIds}
+                                regeneratingIds={regeneratingIds}
+                                stoppingIds={stoppingIds}
+                                contextMenuSessionId={contextMenu?.sessionId ?? null}
                                 selectedSessionId={selectedSessionId}
                                 pinnedSet={pinnedSet}
                                 onTogglePin={onTogglePin}
@@ -418,6 +545,7 @@ export function ThreadSidebar({
                                 onSelectSession={onSelectSession}
                                 onSpawnSubagent={onSpawnSubagent}
                                 onDeleteSession={onDeleteSession}
+                                onContextMenu={openContextMenu}
                                 depth={0}
                               />
                             ))}
@@ -468,6 +596,9 @@ export function ThreadSidebar({
                                         workspaceName={`${g.name}/${sub}`}
                                         childrenByParent={childrenByParent}
                                         workingSessionIds={workingSessionIds}
+                                        regeneratingIds={regeneratingIds}
+                                        stoppingIds={stoppingIds}
+                                        contextMenuSessionId={contextMenu?.sessionId ?? null}
                                         selectedSessionId={selectedSessionId}
                                         pinnedSet={pinnedSet}
                                         onTogglePin={onTogglePin}
@@ -475,6 +606,7 @@ export function ThreadSidebar({
                                         onSelectSession={onSelectSession}
                                         onSpawnSubagent={onSpawnSubagent}
                                         onDeleteSession={onDeleteSession}
+                                        onContextMenu={openContextMenu}
                                         depth={0}
                                       />
                                     ))}
@@ -496,6 +628,9 @@ export function ThreadSidebar({
                               workspaceName={g.name}
                               childrenByParent={childrenByParent}
                               workingSessionIds={workingSessionIds}
+                              regeneratingIds={regeneratingIds}
+                              stoppingIds={stoppingIds}
+                              contextMenuSessionId={contextMenu?.sessionId ?? null}
                               selectedSessionId={selectedSessionId}
                               pinnedSet={pinnedSet}
                               onTogglePin={onTogglePin}
@@ -503,6 +638,7 @@ export function ThreadSidebar({
                               onSelectSession={onSelectSession}
                               onSpawnSubagent={onSpawnSubagent}
                               onDeleteSession={onDeleteSession}
+                              onContextMenu={openContextMenu}
                               depth={0}
                             />
                           ))}
@@ -536,6 +672,9 @@ export function ThreadSidebar({
                     session={s}
                     workspaceName={workspaceNames.get(s.workspace_id)}
                     working={workingSessionIds[s.id]}
+                    regenerating={regeneratingIds.has(s.id)}
+                    stopping={stoppingIds.has(s.id)}
+                    contextOpen={contextMenu?.sessionId === s.id}
                     active={s.id === selectedSessionId}
                     pinned={pinnedSet.has(s.id)}
                     archived
@@ -544,6 +683,7 @@ export function ThreadSidebar({
                     onSelect={() => onSelectSession(s)}
                     onSpawnSubagent={() => onSpawnSubagent(s)}
                     onDelete={() => void onDeleteSession(s.id)}
+                    onContextMenu={(e) => openContextMenu(s, e)}
                   />
                 ))}
               </ul>
@@ -590,7 +730,188 @@ export function ThreadSidebar({
           </Button>
         </div>
       </div>
+
+      {menuSession && menuPos && (
+        <div
+          ref={menuRef}
+          role="menu"
+          aria-label="Thread actions"
+          style={{ left: menuPos.left, top: menuPos.top }}
+          onMouseDown={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          className="fixed z-[100] min-w-[200px] select-none rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-xl"
+        >
+          <ThreadMenuItem
+            icon={
+              pinnedSet.has(menuSession.id) ? (
+                <PinOff className="size-3.5 shrink-0 text-muted-foreground" />
+              ) : (
+                <Pin className="size-3.5 shrink-0 text-muted-foreground" />
+              )
+            }
+            label={pinnedSet.has(menuSession.id) ? 'Unpin' : 'Pin'}
+            onClick={() => {
+              setContextMenu(null);
+              onTogglePin(menuSession.id);
+            }}
+          />
+          <ThreadMenuItem
+            icon={
+              archivedSet.has(menuSession.id) ? (
+                <ArchiveRestore className="size-3.5 shrink-0 text-muted-foreground" />
+              ) : (
+                <Archive className="size-3.5 shrink-0 text-muted-foreground" />
+              )
+            }
+            label={archivedSet.has(menuSession.id) ? 'Unarchive' : 'Archive'}
+            onClick={() => {
+              setContextMenu(null);
+              onToggleArchive(menuSession.id);
+            }}
+          />
+          <ThreadMenuItem
+            icon={<Pencil className="size-3.5 shrink-0 text-muted-foreground" />}
+            label="Rename…"
+            onClick={() => {
+              setContextMenu(null);
+              openRenameDialog(menuSession);
+            }}
+          />
+          <ThreadMenuItem
+            icon={
+              <RefreshCw
+                className={cn(
+                  'size-3.5 shrink-0 text-muted-foreground',
+                  regeneratingIds.has(menuSession.id) && 'animate-spin',
+                )}
+              />
+            }
+            label={regeneratingIds.has(menuSession.id) ? 'Regenerating title…' : 'Regenerate title'}
+            disabled={regeneratingIds.has(menuSession.id)}
+            onClick={() => {
+              setContextMenu(null);
+              handleTriggerRegenerate(menuSession.id);
+            }}
+          />
+          <ThreadMenuItem
+            icon={<GitFork className="size-3.5 shrink-0 text-muted-foreground" />}
+            label="Spawn sub-agent"
+            onClick={() => {
+              setContextMenu(null);
+              onSpawnSubagent(menuSession);
+            }}
+          />
+          <ThreadMenuItem
+            icon={<Copy className="size-3.5 shrink-0 text-muted-foreground" />}
+            label="Copy title"
+            onClick={() => {
+              const text = menuSession.title || menuSession.branch_name;
+              setContextMenu(null);
+              if (text && navigator.clipboard?.writeText) {
+                void navigator.clipboard.writeText(text).catch(() => {});
+              }
+            }}
+          />
+          <div role="separator" className="my-1 border-t border-border" />
+          <ThreadMenuItem
+            icon={<Square className="size-3.5 shrink-0 text-muted-foreground" />}
+            label={stoppingIds.has(menuSession.id) ? 'Stopping agent…' : 'Stop agent'}
+            disabled={!canStopMenuSession}
+            onClick={() => {
+              setContextMenu(null);
+              handleTriggerStop(menuSession.id);
+            }}
+          />
+          <div role="separator" className="my-1 border-t border-border" />
+          <ThreadMenuItem
+            icon={<Trash2 className="size-3.5 shrink-0" />}
+            label="Delete"
+            destructive
+            onClick={() => {
+              setContextMenu(null);
+              void onDeleteSession(menuSession.id);
+            }}
+          />
+        </div>
+      )}
+
+      {renameTarget && (
+        <Dialog
+          title="Rename thread"
+          onClose={() => !renaming && setRenameTarget(null)}
+          className="max-w-sm"
+          compact
+        >
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submitRename();
+            }}
+            className="space-y-4 px-5 pb-5 pt-2"
+          >
+            <Input
+              autoFocus
+              value={renameValue}
+              onChange={(e) => setRenameValue(e.target.value)}
+              maxLength={120}
+              placeholder="Thread title"
+              disabled={renaming}
+            />
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={renaming}
+                onClick={() => setRenameTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button type="submit" size="sm" disabled={renaming || !renameValue.trim()}>
+                {renaming ? 'Saving…' : 'Save'}
+              </Button>
+            </div>
+          </form>
+        </Dialog>
+      )}
     </aside>
+  );
+}
+
+function ThreadMenuItem({
+  icon,
+  label,
+  disabled = false,
+  destructive = false,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  disabled?: boolean;
+  destructive?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="menuitem"
+      disabled={disabled}
+      onClick={onClick}
+      className={cn(
+        'flex h-7 w-full items-center gap-2.5 rounded-md px-2 text-left text-xs transition-colors',
+        disabled
+          ? 'cursor-default opacity-40'
+          : destructive
+            ? 'cursor-pointer text-destructive hover:bg-destructive/15'
+            : 'cursor-pointer hover:bg-accent hover:text-accent-foreground',
+      )}
+    >
+      {icon}
+      <span className="flex-1 truncate">{label}</span>
+    </button>
   );
 }
 
@@ -617,6 +938,9 @@ function ThreadTree({
   workspaceName,
   childrenByParent,
   workingSessionIds,
+  regeneratingIds,
+  stoppingIds,
+  contextMenuSessionId,
   selectedSessionId,
   pinnedSet,
   onTogglePin,
@@ -624,12 +948,16 @@ function ThreadTree({
   onSelectSession,
   onSpawnSubagent,
   onDeleteSession,
+  onContextMenu,
   depth,
 }: {
   session: Session;
   workspaceName?: string;
   childrenByParent: Map<string, Session[]>;
   workingSessionIds: Record<string, boolean>;
+  regeneratingIds: Set<string>;
+  stoppingIds: Set<string>;
+  contextMenuSessionId: string | null;
   selectedSessionId: string | null;
   pinnedSet: Set<string>;
   onTogglePin: (id: string) => void;
@@ -637,6 +965,7 @@ function ThreadTree({
   onSelectSession: (s: Session) => void;
   onSpawnSubagent: (s: Session) => void;
   onDeleteSession: (id: string) => Promise<void>;
+  onContextMenu: (s: Session, e: MouseEvent) => void;
   depth: number;
 }) {
   const children = childrenByParent.get(session.id) ?? [];
@@ -648,6 +977,9 @@ function ThreadTree({
         session={session}
         workspaceName={workspaceName}
         working={workingSessionIds[session.id]}
+        regenerating={regeneratingIds.has(session.id)}
+        stopping={stoppingIds.has(session.id)}
+        contextOpen={contextMenuSessionId === session.id}
         active={session.id === selectedSessionId}
         pinned={pinnedSet.has(session.id)}
         archived={false}
@@ -660,6 +992,7 @@ function ThreadTree({
         onSelect={() => onSelectSession(session)}
         onSpawnSubagent={() => onSpawnSubagent(session)}
         onDelete={() => void onDeleteSession(session.id)}
+        onContextMenu={(e) => onContextMenu(session, e)}
         asDiv
       />
       {children.length > 0 && expanded && (
@@ -671,6 +1004,9 @@ function ThreadTree({
               workspaceName={workspaceName}
               childrenByParent={childrenByParent}
               workingSessionIds={workingSessionIds}
+              regeneratingIds={regeneratingIds}
+              stoppingIds={stoppingIds}
+              contextMenuSessionId={contextMenuSessionId}
               selectedSessionId={selectedSessionId}
               pinnedSet={pinnedSet}
               onTogglePin={onTogglePin}
@@ -678,6 +1014,7 @@ function ThreadTree({
               onSelectSession={onSelectSession}
               onSpawnSubagent={onSpawnSubagent}
               onDeleteSession={onDeleteSession}
+              onContextMenu={onContextMenu}
               depth={depth + 1}
             />
           ))}
@@ -691,6 +1028,9 @@ function ThreadRow({
   session,
   workspaceName,
   working,
+  regenerating = false,
+  stopping = false,
+  contextOpen = false,
   active,
   pinned,
   archived,
@@ -703,11 +1043,15 @@ function ThreadRow({
   onSelect,
   onSpawnSubagent,
   onDelete,
+  onContextMenu,
   asDiv = false,
 }: {
   session: Session;
   workspaceName?: string;
   working?: boolean;
+  regenerating?: boolean;
+  stopping?: boolean;
+  contextOpen?: boolean;
   active: boolean;
   pinned: boolean;
   archived: boolean;
@@ -720,6 +1064,7 @@ function ThreadRow({
   onSelect: () => void;
   onSpawnSubagent: () => void;
   onDelete: () => void;
+  onContextMenu: (e: MouseEvent) => void;
   asDiv?: boolean;
 }) {
   const needsApproval = Boolean(session.pending_approval);
@@ -729,13 +1074,17 @@ function ThreadRow({
       : session.is_working !== undefined
         ? session.is_working
         : session.status === 'running';
-  const statusLabel = needsApproval
-    ? 'Approval needed'
-    : isWorking
-      ? 'Working'
-      : session.status === 'error'
-        ? 'Error'
-        : 'Idle';
+  const statusLabel = stopping
+    ? 'Stopping…'
+    : regenerating
+      ? 'Updating title…'
+      : needsApproval
+        ? 'Approval needed'
+        : isWorking
+          ? 'Working'
+          : session.status === 'error'
+            ? 'Error'
+            : 'Idle';
   const statusDot = needsApproval
     ? 'bg-warning animate-pulse'
     : isWorking
@@ -748,8 +1097,10 @@ function ThreadRow({
 
   return (
     <Container
+      onContextMenu={onContextMenu}
       className={cn(
         'group/thread relative rounded-lg transition-colors',
+        contextOpen && 'ring-1 ring-inset ring-border',
         needsApproval
           ? active
             ? 'bg-warning/18 text-foreground ring-1 ring-inset ring-warning/50'
@@ -807,7 +1158,7 @@ function ThreadRow({
             {needsApproval ? (
               <ShieldAlert className="size-3 shrink-0" />
             ) : (
-              isWorking && <Loader2 className="size-3 shrink-0 animate-spin" />
+              (isWorking || regenerating || stopping) && <Loader2 className="size-3 shrink-0 animate-spin" />
             )}
             <span className="truncate">{statusLabel}</span>
             {subagentCount > 0 && onToggleSubagents && (

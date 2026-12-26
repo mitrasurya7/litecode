@@ -629,6 +629,54 @@ func (s *Server) handleClipboardImage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, payload)
 }
 
+const maxClipboardTextBytes = 1 << 20 // 1 MiB
+
+func readClipboardText(ctx context.Context) (string, bool) {
+	run := func(name string, args ...string) (string, bool) {
+		path, err := exec.LookPath(name)
+		if err != nil {
+			return "", false
+		}
+		cmd := exec.CommandContext(ctx, path, args...)
+		out, err := cmd.Output()
+		if err != nil || int64(len(out)) > maxClipboardTextBytes {
+			return "", false
+		}
+		return string(out), true
+	}
+
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		if text, ok := run("wl-paste", "--no-newline"); ok {
+			return text, true
+		}
+	}
+	if text, ok := run("xclip", "-selection", "clipboard", "-o"); ok {
+		return text, true
+	}
+	if text, ok := run("xsel", "-ob"); ok {
+		return text, true
+	}
+	if text, ok := run("pbpaste"); ok {
+		return text, true
+	}
+	return "", false
+}
+
+// handleClipboardText reads plain text from the OS clipboard via wl-paste,
+// xclip, xsel, or pbpaste as a fallback when navigator.clipboard.readText is
+// blocked (e.g. Linux WebKitGTK in Wails .deb builds).
+func (s *Server) handleClipboardText(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+
+	text, ok := readClipboardText(ctx)
+	if !ok {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"text": text})
+}
+
 func (s *Server) handleGetAttachment(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	if name == "" || name != filepath.Base(name) || strings.Contains(name, "..") {

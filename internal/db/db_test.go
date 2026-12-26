@@ -200,3 +200,63 @@ func TestSubagentHierarchyAndCascadeDelete(t *testing.T) {
 		t.Fatalf("expected grandchild deleted on parent cascade, got %v", err)
 	}
 }
+
+func TestSessionModelAndAppSettingsPersistence(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	ws, err := store.CreateWorkspace(ctx, Workspace{ID: "w-m", Name: "demo", RepoPath: "/tmp/demo"})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	sess, err := store.CreateSession(ctx, Session{
+		ID:           "s-m",
+		WorkspaceID:  ws.ID,
+		Title:        "Model test",
+		BranchName:   "main",
+		WorktreePath: "/tmp/demo",
+		AgentCommand: "agy acp --stdio",
+		ModelID:      "Gemini Neon (Medium)",
+		Status:       "idle",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if sess.ModelID != "Gemini Neon (Medium)" {
+		t.Fatalf("expected ModelID persisted on create, got %q", sess.ModelID)
+	}
+
+	if err := store.UpdateSessionModel(ctx, sess.ID, "Gemini Neon (Low)"); err != nil {
+		t.Fatalf("UpdateSessionModel: %v", err)
+	}
+	got, err := store.GetSession(ctx, sess.ID)
+	if err != nil || got.ModelID != "Gemini Neon (Low)" {
+		t.Fatalf("expected updated ModelID, got %+v err=%v", got, err)
+	}
+
+	if err := store.UpdateSessionAgent(ctx, sess.ID, "codex app-server", "gpt-5.4", "running"); err != nil {
+		t.Fatalf("UpdateSessionAgent: %v", err)
+	}
+	got, err = store.GetSession(ctx, sess.ID)
+	if err != nil || got.AgentCommand != "codex app-server" || got.ModelID != "gpt-5.4" || got.Status != "running" {
+		t.Fatalf("unexpected session after UpdateSessionAgent: %+v err=%v", got, err)
+	}
+
+	if err := store.SetAppSetting(ctx, "prefs", `{"defaultModelId":"Gemini Neon (Low)"}`); err != nil {
+		t.Fatalf("SetAppSetting 1: %v", err)
+	}
+	if err := store.SetAppSetting(ctx, "prefs", `{"defaultModelId":"codex:gpt-5.4"}`); err != nil {
+		t.Fatalf("SetAppSetting upsert: %v", err)
+	}
+	settings, err := store.ListAppSettings(ctx)
+	if err != nil {
+		t.Fatalf("ListAppSettings: %v", err)
+	}
+	if settings["prefs"] != `{"defaultModelId":"codex:gpt-5.4"}` {
+		t.Fatalf("unexpected app_settings[prefs]: %q", settings["prefs"])
+	}
+}

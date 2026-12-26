@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ChevronRight, FileCode2, Folder, FolderOpen, Image as ImageIcon, Loader2, RefreshCw } from 'lucide-react';
+import { ChevronRight, Loader2, RefreshCw } from 'lucide-react';
 import { api } from '../api';
+import { FileIcon, FolderIcon } from '../components/FileIcon';
 import { Button } from '../components/ui/button';
-import { fileIconColor, isImageFile } from '../lib/highlight';
 import { cn } from '../lib/utils';
 import type { FileEntry } from '../types/api';
 
@@ -132,16 +132,12 @@ export function WorktreeFileTree({
                 />
                 {isLoading ? (
                   <Loader2 className="size-3.5 shrink-0 animate-spin" />
-                ) : isOpen ? (
-                  <FolderOpen className="size-3.5 shrink-0" />
                 ) : (
-                  <Folder className="size-3.5 shrink-0" />
+                  <FolderIcon name={entry.name} open={isOpen} />
                 )}
               </>
-            ) : isImageFile(entry.name) ? (
-              <ImageIcon className={cn('ml-4 size-3.5 shrink-0 opacity-90', fileIconColor(entry.name))} />
             ) : (
-              <FileCode2 className={cn('ml-4 size-3.5 shrink-0 opacity-90', fileIconColor(entry.name))} />
+              <FileIcon name={entry.name} className="ml-4" />
             )}
             <span className="truncate">{entry.name}</span>
           </button>
@@ -203,11 +199,7 @@ export function WorktreeFileTree({
                       : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
                   )}
                 >
-                  {isImageFile(entry.name) ? (
-                    <ImageIcon className={cn('size-3.5 shrink-0', fileIconColor(entry.name))} />
-                  ) : (
-                    <FileCode2 className={cn('size-3.5 shrink-0', fileIconColor(entry.name))} />
-                  )}
+                  <FileIcon name={entry.name} />
                   <span className="truncate">{entry.path}</span>
                 </button>
               );

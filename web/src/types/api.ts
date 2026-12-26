@@ -31,6 +31,7 @@ export interface Session {
   branch_name: string;
   worktree_path: string;
   agent_command: string;
+  model_id?: string;
   status: SessionStatus;
   is_working?: boolean;
   pending_approval?: string;
@@ -269,6 +270,7 @@ export interface ACPEvent {
     | 'tool_call'
     | 'permission_request'
     | 'usage'
+    | 'handoff'
     | 'turn_done'
     | 'snapshot_done'
     | 'error'
@@ -277,6 +279,10 @@ export interface ACPEvent {
   text?: string;
   title?: string;
   status?: string;
+  from_mark?: string;
+  from_label?: string;
+  to_mark?: string;
+  to_label?: string;
   options?: ACPPermissionOption[];
   raw_id?: unknown;
   models?: ACPOption[];
@@ -321,4 +327,37 @@ export interface CreateMCPServerRequest {
   url?: string;
   headers?: MCPKeyValue[];
   enabled?: boolean;
+}
+
+export type VoiceLanguage = 'auto' | 'id' | 'en';
+export type TTSModelId = 'id_ID-news_tts-medium' | 'en_US-lessac-medium';
+
+export interface VoiceStatus {
+  ffmpeg_installed: boolean;
+  ffmpeg_path?: string;
+  whisper_installed: boolean;
+  whisper_path?: string;
+  model_dir: string;
+  model_path?: string;
+  model_name?: string;
+  model_size_bytes?: number;
+  ready: boolean;
+  downloading: boolean;
+  download_model?: string;
+  download_progress: number;
+  download_error?: string;
+}
+
+export interface TTSStatus {
+  piper_installed: boolean;
+  piper_path?: string;
+  model_dir: string;
+  model_path?: string;
+  model_name?: string;
+  model_size_bytes?: number;
+  ready: boolean;
+  downloading: boolean;
+  download_model?: string;
+  download_progress: number;
+  download_error?: string;
 }
