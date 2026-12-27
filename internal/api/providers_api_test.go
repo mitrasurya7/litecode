@@ -240,6 +240,34 @@ func TestGHStatusEndpoint(t *testing.T) {
 	}
 }
 
+func TestDetectPRProviderAndExtractURL(t *testing.T) {
+	cases := []struct {
+		remote string
+		want   string
+	}{
+		{"https://github.com/org/repo.git", "github"},
+		{"git@github.com:org/repo.git", "github"},
+		{"https://gitlab.com/org/repo.git", "gitlab"},
+		{"git@gitlab.com:org/repo.git", "gitlab"},
+		{"https://gitlab.company.internal/team/service.git", "gitlab"},
+		{"ssh://git@gitlab.company.internal:2222/team/service.git", "gitlab"},
+		{"", "github"},
+	}
+	for _, tc := range cases {
+		if got := detectPRProvider(tc.remote); got != tc.want {
+			t.Errorf("detectPRProvider(%q) = %q, want %q", tc.remote, got, tc.want)
+		}
+	}
+
+	if got := extractPRURL("https://github.com/org/repo/pull/42\n"); got != "https://github.com/org/repo/pull/42" {
+		t.Errorf("unexpected gh url: %q", got)
+	}
+	glabOut := "Creating merge request for feat/x into main\n!12 Add GitLab\n  https://gitlab.com/org/repo/-/merge_requests/12\n"
+	if got := extractPRURL(glabOut); got != "https://gitlab.com/org/repo/-/merge_requests/12" {
+		t.Errorf("unexpected glab url: %q", got)
+	}
+}
+
 func TestReadCodexModelsCache(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "models_cache.json")

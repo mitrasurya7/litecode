@@ -497,7 +497,12 @@ export function App() {
   const [prTitle, setPrTitle] = useState('');
   const [generatingPRTitle, setGeneratingPRTitle] = useState(false);
   const [prError, setPrError] = useState<string | null>(null);
-  const [ghStatus, setGhStatus] = useState<{ installed: boolean; authenticated: boolean } | null>(null);
+  const [ghStatus, setGhStatus] = useState<{
+    installed: boolean;
+    authenticated: boolean;
+    provider?: 'github' | 'gitlab';
+    cli?: 'gh' | 'glab';
+  } | null>(null);
   const [jumpToTurn, setJumpToTurn] = useState<{ turn: number; nonce: number } | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -1054,7 +1059,7 @@ export function App() {
     setGhStatus(null);
     setPrDialogOpen(true);
     void api
-      .getGHStatus()
+      .getGHStatus(selectedSession.id)
       .then((res) => setGhStatus(res))
       .catch(() => {});
   }
@@ -1280,7 +1285,7 @@ export function App() {
                       size="sm"
                       disabled={creatingPR}
                       onClick={() => void handleCreatePR()}
-                      title="Commit, push & open a GitHub PR"
+                      title="Commit, push & open a GitHub PR or GitLab MR"
                       className="hidden xl:inline-flex"
                     >
                       <GitPullRequestArrow className="size-3.5" />
@@ -1955,10 +1960,15 @@ export function App() {
           </Dialog>
         );
       })()}
-      {prDialogOpen && selectedSession && (
+      {prDialogOpen && selectedSession && (() => {
+        const isGitLab = ghStatus?.provider === 'gitlab';
+        const cliName = isGitLab ? 'glab' : 'gh';
+        const providerName = isGitLab ? 'GitLab' : 'GitHub';
+        const reqKind = isGitLab ? 'MR' : 'PR';
+        return (
         <Dialog
-          title="Create Pull Request"
-          description={`Commit changes, push ${selectedSession.branch_name}, and open a GitHub PR via gh CLI.`}
+          title={isGitLab ? 'Create Merge Request' : 'Create Pull Request'}
+          description={`Commit changes, push ${selectedSession.branch_name}, and open a ${providerName} ${reqKind} via ${cliName} CLI.`}
           onClose={() => !creatingPR && !generatingPRTitle && setPrDialogOpen(false)}
           className="max-w-md"
         >
@@ -1971,18 +1981,20 @@ export function App() {
           >
             {ghStatus && !ghStatus.installed && (
               <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <p className="font-medium">GitHub CLI (gh) belum terinstall di PATH.</p>
+                <p className="font-medium">{providerName} CLI ({cliName}) belum terinstall di PATH.</p>
                 <p className="text-amber-200/80">Install lalu login terlebih dahulu:</p>
                 <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
-                  sudo apt install -y gh &amp;&amp; gh auth login
+                  {isGitLab
+                    ? 'sudo apt install -y glab && glab auth login'
+                    : 'sudo apt install -y gh && gh auth login'}
                 </code>
               </div>
             )}
             {ghStatus && ghStatus.installed && !ghStatus.authenticated && (
               <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <p className="font-medium">GitHub CLI (gh) belum login.</p>
+                <p className="font-medium">{providerName} CLI ({cliName}) belum login.</p>
                 <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
-                  gh auth login
+                  {cliName} auth login
                 </code>
               </div>
             )}
@@ -1994,7 +2006,7 @@ export function App() {
                   value={prTitle}
                   disabled={generatingPRTitle || creatingPR}
                   onChange={(e) => setPrTitle(e.target.value)}
-                  placeholder="Pull request title"
+                  placeholder={isGitLab ? 'Merge request title' : 'Pull request title'}
                   className="min-w-0 flex-1"
                 />
                 <Button
@@ -2003,7 +2015,7 @@ export function App() {
                   size="sm"
                   disabled={generatingPRTitle || creatingPR}
                   onClick={() => void generatePRTitle()}
-                  title="Generate commit & PR title with AI"
+                  title={`Generate commit & ${reqKind} title with AI`}
                   className="shrink-0 gap-1.5 px-2.5"
                 >
                   {generatingPRTitle ? (
@@ -2033,12 +2045,13 @@ export function App() {
                   (ghStatus !== null && (!ghStatus.installed || !ghStatus.authenticated))
                 }
               >
-                {creatingPR ? 'Creating…' : 'Create PR'}
+                {creatingPR ? 'Creating…' : `Create ${reqKind}`}
               </Button>
             </div>
           </form>
         </Dialog>
-      )}
+        );
+      })()}
 
       {toast && (
         <div

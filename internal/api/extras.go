@@ -764,20 +764,77 @@ type createPRRequest struct {
 	Body  string `json:"body"`
 }
 
+func detectPRProvider(remoteURL string) string {
+	raw := strings.TrimSpace(remoteURL)
+	if raw == "" {
+		return "github"
+	}
+	var host string
+	if u, err := url.Parse(raw); err == nil && u.Host != "" {
+		host = u.Hostname()
+	} else if strings.Contains(raw, ":") && !strings.Contains(raw, "://") {
+		// SCP-like SSH syntax: git@gitlab.com:group/repo.git
+		left, _, _ := strings.Cut(raw, ":")
+		if _, after, ok := strings.Cut(left, "@"); ok {
+			host = after
+		} else {
+			host = left
+		}
+	}
+	if strings.Contains(strings.ToLower(host), "gitlab") {
+		return "gitlab"
+	}
+	return "github"
+}
+
+func sessionPRProvider(ctx context.Context, dir string) string {
+	out, err := runGitIn(ctx, dir, "remote", "get-url", "origin")
+	if err != nil {
+		return "github"
+	}
+	return detectPRProvider(string(out))
+}
+
+func extractPRURL(out string) string {
+	fields := strings.Fields(out)
+	for i := len(fields) - 1; i >= 0; i-- {
+		if strings.HasPrefix(fields[i], "https://") || strings.HasPrefix(fields[i], "http://") {
+			return fields[i]
+		}
+	}
+	return strings.TrimSpace(out)
+}
+
 func (s *Server) handleGHStatus(w http.ResponseWriter, r *http.Request) {
-	if _, err := exec.LookPath("gh"); err != nil {
-		writeJSON(w, http.StatusOK, map[string]bool{
+	provider := "github"
+	if sid := strings.TrimSpace(r.URL.Query().Get("session_id")); sid != "" {
+		if sess, err := s.store.GetSession(r.Context(), sid); err == nil &&
+			sess.WorkspaceID != db.ResearchWorkspaceID &&
+			git.ValidateRepo(r.Context(), sess.WorktreePath) == nil {
+			provider = sessionPRProvider(r.Context(), sess.WorktreePath)
+		}
+	}
+	cli := "gh"
+	if provider == "gitlab" {
+		cli = "glab"
+	}
+	if _, err := exec.LookPath(cli); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
 			"installed":     false,
 			"authenticated": false,
+			"provider":      provider,
+			"cli":           cli,
 		})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	err := exec.CommandContext(ctx, "gh", "auth", "status").Run()
-	writeJSON(w, http.StatusOK, map[string]bool{
+	err := exec.CommandContext(ctx, cli, "auth", "status").Run()
+	writeJSON(w, http.StatusOK, map[string]any{
 		"installed":     true,
 		"authenticated": err == nil,
+		"provider":      provider,
+		"cli":           cli,
 	})
 }
 
@@ -798,8 +855,17 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := exec.LookPath("gh"); err != nil {
-		writeError(w, http.StatusFailedDependency, "GitHub CLI (gh) is not installed on PATH")
+	provider := sessionPRProvider(r.Context(), sess.WorktreePath)
+	cli := "gh"
+	if provider == "gitlab" {
+		cli = "glab"
+	}
+	if _, err := exec.LookPath(cli); err != nil {
+		if provider == "gitlab" {
+			writeError(w, http.StatusFailedDependency, "GitLab CLI (glab) is not installed on PATH")
+		} else {
+			writeError(w, http.StatusFailedDependency, "GitHub CLI (gh) is not installed on PATH")
+		}
 		return
 	}
 
@@ -840,18 +906,28 @@ func (s *Server) handleSessionCreatePR(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := []string{"pr", "create", "--title", title, "--body", req.Body}
-	cmd := exec.CommandContext(ctx, "gh", args...)
+	var args []string
+	if provider == "gitlab" {
+		args = []string{"mr", "create", "--title=" + title, "--description=" + req.Body, "--yes", "--no-editor"}
+	} else {
+		args = []string{"pr", "create", "--title=" + title, "--body=" + req.Body}
+	}
+	cmd := exec.CommandContext(ctx, cli, args...)
 	cmd.Dir = sess.WorktreePath
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		writeError(w, http.StatusConflict, "gh pr create failed: "+strings.TrimSpace(string(out)))
+		label := "gh pr create"
+		if provider == "gitlab" {
+			label = "glab mr create"
+		}
+		writeError(w, http.StatusConflict, label+" failed: "+strings.TrimSpace(string(out)))
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{
-		"status": "created",
-		"url":    strings.TrimSpace(string(out)),
+		"status":   "created",
+		"url":      extractPRURL(string(out)),
+		"provider": provider,
 	})
 }
 

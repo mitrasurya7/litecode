@@ -247,13 +247,25 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/shells/${encodeURIComponent(shellId)}`,
       { method: 'DELETE' },
     ),
-  getGHStatus: () =>
-    request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),
+  getGHStatus: (sessionId?: string) =>
+    request<{
+      installed: boolean;
+      authenticated: boolean;
+      provider?: 'github' | 'gitlab';
+      cli?: 'gh' | 'glab';
+    }>(
+      sessionId
+        ? `/api/gh/status?session_id=${encodeURIComponent(sessionId)}`
+        : '/api/gh/status',
+    ),
   createSessionPR: (id: string, title?: string, body?: string) =>
-    request<{ status: string; url: string }>(`/api/sessions/${encodeURIComponent(id)}/pr`, {
-      method: 'POST',
-      body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
-    }),
+    request<{ status: string; url: string; provider?: 'github' | 'gitlab' }>(
+      `/api/sessions/${encodeURIComponent(id)}/pr`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
+      },
+    ),
   generateSessionPRTitle: (id: string) =>
     request<{ title: string }>(`/api/sessions/${encodeURIComponent(id)}/pr/generate-title`, {
       method: 'POST',
