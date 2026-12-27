@@ -1,4 +1,8 @@
-# LiteCode
+<p align="center">
+  <img src="web/src/assets/litecode-app-icon.png" alt="LiteCode" width="84" />
+</p>
+
+<h1 align="center">LiteCode</h1>
 
 A lightweight local orchestrator for running AI coding agents (**Google Antigravity `agy`**, **Claude Code**, **Codex**, or a local shell) in **local mode** or **isolated `git worktree`s** inside a **single native binary**—no Electron or Chromium required.
 
