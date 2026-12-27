@@ -311,19 +311,23 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 
 const acpLoginSessionID = "acp-login"
 
-// hasACPAuthData checks whether LiteCode's isolated ACP home has any non-log
-// state written inside .gemini/ without ever reading credential file contents.
+// hasACPAuthData checks whether LiteCode's isolated Antigravity ACP home has
+// actual sign-in state (not just runtime/cache/onboarding files created before login).
 func hasACPAuthData(acpHome string) bool {
-	root := filepath.Join(acpHome, ".gemini", "antigravity-cli")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if name == "log" || name == "logs" {
-			continue
+	if data, err := os.ReadFile(filepath.Join(acpHome, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json")); err == nil {
+		var st struct {
+			MethodID string `json:"methodId"`
 		}
+		if json.Unmarshal(data, &st) == nil && strings.TrimSpace(st.MethodID) != "" {
+			return true
+		}
+	}
+	if hasNonEmptyFile(filepath.Join(acpHome, ".config", "antigravity", "credential-user-scope")) ||
+		hasNonEmptyFile(filepath.Join(acpHome, "Library", "Application Support", "antigravity", "credential-user-scope")) {
+		return true
+	}
+	if hasJSONCredentials(filepath.Join(acpHome, ".gemini", "oauth_creds.json")) ||
+		hasJSONCredentials(filepath.Join(acpHome, ".gemini", "antigravity-cli", "oauth_creds.json")) {
 		return true
 	}
 	return false
@@ -571,8 +575,8 @@ func (s *Server) handleACPLogin(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleACPLogout(w http.ResponseWriter, _ *http.Request) {
 	_ = s.ptyMgr.Stop(acpLoginSessionID)
-	geminiDir := filepath.Join(s.acpMgr.Home(), ".gemini")
-	if err := os.RemoveAll(geminiDir); err != nil {
+	p, _ := findProvider("agy")
+	if err := clearProviderAuthState(p, s.acpMgr.Home()); err != nil {
 		writeError(w, http.StatusInternalServerError, "clear isolated acp state: "+err.Error())
 		return
 	}

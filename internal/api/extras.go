@@ -1,9 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,19 +113,194 @@ func accountInstallSessionID(providerID string) string {
 	return "account-install-" + providerID
 }
 
-func hasDirEntries(dir string) bool {
-	entries, err := os.ReadDir(dir)
+func hasNonEmptyFile(path string) bool {
+	data, err := os.ReadFile(path)
+	return err == nil && len(bytes.TrimSpace(data)) > 0
+}
+
+func hasNonEmptyStringValue(v any) bool {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) != ""
+	case map[string]any:
+		for _, val := range x {
+			if hasNonEmptyStringValue(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if hasNonEmptyStringValue(item) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasJSONCredentials(path string) bool {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
-	for _, e := range entries {
-		name := e.Name()
-		if name == "log" || name == "logs" {
-			continue
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil || len(raw) == 0 {
+		return false
+	}
+	return hasNonEmptyStringValue(raw)
+}
+
+func sqliteHasAnyRow(dbPath string, tables ...string) bool {
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	u := url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: "mode=ro&_pragma=busy_timeout(500)",
+	}
+	conn, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	conn.SetMaxOpenConns(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	for _, table := range tables {
+		var one int
+		if err := conn.QueryRowContext(ctx, `SELECT 1 FROM "`+table+`" LIMIT 1`).Scan(&one); err == nil {
+			return true
 		}
-		return true
 	}
 	return false
+}
+
+func hasClaudeAuth(scopeDir string) bool {
+	if hasJSONCredentials(filepath.Join(scopeDir, ".claude", ".credentials.json")) {
+		return true
+	}
+	if data, err := os.ReadFile(filepath.Join(scopeDir, ".claude", "config.json")); err == nil {
+		var cfg struct {
+			PrimaryAPIKey string `json:"primaryApiKey"`
+		}
+		if json.Unmarshal(data, &cfg) == nil && strings.TrimSpace(cfg.PrimaryAPIKey) != "" {
+			return true
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(scopeDir, ".claude.json")); err == nil {
+		var cfg struct {
+			PrimaryAPIKey string `json:"primaryApiKey"`
+			OAuthAccount  *struct {
+				AccountUUID  string `json:"accountUuid"`
+				EmailAddress string `json:"emailAddress"`
+			} `json:"oauthAccount"`
+		}
+		if json.Unmarshal(data, &cfg) == nil {
+			if strings.TrimSpace(cfg.PrimaryAPIKey) != "" {
+				return true
+			}
+			if cfg.OAuthAccount != nil &&
+				(strings.TrimSpace(cfg.OAuthAccount.AccountUUID) != "" ||
+					strings.TrimSpace(cfg.OAuthAccount.EmailAddress) != "") {
+				return true
+			}
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(scopeDir, ".claude", "settings.json")); err == nil {
+		var cfg struct {
+			APIKeyHelper string            `json:"apiKeyHelper"`
+			Env          map[string]string `json:"env"`
+		}
+		if json.Unmarshal(data, &cfg) == nil {
+			if strings.TrimSpace(cfg.APIKeyHelper) != "" ||
+				strings.TrimSpace(cfg.Env["ANTHROPIC_API_KEY"]) != "" ||
+				strings.TrimSpace(cfg.Env["ANTHROPIC_AUTH_TOKEN"]) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasCodexAuth(scopeDir string) bool {
+	data, err := os.ReadFile(filepath.Join(scopeDir, ".codex", "auth.json"))
+	if err != nil {
+		return false
+	}
+	var cfg struct {
+		APIKey string         `json:"OPENAI_API_KEY"`
+		Tokens map[string]any `json:"tokens"`
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return false
+	}
+	return strings.TrimSpace(cfg.APIKey) != "" || hasNonEmptyStringValue(cfg.Tokens)
+}
+
+func hasOpenCodeAuth(scopeDir string) bool {
+	dataDir := filepath.Join(scopeDir, ".local", "share", "opencode")
+	if hasJSONCredentials(filepath.Join(dataDir, "auth.json")) {
+		return true
+	}
+	return sqliteHasAnyRow(filepath.Join(dataDir, "opencode.db"), "credential", "account", "control_account")
+}
+
+func hasOMPAuth(homeDir string) bool {
+	agentDir := filepath.Join(homeDir, ".omp", "agent")
+	if sqliteHasAnyRow(filepath.Join(agentDir, "agent.db"), "auth_credentials") {
+		return true
+	}
+	return hasJSONCredentials(filepath.Join(agentDir, "auth.json"))
+}
+
+func hasProviderAuth(providerID, scopeDir string) bool {
+	switch providerID {
+	case "agy":
+		return hasACPAuthData(scopeDir)
+	case "claude":
+		return hasClaudeAuth(scopeDir)
+	case "codex":
+		return hasCodexAuth(scopeDir)
+	case "opencode":
+		return hasOpenCodeAuth(scopeDir)
+	case "omp":
+		return hasOMPAuth(scopeDir)
+	default:
+		return false
+	}
+}
+
+func clearProviderAuthState(p providerDef, scopeDir string) error {
+	var targets []string
+	switch p.id {
+	case "agy":
+		targets = []string{
+			filepath.Join(scopeDir, ".gemini"),
+			filepath.Join(scopeDir, ".config", "antigravity"),
+			filepath.Join(scopeDir, "Library", "Application Support", "antigravity"),
+		}
+	case "claude":
+		targets = []string{
+			filepath.Join(scopeDir, ".claude"),
+			filepath.Join(scopeDir, ".claude.json"),
+		}
+	case "opencode":
+		targets = []string{
+			filepath.Join(scopeDir, ".config", "opencode"),
+			filepath.Join(scopeDir, ".local", "share", "opencode"),
+			filepath.Join(scopeDir, ".local", "state", "opencode"),
+		}
+	default:
+		targets = []string{filepath.Join(scopeDir, p.stateSubdir)}
+	}
+	for _, target := range targets {
+		if err := os.RemoveAll(target); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
@@ -168,14 +347,12 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 		_, loginActiveErr := s.ptyMgr.Get(accountLoginSessionID(p.id))
 		_, installActiveErr := s.ptyMgr.Get(accountInstallSessionID(p.id))
 		auth := false
-		if p.id == "agy" {
-			auth = hasACPAuthData(scopeDir)
-		} else if p.id == "omp" {
+		if p.id == "omp" {
 			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				auth = hasDirEntries(filepath.Join(home, p.stateSubdir))
+				auth = hasProviderAuth(p.id, home)
 			}
 		} else {
-			auth = hasDirEntries(filepath.Join(scopeDir, p.stateSubdir))
+			auth = hasProviderAuth(p.id, scopeDir)
 		}
 		out = append(out, ProviderAccount{
 			ID:             p.id,
@@ -278,8 +455,7 @@ func (s *Server) handleAccountLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.ptyMgr.Stop(accountLoginSessionID(p.id))
-	target := filepath.Join(s.accountScopeDir(p), p.stateSubdir)
-	if err := os.RemoveAll(target); err != nil {
+	if err := clearProviderAuthState(p, s.accountScopeDir(p)); err != nil {
 		writeError(w, http.StatusInternalServerError, "clear isolated account state: "+err.Error())
 		return
 	}

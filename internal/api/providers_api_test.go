@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -273,5 +274,241 @@ func TestReadCodexModelsCache(t *testing.T) {
 	}
 	if got[1].ID != "gpt-6-luna::xhigh" || got[1].Name != "GPT-6-Luna (XHigh)" {
 		t.Fatalf("unexpected second option: %+v", got[1])
+	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+func execTestSQLite(t *testing.T, dbPath string, stmts ...string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dbPath, err)
+	}
+	conn, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite %s: %v", dbPath, err)
+	}
+	defer conn.Close()
+	for _, stmt := range stmts {
+		if _, err := conn.Exec(stmt); err != nil {
+			t.Fatalf("exec %q: %v", stmt, err)
+		}
+	}
+}
+
+func TestProviderAuthDetectionIgnoresNoiseAndDetectsCredentials(t *testing.T) {
+	t.Run("claude", func(t *testing.T) {
+		dir := t.TempDir()
+		if hasClaudeAuth(dir) {
+			t.Fatal("empty dir should not be authenticated")
+		}
+		// Unauthenticated CLI noise created on startup/failed login.
+		writeTestFile(t, filepath.Join(dir, ".claude", ".last-cleanup"), "1798358400")
+		writeTestFile(t, filepath.Join(dir, ".claude", "backups", "b1"), "{}")
+		writeTestFile(t, filepath.Join(dir, ".claude", "sessions", "s1"), "")
+		writeTestFile(t, filepath.Join(dir, ".claude", ".credentials.json"), `{}`)
+		writeTestFile(t, filepath.Join(dir, ".claude", "settings.json"), `{"permissions":{"allow":[]}}`)
+		writeTestFile(t, filepath.Join(dir, ".claude.json"), `{"machineID":"abc","userID":"123"}`)
+		if hasClaudeAuth(dir) {
+			t.Fatal("claude runtime/noise files should not count as authenticated")
+		}
+
+		// OAuth credentials file.
+		writeTestFile(t, filepath.Join(dir, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok"}}`)
+		if !hasClaudeAuth(dir) {
+			t.Fatal("expected authenticated with .credentials.json token")
+		}
+
+		// API key in config.json.
+		d2 := t.TempDir()
+		writeTestFile(t, filepath.Join(d2, ".claude", "config.json"), `{"primaryApiKey":"sk-ant-123"}`)
+		if !hasClaudeAuth(d2) {
+			t.Fatal("expected authenticated with primaryApiKey in config.json")
+		}
+
+		// oauthAccount in .claude.json.
+		d3 := t.TempDir()
+		writeTestFile(t, filepath.Join(d3, ".claude.json"), `{"oauthAccount":{"accountUuid":"u-1","emailAddress":"a@b.c"}}`)
+		if !hasClaudeAuth(d3) {
+			t.Fatal("expected authenticated with oauthAccount in .claude.json")
+		}
+
+		// apiKeyHelper in settings.json.
+		d4 := t.TempDir()
+		writeTestFile(t, filepath.Join(d4, ".claude", "settings.json"), `{"apiKeyHelper":"/usr/bin/key-helper"}`)
+		if !hasClaudeAuth(d4) {
+			t.Fatal("expected authenticated with apiKeyHelper in settings.json")
+		}
+	})
+
+	t.Run("codex", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, ".codex", "config.toml"), "model = \"gpt-5\"\n")
+		writeTestFile(t, filepath.Join(dir, ".codex", "auth.json"), `{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":null}`)
+		if hasCodexAuth(dir) {
+			t.Fatal("codex without token or api key should not be authenticated")
+		}
+		writeTestFile(t, filepath.Join(dir, ".codex", "auth.json"), `{"auth_mode":"chatgpt","tokens":{"access_token":"jwt"}}`)
+		if !hasCodexAuth(dir) {
+			t.Fatal("expected codex authenticated with tokens")
+		}
+		d2 := t.TempDir()
+		writeTestFile(t, filepath.Join(d2, ".codex", "auth.json"), `{"OPENAI_API_KEY":"sk-123"}`)
+		if !hasCodexAuth(d2) {
+			t.Fatal("expected codex authenticated with OPENAI_API_KEY")
+		}
+	})
+
+	t.Run("opencode", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, ".config", "opencode", "service.json"), `{"port":1234}`)
+		dbPath := filepath.Join(dir, ".local", "share", "opencode", "opencode.db")
+		execTestSQLite(t, dbPath,
+			`PRAGMA journal_mode=WAL;`,
+			`CREATE TABLE credential (id TEXT PRIMARY KEY);`,
+			`CREATE TABLE account (id TEXT PRIMARY KEY);`,
+			`CREATE TABLE control_account (id TEXT PRIMARY KEY);`,
+		)
+		if hasOpenCodeAuth(dir) {
+			t.Fatal("opencode with service.json and 0 credential rows should not be authenticated")
+		}
+		execTestSQLite(t, dbPath, `INSERT INTO credential (id) VALUES ('c1');`)
+		if !hasOpenCodeAuth(dir) {
+			t.Fatal("expected opencode authenticated with credential row in opencode.db")
+		}
+		d2 := t.TempDir()
+		writeTestFile(t, filepath.Join(d2, ".local", "share", "opencode", "auth.json"), `{"anthropic":{"type":"api","key":"sk-1"}}`)
+		if !hasOpenCodeAuth(d2) {
+			t.Fatal("expected opencode authenticated with legacy auth.json")
+		}
+	})
+
+	t.Run("omp", func(t *testing.T) {
+		dir := t.TempDir()
+		writeTestFile(t, filepath.Join(dir, ".omp", "install-id"), "abc")
+		dbPath := filepath.Join(dir, ".omp", "agent", "agent.db")
+		execTestSQLite(t, dbPath,
+			`PRAGMA journal_mode=WAL;`,
+			`CREATE TABLE auth_credentials (id TEXT PRIMARY KEY);`,
+		)
+		if hasOMPAuth(dir) {
+			t.Fatal("omp with 0 auth_credentials rows should not be authenticated")
+		}
+		execTestSQLite(t, dbPath, `INSERT INTO auth_credentials (id) VALUES ('cred-1');`)
+		if !hasOMPAuth(dir) {
+			t.Fatal("expected omp authenticated with auth_credentials row")
+		}
+	})
+
+	t.Run("agy", func(t *testing.T) {
+		dir := t.TempDir()
+		// Unauthenticated agy startup files.
+		writeTestFile(t, filepath.Join(dir, ".gemini", "antigravity-cli", "jetski_state.pbtxt"), "installation_uuid: \"123\"\n")
+		writeTestFile(t, filepath.Join(dir, ".gemini", "antigravity-cli", "cache", "onboarding.json"), `{"onboardingComplete":false}`)
+		writeTestFile(t, filepath.Join(dir, ".gemini", "antigravity-cli", "builtin", "keep.txt"), "ok")
+		if hasACPAuthData(dir) {
+			t.Fatal("agy runtime/onboarding files should not count as authenticated")
+		}
+		writeTestFile(t, filepath.Join(dir, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"), `{"methodId":"google"}`)
+		if !hasACPAuthData(dir) {
+			t.Fatal("expected agy authenticated with acp-auth-state.json")
+		}
+		d2 := t.TempDir()
+		writeTestFile(t, filepath.Join(d2, ".config", "antigravity", "credential-user-scope"), "scope-123\n")
+		if !hasACPAuthData(d2) {
+			t.Fatal("expected agy authenticated with credential-user-scope")
+		}
+	})
+}
+
+func TestAccountLogoutClearsAllProviderAuthFiles(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	root := t.TempDir()
+	srv := New(store, pty.NewManager(), nil)
+	srv.acpMgr.SetHome(filepath.Join(root, "acp-home"))
+
+	// Seed auth for agy, claude, codex, opencode.
+	agyHome := filepath.Join(root, "acp-home")
+	writeTestFile(t, filepath.Join(agyHome, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json"), `{"methodId":"google"}`)
+	writeTestFile(t, filepath.Join(agyHome, ".config", "antigravity", "credential-user-scope"), "scope-1")
+
+	claudeHome := filepath.Join(root, "accounts", "claude")
+	writeTestFile(t, filepath.Join(claudeHome, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"tok"}}`)
+	writeTestFile(t, filepath.Join(claudeHome, ".claude.json"), `{"oauthAccount":{"accountUuid":"u-1"}}`)
+
+	codexHome := filepath.Join(root, "accounts", "codex")
+	writeTestFile(t, filepath.Join(codexHome, ".codex", "auth.json"), `{"OPENAI_API_KEY":"sk-1"}`)
+
+	opencodeHome := filepath.Join(root, "accounts", "opencode")
+	writeTestFile(t, filepath.Join(opencodeHome, ".config", "opencode", "service.json"), `{}`)
+	writeTestFile(t, filepath.Join(opencodeHome, ".local", "state", "opencode", "service.json"), `{}`)
+	execTestSQLite(t, filepath.Join(opencodeHome, ".local", "share", "opencode", "opencode.db"),
+		`CREATE TABLE credential (id TEXT PRIMARY KEY);`,
+		`INSERT INTO credential (id) VALUES ('c1');`,
+	)
+
+	getAuthMap := func() map[string]bool {
+		req := newLocalRequest(http.MethodGet, "/api/accounts", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/accounts: %d %s", rec.Code, rec.Body.String())
+		}
+		var res struct {
+			Accounts []ProviderAccount `json:"accounts"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+			t.Fatalf("unmarshal accounts: %v", err)
+		}
+		out := make(map[string]bool, len(res.Accounts))
+		for _, a := range res.Accounts {
+			out[a.ID] = a.Authenticated
+		}
+		return out
+	}
+
+	before := getAuthMap()
+	for _, id := range []string{"agy", "claude", "codex", "opencode"} {
+		if !before[id] {
+			t.Fatalf("expected %s authenticated before logout", id)
+		}
+	}
+
+	for _, id := range []string{"agy", "claude", "codex", "opencode"} {
+		req := newLocalRequest(http.MethodPost, "/api/accounts/"+id+"/logout", nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/accounts/%s/logout: %d %s", id, rec.Code, rec.Body.String())
+		}
+	}
+
+	after := getAuthMap()
+	for _, id := range []string{"agy", "claude", "codex", "opencode"} {
+		if after[id] {
+			t.Fatalf("expected %s unauthenticated after logout", id)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(claudeHome, ".claude.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected claude .claude.json removed on logout, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(agyHome, ".config", "antigravity")); !os.IsNotExist(err) {
+		t.Fatalf("expected agy .config/antigravity removed on logout, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(opencodeHome, ".local", "share", "opencode")); !os.IsNotExist(err) {
+		t.Fatalf("expected opencode .local/share/opencode removed on logout, err=%v", err)
 	}
 }
