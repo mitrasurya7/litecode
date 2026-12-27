@@ -90,6 +90,10 @@ export const api = {
     request<{ path: string; cancelled: boolean }>('/api/dialog/folder', {
       method: 'POST',
     }),
+  quitApp: () =>
+    request<void>('/api/app/quit', {
+      method: 'POST',
+    }),
   uploadAttachment: async (file: File): Promise<UploadedAttachment> => {
     const form = new FormData();
     form.append('file', file);

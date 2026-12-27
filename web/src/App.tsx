@@ -326,7 +326,13 @@ function isSessionWorking(session: Session, workingSessionIds: Record<string, bo
 }
 
 export function App() {
-  useAppLifecycle();
+  const [closeConfirmCount, setCloseConfirmCount] = useState<number | null>(null);
+  const [quitting, setQuitting] = useState(false);
+  const quittingRef = useRef(false);
+  const handleCloseConfirm = useCallback((count: number) => {
+    setCloseConfirmCount(count);
+  }, []);
+  useAppLifecycle(handleCloseConfirm);
   const { prefs, update: updatePrefs, toggleId } = usePrefs();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
@@ -600,7 +606,9 @@ export function App() {
   // Poll session states lightly only while any session is actively working or
   // waiting on an approval, so idle/finished threads don't keep polling.
   const hasWorkingSession = sessions.some(
-    (s) => isSessionWorking(s, workingSessionIds) || (s.pending_approval_count ?? 0) > 0,
+    (s) =>
+      isSessionWorking(s, workingSessionIds) ||
+      (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
   );
   useEffect(() => {
     if (!hasWorkingSession) return;
@@ -609,6 +617,32 @@ export function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [hasWorkingSession, loadAllSessions]);
+
+  // Warn before closing or reloading the window while any session is working
+  // or awaiting approval (closing the app window triggers backend auto-exit).
+  useEffect(() => {
+    if (!hasWorkingSession) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (quittingRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasWorkingSession]);
+
+  async function confirmQuitApp() {
+    quittingRef.current = true;
+    setQuitting(true);
+    try {
+      await api.quitApp();
+    } catch (err) {
+      quittingRef.current = false;
+      setQuitting(false);
+      setCloseConfirmCount(null);
+      setError(err instanceof Error ? err.message : 'Failed to close LiteCode');
+    }
+  }
 
   // Update browser tab title and notify on session completion/error/approval transitions.
   useEffect(() => {
@@ -1851,6 +1885,36 @@ export function App() {
           onClose={() => setSubagentParent(null)}
           onSpawn={handleSpawnSubagent}
         />
+      )}
+      {closeConfirmCount !== null && (
+        <Dialog
+          title="Close LiteCode?"
+          description={`${closeConfirmCount} ${closeConfirmCount > 1 ? 'sessions are' : 'session is'} still working or waiting for approval. Closing LiteCode will stop active processes.`}
+          onClose={() => {
+            if (!quitting) setCloseConfirmCount(null);
+          }}
+          compact
+          className="max-w-[380px]"
+        >
+          <div className="flex justify-end gap-2 px-5 pt-3 pb-4">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={quitting}
+              onClick={() => setCloseConfirmCount(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={quitting}
+              className="bg-red-600 text-white shadow-xs hover:bg-red-500"
+              onClick={() => void confirmQuitApp()}
+            >
+              {quitting ? 'Closing…' : 'Close LiteCode'}
+            </Button>
+          </div>
+        </Dialog>
       )}
       {deleteTargetId && (() => {
         const target = sessions.find((s) => s.id === deleteTargetId);

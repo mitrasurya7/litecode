@@ -46,6 +46,9 @@ type Server struct {
 	listenPort     int
 	lanAccessible  bool
 	tailscaleErr   string
+
+	quitMu sync.RWMutex
+	quitFn func()
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -107,6 +110,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 			r.Post("/remote/token", s.handleGenerateRemoteToken)
 			r.Delete("/remote/token", s.handleDeleteRemoteToken)
 			r.Post("/remote/tailscale", s.handleStartTailscaleServe)
+			r.Post("/app/quit", s.handleAppQuit)
 		})
 		r.Get("/settings", s.handleGetSettings)
 		r.Put("/settings", s.handlePutSettings)
@@ -228,6 +232,50 @@ func (s *Server) Close() {
 	if s.acpMgr != nil {
 		s.acpMgr.CloseAll()
 	}
+}
+
+// SetQuitHandler registers a callback invoked by POST /api/app/quit so the
+// desktop shell can exit after the user confirms closing in the UI.
+func (s *Server) SetQuitHandler(fn func()) {
+	s.quitMu.Lock()
+	s.quitFn = fn
+	s.quitMu.Unlock()
+}
+
+func (s *Server) handleAppQuit(w http.ResponseWriter, _ *http.Request) {
+	s.quitMu.RLock()
+	fn := s.quitFn
+	s.quitMu.RUnlock()
+	if fn == nil {
+		writeError(w, http.StatusNotFound, "quit handler not configured")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	go fn()
+}
+
+// ActiveWorkingSessionCount returns the number of sessions currently working,
+// awaiting approval, or running as a non-ACP PTY process.
+func (s *Server) ActiveWorkingSessionCount(ctx context.Context) int {
+	active := make(map[string]struct{})
+	if s.acpMgr != nil {
+		for id := range s.acpMgr.WorkingSessions() {
+			active[id] = struct{}{}
+		}
+		for id := range s.acpMgr.PendingApprovals() {
+			active[id] = struct{}{}
+		}
+	}
+	if s.store != nil {
+		if sessions, err := s.store.ListSessions(ctx, ""); err == nil {
+			for _, sess := range sessions {
+				if !pty.IsACPCommand(sess.AgentCommand) && sess.Status == "running" {
+					active[sess.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	return len(active)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v2"
@@ -40,8 +41,9 @@ func main() {
 		ptyMgr   *pty.Manager
 		handler  *api.Server
 		srv      *http.Server
-		localURL string
-		ready    = make(chan struct{})
+		localURL   string
+		ready      = make(chan struct{})
+		allowClose atomic.Bool
 	)
 
 	// Redirect the native WebView from wails:// to the local HTTP origin so
@@ -104,6 +106,12 @@ func main() {
 			}
 			handler = api.New(store, ptyMgr, web.Handler())
 			handler.SetListenAddr(*addr, tcpAddr.Port)
+			handler.SetQuitHandler(func() {
+				allowClose.Store(true)
+				if appCtx != nil {
+					wailsRuntime.Quit(appCtx)
+				}
+			})
 			if handler.RemoteEnabled() {
 				go func() {
 					st := handler.EnsureTailscaleServe(context.Background())
@@ -130,6 +138,23 @@ func main() {
 		},
 		OnDomReady: func(_ context.Context) {
 			enableWebViewZoom()
+		},
+		OnBeforeClose: func(_ context.Context) bool {
+			if allowClose.Load() {
+				return false
+			}
+			select {
+			case <-ready:
+			default:
+				return false
+			}
+			checkCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+			count := handler.ActiveWorkingSessionCount(checkCtx)
+			cancel()
+			if count == 0 {
+				return false
+			}
+			return handler.RequestCloseConfirm(count)
 		},
 		OnShutdown: func(_ context.Context) {
 			if store == nil {
