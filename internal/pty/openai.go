@@ -552,7 +552,8 @@ func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (
 				return "error: user denied run_command", "failed"
 			}
 		}
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+		shell, shellArgs := shellCommand(command)
+		cmd := exec.CommandContext(ctx, shell, shellArgs...)
 		cmd.Dir = p.workDir
 		var out bytes.Buffer
 		cmd.Stdout = &out
