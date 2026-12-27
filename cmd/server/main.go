@@ -41,7 +41,28 @@ func main() {
 	remoteToken := flag.String("remote-token", "", "Bearer token for remote access (e.g. via Tailscale Serve); overrides stored token")
 	pairMode := flag.Bool("pair", false, "Ensure a remote pairing token exists, print pairing JSON for mobile setup, and exit")
 	remoteURL := flag.String("remote-url", "", "Optional public URL (e.g. https://<host>.<tailnet>.ts.net) saved with -pair")
+	showVersion := flag.Bool("version", false, "Print LiteCode version and exit")
+	runUpdate := flag.Bool("update", false, "Check GitHub Releases, self-update LiteCode binary if a newer version exists, and exit")
 	flag.Parse()
+
+	api.CleanupOldExecutable()
+
+	if *showVersion {
+		fmt.Printf("litecode v%s\n", api.Version)
+		return
+	}
+
+	if *runUpdate {
+		if err := api.RunCLIUpdate(context.Background(), os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	restarted := os.Getenv("LITECODE_RESTARTED") == "1"
+	if restarted {
+		_ = os.Unsetenv("LITECODE_RESTARTED")
+	}
 
 	effectiveRemoteToken := strings.TrimSpace(*remoteToken)
 	if effectiveRemoteToken == "" {
@@ -136,6 +157,14 @@ func main() {
 		handler.EnableAutoExit(defaultExitGrace, defaultStartupTimeout, triggerAutoShutdown)
 	}
 
+	restartCh := make(chan struct{})
+	var restartOnce sync.Once
+	handler.SetRestartHandler(func() {
+		restartOnce.Do(func() {
+			close(restartCh)
+		})
+	})
+
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           handler,
@@ -154,17 +183,21 @@ func main() {
 		}
 	}()
 
-	if guiMode {
+	if guiMode && !restarted {
 		if err := launchBrowserWindow(url, *fullscreen); err != nil {
 			log.Printf("open browser window: %v (open %s manually)", err, url)
 		}
 	}
 
+	restarting := false
 	select {
 	case sig := <-stop:
 		log.Printf("Received %s; shutting down LiteCode...", sig)
 	case <-autoShutdown:
 		log.Println("All GUI windows closed; shutting down LiteCode...")
+	case <-restartCh:
+		restarting = true
+		log.Println("Update applied; restarting LiteCode...")
 	}
 
 	// Terminate all active ACP and PTY child processes immediately in parallel.
@@ -185,10 +218,18 @@ func main() {
 	markCancel()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 		_ = srv.Close()
+	}
+	cancel()
+
+	if restarting {
+		_ = ln.Close()
+		_ = store.Close()
+		if err := api.ReexecSelf("LITECODE_RESTARTED=1"); err != nil {
+			log.Fatalf("restart after update failed: %v", err)
+		}
 	}
 }
 

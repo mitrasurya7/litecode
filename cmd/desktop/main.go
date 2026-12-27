@@ -32,18 +32,34 @@ func main() {
 	}
 	addr := flag.String("addr", ":27480", "HTTP listen address (non-loopback requests require Bearer token; use 127.0.0.1:27480 for loopback-only)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
+	showVersion := flag.Bool("version", false, "Print LiteCode version and exit")
+	runUpdate := flag.Bool("update", false, "Check GitHub Releases, self-update LiteCode binary if a newer version exists, and exit")
 	flag.Parse()
 
+	api.CleanupOldExecutable()
+
+	if *showVersion {
+		fmt.Printf("litecode-desktop v%s\n", api.Version)
+		return
+	}
+	if *runUpdate {
+		if err := api.RunCLIUpdate(context.Background(), os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	var (
-		appCtx   context.Context
-		ln       net.Listener
-		store    *db.Store
-		ptyMgr   *pty.Manager
-		handler  *api.Server
-		srv      *http.Server
+		appCtx     context.Context
+		ln         net.Listener
+		store      *db.Store
+		ptyMgr     *pty.Manager
+		handler    *api.Server
+		srv        *http.Server
 		localURL   string
 		ready      = make(chan struct{})
 		allowClose atomic.Bool
+		restarting atomic.Bool
 	)
 
 	// Redirect the native WebView from wails:// to the local HTTP origin so
@@ -112,6 +128,13 @@ func main() {
 					wailsRuntime.Quit(appCtx)
 				}
 			})
+			handler.SetRestartHandler(func() {
+				restarting.Store(true)
+				allowClose.Store(true)
+				if appCtx != nil {
+					wailsRuntime.Quit(appCtx)
+				}
+			})
 			if handler.RemoteEnabled() {
 				go func() {
 					st := handler.EnsureTailscaleServe(context.Background())
@@ -160,8 +183,6 @@ func main() {
 			if store == nil {
 				return
 			}
-			defer store.Close()
-			defer ln.Close()
 
 			var wg sync.WaitGroup
 			wg.Add(2)
@@ -180,14 +201,22 @@ func main() {
 			markCancel()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
 			if err := srv.Shutdown(ctx); err != nil {
 				_ = srv.Close()
 			}
+			cancel()
+
+			_ = ln.Close()
+			_ = store.Close()
 		},
 	})
 	if err != nil {
 		log.Fatalf("wails run: %v", err)
+	}
+	if restarting.Load() {
+		if err := api.ReexecSelf(); err != nil {
+			log.Fatalf("restart after update failed: %v", err)
+		}
 	}
 }
 

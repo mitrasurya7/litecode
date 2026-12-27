@@ -11,7 +11,9 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus } from '../types/api';
+
+export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -21,13 +23,18 @@ interface SettingsDialogProps {
   skills: Skill[];
   skillsDir: string;
   prefs: LiteCodePrefs;
+  initialSection?: SettingsSection;
+  updateStatus?: UpdateStatus | null;
+  activeWorkingCount?: number;
+  onUpdateStatusChange?: (status: UpdateStatus) => void;
+  onBeforeRestart?: () => void;
   onUpdatePrefs: (patch: Partial<LiteCodePrefs>) => void;
   onClose: () => void;
   onOpenAccount: () => void;
   onOpenSkills: () => void;
 }
 
-type Section = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+type Section = SettingsSection;
 
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor className="size-3.5" /> },
@@ -58,12 +65,20 @@ export function SettingsDialog({
   skills,
   skillsDir,
   prefs,
+  initialSection = 'general',
+  updateStatus,
+  activeWorkingCount = 0,
+  onUpdateStatusChange,
+  onBeforeRestart,
   onUpdatePrefs,
   onClose,
   onOpenAccount,
   onOpenSkills,
 }: SettingsDialogProps) {
-  const [section, setSection] = useState<Section>('general');
+  const [section, setSection] = useState<Section>(initialSection);
+  useEffect(() => {
+    setSection(initialSection);
+  }, [initialSection]);
   const [notif, setNotif] = useState(
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
   );
@@ -111,7 +126,10 @@ export function SettingsDialog({
               )}
             >
               {s.icon}
-              {s.label}
+              <span className="flex-1 truncate">{s.label}</span>
+              {s.id === 'about' && updateStatus?.update_available && (
+                <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+              )}
             </button>
           ))}
         </nav>
@@ -310,21 +328,284 @@ export function SettingsDialog({
           )}
 
           {section === 'about' && (
-            <div className="space-y-2 text-[13px]">
-              <div className="flex items-center gap-2.5">
-                <LiteCodeLogo className="size-7" />
-                <p className="font-medium">
-                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.5 · alpha</span>
-                </p>
-              </div>
-              <p className="text-muted-foreground">
-                Single-binary local orchestrator for coding agents. Each thread runs in its own git worktree.
-              </p>
-            </div>
+            <AboutSection
+              updateStatus={updateStatus ?? null}
+              activeWorkingCount={activeWorkingCount}
+              onUpdateStatusChange={onUpdateStatusChange}
+              onBeforeRestart={onBeforeRestart}
+            />
           )}
         </div>
       </div>
     </Dialog>
+  );
+}
+
+function AboutSection({
+  updateStatus,
+  activeWorkingCount,
+  onUpdateStatusChange,
+  onBeforeRestart,
+}: {
+  updateStatus: UpdateStatus | null;
+  activeWorkingCount: number;
+  onUpdateStatusChange?: (status: UpdateStatus) => void;
+  onBeforeRestart?: () => void;
+}) {
+  const [status, setStatus] = useState<UpdateStatus | null>(updateStatus);
+  const [checking, setChecking] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [restarting, setRestarting] = useState(false);
+  const [doneMsg, setDoneMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (updateStatus) setStatus(updateStatus);
+  }, [updateStatus]);
+
+  useEffect(() => {
+    if (status) return;
+    let cancelled = false;
+    setChecking(true);
+    void api
+      .getUpdateStatus(false)
+      .then((res) => {
+        if (cancelled) return;
+        setStatus(res);
+        onUpdateStatusChange?.(res);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to check for updates');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setChecking(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [status, onUpdateStatusChange]);
+
+  const handleCheck = async () => {
+    setChecking(true);
+    setError(null);
+    setDoneMsg(null);
+    try {
+      const res = await api.getUpdateStatus(true);
+      setStatus(res);
+      onUpdateStatusChange?.(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to check for updates');
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const handleApply = async () => {
+    setUpdating(true);
+    setError(null);
+    setDoneMsg(null);
+    try {
+      const res = await api.applyUpdate();
+      if (!res.updated) {
+        setDoneMsg(`Already on the latest version (v${res.version}).`);
+        setUpdating(false);
+        return;
+      }
+      if (!res.restarting) {
+        setDoneMsg(`Updated to v${res.version}. Restart LiteCode to load the new version.`);
+        setUpdating(false);
+        return;
+      }
+
+      onBeforeRestart?.();
+      setRestarting(true);
+      const targetVersion = res.version;
+      const startedAt = Date.now();
+      let sawDisconnect = false;
+      const poll = async () => {
+        while (Date.now() - startedAt < 30000) {
+          await new Promise((r) => window.setTimeout(r, 600));
+          try {
+            const health = await api.getHealth();
+            if (health.status === 'ok' && (health.version === targetVersion || sawDisconnect)) {
+              window.location.reload();
+              return;
+            }
+          } catch {
+            sawDisconnect = true;
+          }
+        }
+        window.location.reload();
+      };
+      void poll();
+    } catch (err) {
+      setUpdating(false);
+      setRestarting(false);
+      setError(err instanceof Error ? err.message : 'Update failed');
+    }
+  };
+
+  const currentVersion = status?.current_version || '0.1.6';
+
+  return (
+    <div className="space-y-4 text-[13px]">
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <LiteCodeLogo className="size-7" />
+          <div>
+            <p className="font-medium">
+              LiteCode <span className="font-mono text-xs text-muted-foreground">v{currentVersion}</span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Single-binary local orchestrator for coding agents.
+            </p>
+          </div>
+        </div>
+        <Button
+          variant="outline"
+          size="xs"
+          disabled={checking || updating || restarting}
+          onClick={() => void handleCheck()}
+        >
+          <RefreshCw className={cn('size-3.5', checking && 'animate-spin')} />
+          {checking ? 'Checking…' : 'Check for updates'}
+        </Button>
+      </div>
+
+      {error && (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {error}
+        </div>
+      )}
+
+      {doneMsg && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-400">
+          {doneMsg}
+        </div>
+      )}
+
+      {status && !status.update_available && !error && (
+        <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3.5 py-3 text-xs">
+          <div className="flex items-center gap-2 text-foreground">
+            <Check className="size-4 text-emerald-500" />
+            <span>LiteCode is up to date (v{currentVersion}).</span>
+          </div>
+          {status.release_url && (
+            <a
+              href={status.release_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-muted-foreground hover:text-foreground"
+            >
+              Release notes
+              <ExternalLink className="size-3" />
+            </a>
+          )}
+        </div>
+      )}
+
+      {status?.update_available && (
+        <div className="space-y-3 rounded-lg border border-emerald-500/30 bg-emerald-500/8 p-3.5 text-xs">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2 font-medium text-foreground">
+                <span>LiteCode v{status.latest_version} is available</span>
+                <Badge variant="outline" className="border-emerald-500/40 text-emerald-400">
+                  New
+                </Badge>
+              </div>
+              {status.asset_size ? (
+                <p className="mt-0.5 text-[11px] text-muted-foreground">
+                  {status.asset_name} · {formatBytes(status.asset_size)} · SHA-256 verified
+                </p>
+              ) : null}
+            </div>
+            {status.release_url && (
+              <a
+                href={status.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex shrink-0 items-center gap-1 text-muted-foreground hover:text-foreground"
+              >
+                Changelog
+                <ExternalLink className="size-3" />
+              </a>
+            )}
+          </div>
+
+          {status.release_notes && (
+            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-md border border-border/60 bg-background/60 p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
+              {status.release_notes}
+            </pre>
+          )}
+
+          {status.can_self_update ? (
+            <div className="space-y-2 pt-0.5">
+              {activeWorkingCount > 0 && (
+                <p className="text-[11px] text-amber-300">
+                  Note: {activeWorkingCount} active {activeWorkingCount === 1 ? 'session' : 'sessions'} will stop when LiteCode restarts.
+                </p>
+              )}
+              <div className="flex items-center gap-2">
+                <Button
+                  size="xs"
+                  disabled={updating || restarting}
+                  onClick={() => void handleApply()}
+                  className="bg-emerald-600 text-white hover:bg-emerald-500"
+                >
+                  {updating || restarting ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  {restarting
+                    ? 'Restarting LiteCode…'
+                    : updating
+                      ? 'Downloading & verifying…'
+                      : `Update to v${status.latest_version} & Restart`}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-2 pt-0.5">
+              {status.read_only_reason && (
+                <p className="text-[11px] text-muted-foreground">{status.read_only_reason}</p>
+              )}
+              {status.deb_url ? (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] text-foreground">Update via terminal (.deb package):</p>
+                  <CopyCommand
+                    command={`curl -fL '${status.deb_url.replace(/'/g, "'\\''")}' -o /tmp/litecode-desktop.deb && sudo dpkg -i /tmp/litecode-desktop.deb`}
+                  />
+                </div>
+              ) : (
+                status.release_url && (
+                  <a
+                    href={status.release_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 font-medium text-emerald-400 hover:underline"
+                  >
+                    Download v{status.latest_version} from GitHub Releases
+                    <ExternalLink className="size-3" />
+                  </a>
+                )
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="space-y-1.5 border-t border-border pt-3 text-xs text-muted-foreground">
+        <div className="font-medium text-foreground">CLI Self-Update</div>
+        <p className="text-[11px]">
+          You can also update a standalone CLI installation anytime from your terminal:
+        </p>
+        <CopyCommand command="litecode -update" />
+      </div>
+    </div>
   );
 }
 

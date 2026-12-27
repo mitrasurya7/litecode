@@ -402,3 +402,24 @@ export interface TTSStatus {
   download_progress: number;
   download_error?: string;
 }
+
+export interface UpdateStatus {
+  current_version: string;
+  latest_version?: string;
+  update_available: boolean;
+  release_url?: string;
+  release_notes?: string;
+  published_at?: string;
+  asset_name?: string;
+  asset_size?: number;
+  deb_url?: string;
+  can_self_update: boolean;
+  read_only_reason?: string;
+  checked_at?: string;
+}
+
+export interface UpdateApplyResponse {
+  updated: boolean;
+  version: string;
+  restarting: boolean;
+}

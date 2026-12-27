@@ -19,6 +19,8 @@ import type {
   SessionFilesResponse,
   Skill,
   SkillsResponse,
+  UpdateApplyResponse,
+  UpdateStatus,
   UploadedAttachment,
   VoiceLanguage,
   VoiceStatus,
@@ -92,6 +94,14 @@ export const api = {
     }),
   quitApp: () =>
     request<void>('/api/app/quit', {
+      method: 'POST',
+    }),
+  getHealth: () =>
+    request<{ status: string; service: string; version?: string }>('/api/health'),
+  getUpdateStatus: (force = false) =>
+    request<UpdateStatus>(force ? '/api/update/status?force=1' : '/api/update/status'),
+  applyUpdate: () =>
+    request<UpdateApplyResponse>('/api/update/apply', {
       method: 'POST',
     }),
   uploadAttachment: async (file: File): Promise<UploadedAttachment> => {

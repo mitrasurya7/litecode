@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent,
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpCircle,
   Brain,
   ChevronRight,
   Copy,
@@ -35,6 +36,7 @@ import {
   type ACPStatus,
   type Session,
   type SessionStatus,
+  type UpdateStatus,
   type Workspace,
 } from '../types/api';
 
@@ -45,6 +47,7 @@ interface ThreadSidebarProps {
   selectedSessionId: string | null;
   selectedWorkspaceId: string | null;
   acpStatus: ACPStatus | null;
+  updateStatus?: UpdateStatus | null;
   pinnedIds: string[];
   archivedIds: string[];
   onTogglePin: (id: string) => void;
@@ -61,6 +64,7 @@ interface ThreadSidebarProps {
   onOpenSkills: () => void;
   activeSkillsCount?: number;
   onOpenSettings: () => void;
+  onOpenUpdate?: () => void;
   onCollapse: () => void;
 }
 
@@ -100,6 +104,7 @@ export function ThreadSidebar({
   selectedSessionId,
   selectedWorkspaceId,
   acpStatus,
+  updateStatus,
   pinnedIds,
   archivedIds,
   onTogglePin,
@@ -116,6 +121,7 @@ export function ThreadSidebar({
   onOpenSkills,
   activeSkillsCount = 0,
   onOpenSettings,
+  onOpenUpdate,
   onCollapse,
 }: ThreadSidebarProps) {
   const [query, setQuery] = useState('');
@@ -787,6 +793,24 @@ export function ThreadSidebar({
         )}
       </div>
 
+      {updateStatus?.update_available && (
+        <div className="mx-2 mb-1.5 flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs">
+          <div className="flex min-w-0 items-center gap-1.5 text-emerald-400">
+            <ArrowUpCircle className="size-3.5 shrink-0" />
+            <span className="truncate font-medium">
+              v{updateStatus.latest_version} available
+            </span>
+          </div>
+          <Button
+            size="xs"
+            onClick={onOpenUpdate ?? onOpenSettings}
+            className="h-6 shrink-0 bg-emerald-600 px-2 text-[11px] text-white hover:bg-emerald-500"
+          >
+            Update
+          </Button>
+        </div>
+      )}
+
       {/* Footer */}
       <div className="flex items-center justify-between gap-1 border-t border-sidebar-border p-2">
         <Button variant="ghost" size="sm" onClick={onOpenAccount} title="Isolated ACP account" className="min-w-0">
@@ -820,8 +844,17 @@ export function ThreadSidebar({
               </span>
             )}
           </Button>
-          <Button variant="ghost" size="icon-sm" title="Settings" onClick={onOpenSettings}>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            title={updateStatus?.update_available ? `Settings (Update v${updateStatus.latest_version} available)` : 'Settings'}
+            onClick={onOpenSettings}
+            className="relative"
+          >
             <Settings className="size-4" />
+            {updateStatus?.update_available && (
+              <span className="absolute right-1 top-1 size-1.5 rounded-full bg-emerald-500" />
+            )}
           </Button>
         </div>
       </div>

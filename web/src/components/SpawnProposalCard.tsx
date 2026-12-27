@@ -37,9 +37,9 @@ export function parseSpawnProposals(
           const title = typeof rec.title === 'string' ? rec.title.trim() : '';
           const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
           const role = typeof rec.role === 'string' ? rec.role.trim() : undefined;
-          if (!repo || !prompt) continue;
-          if (allowed && !allowed.has(repo)) continue;
-          tasks.push({ repo, title: title || `Edit ${repo}`, prompt, role });
+          if (!prompt) continue;
+          if (repo && allowed && !allowed.has(repo)) continue;
+          tasks.push({ repo, title: title || (repo ? `Edit ${repo}` : role || 'Sub-agent'), prompt, role });
           found++;
         }
         return found > 0 ? '' : full;
@@ -83,9 +83,9 @@ export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) 
     setError(null);
     try {
       const reqs: CreateSubagentRequest[] = chosen.map((t) => ({
-        repo_subpath: t.repo,
+        ...(t.repo ? { repo_subpath: t.repo } : {}),
         title: t.title,
-        role: t.role || t.repo,
+        role: t.role || t.repo || t.title,
         prompt: t.prompt,
         use_worktree: useWorktree,
         inherit_context: true,
@@ -147,10 +147,16 @@ export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) 
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded bg-accent px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground">
-                      <FolderGit2 className="size-3 text-muted-foreground" />
-                      {t.repo}
-                    </span>
+                    {t.repo ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-accent px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-foreground">
+                        <FolderGit2 className="size-3 text-muted-foreground" />
+                        {t.repo}
+                      </span>
+                    ) : t.role ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-accent px-1.5 py-0.5 text-[10.5px] font-medium text-foreground">
+                        {t.role}
+                      </span>
+                    ) : null}
                     <span className="font-medium text-foreground">{t.title}</span>
                   </div>
                   <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[11.5px] text-muted-foreground">

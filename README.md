@@ -139,6 +139,8 @@ litecode
 | `-remote-token` | `""` | Bearer token for remote access (e.g. via Tailscale Serve); overrides stored token (or set `LITECODE_REMOTE_TOKEN`). |
 | `-pair` | `false` | Ensure a remote pairing token exists, print pairing JSON for mobile setup, and exit. |
 | `-remote-url` | `""` | Optional public URL (e.g. `https://<host>.<tailnet>.ts.net`) saved with `-pair`. |
+| `-update` | `false` | Check GitHub Releases, verify SHA-256 checksum, self-update the LiteCode binary in-place, and exit. |
+| `-version` | `false` | Print the installed LiteCode version and exit. |
 
 Example:
 ```bash

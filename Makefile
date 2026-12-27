@@ -1,9 +1,9 @@
 .PHONY: web build build-desktop build-deb build-linux build-darwin build-windows build-all run test tidy clean
 
-VERSION ?= 0.1.5
+VERSION ?= 0.1.6
 BINARY := bin/litecode
 MAIN   := ./cmd/server
-LDFLAGS := -trimpath -ldflags="-s -w"
+LDFLAGS := -trimpath -ldflags="-s -w -X litecode/internal/api.Version=$(VERSION)"
 
 web:
 	npm --prefix web run build

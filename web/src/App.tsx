@@ -43,7 +43,7 @@ import { DiffViewer } from './features/DiffViewer';
 import { FileViewer } from './features/FileViewer';
 import { InspectorPanel } from './features/InspectorPanel';
 import { NewThreadComposer } from './features/NewThreadComposer';
-import { SettingsDialog } from './features/SettingsDialog';
+import { SettingsDialog, type SettingsSection } from './features/SettingsDialog';
 import { SkillsModal } from './features/SkillsModal';
 import { SubagentModal } from './features/SubagentModal';
 import { TerminalPanel } from './features/TerminalPanel';
@@ -62,6 +62,7 @@ import {
   type ShellInfo,
   type Skill,
   type SkillTemplate,
+  type UpdateStatus,
   type Workspace,
 } from './types/api';
 
@@ -515,6 +516,8 @@ export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [showSkillsModal, setShowSkillsModal] = useState(false);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillTemplates, setSkillTemplates] = useState<SkillTemplate[]>([]);
@@ -607,6 +610,26 @@ export function App() {
     });
     void loadACPStatus();
   }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
+
+  // Check for application updates silently in the background after startup.
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => {
+      void api
+        .getUpdateStatus(false)
+        .then((res) => {
+          if (!cancelled) setUpdateStatus(res);
+        })
+        .catch(() => {});
+    };
+    const bootTimer = window.setTimeout(check, 1500);
+    const interval = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(bootTimer);
+      window.clearInterval(interval);
+    };
+  }, []);
 
   // Poll session states lightly only while any session is actively working or
   // waiting on an approval, so idle/finished threads don't keep polling.
@@ -1142,6 +1165,7 @@ export function App() {
           selectedSessionId={selectedSessionId}
           selectedWorkspaceId={activeWorkspaceId}
           acpStatus={acpStatus}
+          updateStatus={updateStatus}
           pinnedIds={prefs.pinnedIds}
           archivedIds={prefs.archivedIds}
           onTogglePin={(id) => toggleId('pinnedIds', id)}
@@ -1171,7 +1195,14 @@ export function App() {
             void loadSkills();
           }}
           activeSkillsCount={activeSkillsCount}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => {
+            setSettingsSection('general');
+            setShowSettings(true);
+          }}
+          onOpenUpdate={() => {
+            setSettingsSection('about');
+            setShowSettings(true);
+          }}
           onCollapse={() => setSidebarOpen(false)}
         />
       </div>
@@ -1844,6 +1875,19 @@ export function App() {
           skills={skills}
           skillsDir={skillsDir}
           prefs={prefs}
+          initialSection={settingsSection}
+          updateStatus={updateStatus}
+          activeWorkingCount={
+            sessions.filter(
+              (s) =>
+                isSessionWorking(s, workingSessionIds) ||
+                (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
+            ).length
+          }
+          onUpdateStatusChange={setUpdateStatus}
+          onBeforeRestart={() => {
+            quittingRef.current = true;
+          }}
           onUpdatePrefs={updatePrefs}
           onClose={() => setShowSettings(false)}
           onOpenAccount={() => {

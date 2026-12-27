@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-28
+
+### Added
+
+- Self-updater backend (`GET /api/update/status`, `POST /api/update/apply`, `-update` and `-version` CLI flags) with SHA-256 `checksums.txt` verification, atomic cross-platform binary replacement, and graceful process restart.
+- Web UI background update detection with a sidebar **Update** notification badge and a **Settings → About** one-click **Update & Restart** flow.
+- GitHub Actions `Release` workflow (`.github/workflows/release.yml`) that builds Linux, macOS, Windows, and `.deb` artifacts with `checksums.txt` on `v*` tag pushes.
+- GitLab Merge Request creation and status integration via the `glab` CLI.
+
 ## [0.1.5] - 2026-12-28
 
 ### Added
@@ -54,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/mitrasurya7/litecode/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/mitrasurya7/litecode/releases/tag/v0.1.4

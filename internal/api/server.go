@@ -49,6 +49,10 @@ type Server struct {
 
 	quitMu sync.RWMutex
 	quitFn func()
+
+	updater   *updater
+	restartMu sync.RWMutex
+	restartFn func()
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -88,6 +92,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		acpMgr:      acpMgr,
 		liveBrowser: liveBrowser,
 		lifecycle:   newLifecycleTracker(),
+		updater:     newUpdater(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -104,6 +109,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/update/status", s.handleUpdateStatus)
 		r.Group(func(r chi.Router) {
 			r.Use(localOnly)
 			r.Get("/remote/pairing", s.handleGetRemotePairing)
@@ -111,6 +117,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 			r.Delete("/remote/token", s.handleDeleteRemoteToken)
 			r.Post("/remote/tailscale", s.handleStartTailscaleServe)
 			r.Post("/app/quit", s.handleAppQuit)
+			r.Post("/update/apply", s.handleUpdateApply)
 		})
 		r.Get("/settings", s.handleGetSettings)
 		r.Put("/settings", s.handlePutSettings)
@@ -282,6 +289,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "ok",
 		"service": "litecode",
+		"version": Version,
 	})
 }
 
@@ -914,9 +922,11 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 	return wsPath
 }
 
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. Instead, explain your plan and emit a fenced ```litecode-spawn block so LiteCode can spawn visible isolated child threads for approval:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
+
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
-		return ""
+		return singleRepoSpawnInstruction
 	}
 	subRepos := git.DiscoverSubRepos(ctx, ws.RepoPath)
 	if len(subRepos) == 0 {
