@@ -9,6 +9,10 @@ A lightweight local orchestrator for running AI coding agents (**Google Antigrav
 - **Stack:** Go (`chi`, `creack/pty`, CGO-free `modernc.org/sqlite`) + React 19 + Vite + TypeScript + Tailwind CSS (embedded via `//go:embed`).
 - **Lightweight targets:** `< 40 MB` idle RAM, `< 200 ms` startup, `< 25 MB` single binary.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="LiteCode UI Screenshot" width="100%" />
+</p>
+
 ## Key Features
 
 - **Local Mode & Isolated Git Worktrees** — Defaults to local mode (including non-git folders, with optional in-app `git init`). Switch to isolated worktrees (`.litecode/worktrees/<session-id>`) per thread, including multi-repo subfolder worktrees and spawn approval cards.
