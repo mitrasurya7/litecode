@@ -4,6 +4,11 @@
 
 <h1 align="center">LiteCode</h1>
 
+<p align="center">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-green.svg"></a>
+  <a href="CONTRIBUTING.md"><img alt="Contributing" src="https://img.shields.io/badge/contributing-guide-blue.svg"></a>
+</p>
+
 A lightweight local orchestrator for running AI coding agents (**Google Antigravity `agy`**, **Claude Code**, **Codex**, or a local shell) in **local mode** or **isolated `git worktree`s** inside a **single native binary**—no Electron or Chromium required.
 
 - **Stack:** Go (`chi`, `creack/pty`, CGO-free `modernc.org/sqlite`) + React 19 + Vite + TypeScript + Tailwind CSS (embedded via `//go:embed`).
@@ -173,3 +178,9 @@ LiteCode/
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Contributing
+
+Contributions are welcome! Please read the [CONTRIBUTING](CONTRIBUTING.md)
+guide first. It covers setup, conventions, testing, and our pull request
+checklist. See the [CHANGELOG](CHANGELOG.md) for release history.
