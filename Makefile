@@ -1,6 +1,6 @@
 .PHONY: web build build-desktop build-deb build-linux build-darwin build-windows build-all run test tidy clean
 
-VERSION ?= 0.1.4
+VERSION ?= 0.1.5
 BINARY := bin/litecode
 MAIN   := ./cmd/server
 LDFLAGS := -trimpath -ldflags="-s -w"

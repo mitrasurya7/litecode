@@ -314,7 +314,7 @@ export function SettingsDialog({
               <div className="flex items-center gap-2.5">
                 <LiteCodeLogo className="size-7" />
                 <p className="font-medium">
-                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.4 · alpha</span>
+                  LiteCode <span className="font-mono text-xs text-muted-foreground">v0.1.5 · alpha</span>
                 </p>
               </div>
               <p className="text-muted-foreground">
