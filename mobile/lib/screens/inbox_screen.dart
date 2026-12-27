@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import '../notifications.dart';
 import '../theme.dart';
 import '../widgets/litecode_logo.dart';
 import '../widgets/pickers.dart';
@@ -33,6 +34,11 @@ class _InboxScreenState extends State<InboxScreen> {
   bool _loading = true;
   String? _error;
   Timer? _pollTimer;
+  bool _hasInitialPoll = false;
+  final Set<String> _prevActiveIds = {};
+  final Map<String, int> _prevPendingCounts = {};
+  String? _openSessionId;
+  String? _pendingTapSessionId;
 
   String get _serverHost {
     final uri = Uri.tryParse(widget.api.config.normalizedUrl);
@@ -43,6 +49,13 @@ class _InboxScreenState extends State<InboxScreen> {
   @override
   void initState() {
     super.initState();
+    LocalNotifications.setTapHandler(_handleNotificationTap);
+    LocalNotifications.requestPermission();
+    LocalNotifications.consumeInitialSessionId().then((sid) {
+      if (sid != null && sid.isNotEmpty) {
+        _handleNotificationTap(sid);
+      }
+    });
     _refresh();
     _pollTimer = Timer.periodic(
       const Duration(seconds: 6),
@@ -52,9 +65,70 @@ class _InboxScreenState extends State<InboxScreen> {
 
   @override
   void dispose() {
+    LocalNotifications.setTapHandler(null);
     _pollTimer?.cancel();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _handleNotificationTap(String sessionId) {
+    if (!mounted) return;
+    if (_openSessionId == sessionId) return;
+    for (final s in _sessions) {
+      if (s.id == sessionId) {
+        _openSession(s);
+        return;
+      }
+    }
+    _pendingTapSessionId = sessionId;
+    _refresh(silent: true);
+  }
+
+  void _processNotificationTransitions(List<Session> sessions) {
+    final nextActive = <String>{};
+    final nextPending = <String, int>{};
+
+    for (final s in sessions) {
+      final pendingCount = s.pendingApprovalCount > 0
+          ? s.pendingApprovalCount
+          : (s.needsApproval ? 1 : 0);
+      if (s.isActive) nextActive.add(s.id);
+      if (pendingCount > 0) nextPending[s.id] = pendingCount;
+
+      if (!_hasInitialPoll) continue;
+
+      final prevPending = _prevPendingCounts[s.id] ?? 0;
+      final wasActive = _prevActiveIds.contains(s.id);
+
+      if (pendingCount > prevPending && _openSessionId != s.id) {
+        LocalNotifications.showPermissionNeeded(
+          sessionId: s.id,
+          title: s.title,
+          detail: s.pendingApproval,
+        );
+      } else if (pendingCount == 0 && prevPending > 0) {
+        LocalNotifications.cancelPermission(s.id);
+      }
+
+      if (wasActive &&
+          !s.isActive &&
+          pendingCount == 0 &&
+          (s.status == 'completed' || s.status == 'idle') &&
+          _openSessionId != s.id) {
+        LocalNotifications.showSessionCompleted(
+          sessionId: s.id,
+          title: s.title,
+        );
+      }
+    }
+
+    _hasInitialPoll = true;
+    _prevActiveIds
+      ..clear()
+      ..addAll(nextActive);
+    _prevPendingCounts
+      ..clear()
+      ..addAll(nextPending);
   }
 
   Future<void> _refresh({bool silent = false}) async {
@@ -70,12 +144,25 @@ class _InboxScreenState extends State<InboxScreen> {
         widget.api.listWorkspaces(),
       ]);
       if (!mounted) return;
+      final nextSessions = results[0] as List<Session>;
+      final nextWorkspaces = results[1] as List<Workspace>;
+      _processNotificationTransitions(nextSessions);
       setState(() {
-        _sessions = results[0] as List<Session>;
-        _workspaces = results[1] as List<Workspace>;
+        _sessions = nextSessions;
+        _workspaces = nextWorkspaces;
         _error = null;
         _loading = false;
       });
+      final tapId = _pendingTapSessionId;
+      if (tapId != null) {
+        _pendingTapSessionId = null;
+        for (final s in nextSessions) {
+          if (s.id == tapId) {
+            _openSession(s);
+            break;
+          }
+        }
+      }
     } on ApiException catch (e) {
       if (!mounted) return;
       setState(() {
@@ -96,11 +183,17 @@ class _InboxScreenState extends State<InboxScreen> {
   }
 
   Future<void> _openSession(Session session) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(
-        builder: (_) => SessionScreen(api: widget.api, session: session),
-      ),
-    );
+    _openSessionId = session.id;
+    LocalNotifications.cancelPermission(session.id);
+    try {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => SessionScreen(api: widget.api, session: session),
+        ),
+      );
+    } finally {
+      if (_openSessionId == session.id) _openSessionId = null;
+    }
     if (mounted) _refresh(silent: true);
   }
 
@@ -328,7 +421,7 @@ class _InboxScreenState extends State<InboxScreen> {
     PickerModel? selectedModel =
         launchModels.isNotEmpty ? launchModels.first : null;
     String selectedPermission = 'approval-required';
-    bool useWorktree = true;
+    bool useWorktree = false;
 
     final titleCtrl = TextEditingController();
     final promptCtrl = TextEditingController();
@@ -410,6 +503,11 @@ class _InboxScreenState extends State<InboxScreen> {
                         setSheetState(() {
                           selectedWs = v;
                           selectedSubpath = null;
+                          final nextWs = findWs(v);
+                          if (v == kResearchWorkspaceId ||
+                              !(nextWs?.isGitRepo ?? false)) {
+                            useWorktree = false;
+                          }
                         });
                       }
                     },
@@ -578,9 +676,9 @@ class _InboxScreenState extends State<InboxScreen> {
                                 prompt: prompt,
                                 modelId: selectedModel?.rawModelId,
                                 permissionMode: selectedPermission,
-                                useWorktree: selectedWs == kResearchWorkspaceId
-                                    ? false
-                                    : useWorktree,
+                                useWorktree: selectedWs != kResearchWorkspaceId &&
+                                    (wsObj?.isGitRepo ?? false) &&
+                                    useWorktree,
                               );
                               if (ctx.mounted) Navigator.of(ctx).pop(sess);
                             } on ApiException catch (e) {
