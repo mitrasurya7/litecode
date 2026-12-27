@@ -165,7 +165,7 @@ func TestSessionFilesAndFileSecurity(t *testing.T) {
 		t.Fatalf("expected 415 for non-image raw preview, got %d", resp.StatusCode)
 	}
 
-	// 7. Search files matches nested path.
+	// 7. Search files matches nested file paths and folders.
 	resp, err = http.Get(srv.URL + "/api/sessions/" + sess.ID + "/search-files?q=hello")
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET search-files: status=%v err=%v", resp.StatusCode, err)
@@ -175,6 +175,53 @@ func TestSessionFilesAndFileSecurity(t *testing.T) {
 	resp.Body.Close()
 	if len(searchResp.Entries) != 1 || searchResp.Entries[0].Path != "src/hello.go" {
 		t.Fatalf("expected [src/hello.go], got %+v", searchResp.Entries)
+	}
+
+	resp, err = http.Get(srv.URL + "/api/sessions/" + sess.ID + "/search-files?q=src")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET search-files folder: status=%v err=%v", resp.StatusCode, err)
+	}
+	var folderSearchResp sessionFilesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&folderSearchResp)
+	resp.Body.Close()
+	if len(folderSearchResp.Entries) == 0 || folderSearchResp.Entries[0].Path != "src/" || !folderSearchResp.Entries[0].IsDir {
+		t.Fatalf("expected src/ dir first, got %+v", folderSearchResp.Entries)
+	}
+
+	// 7b. Workspace search-files works before a session exists and rejects escaping subpath.
+	if err := os.MkdirAll(filepath.Join(repoDir, "pkg"), 0o755); err != nil {
+		t.Fatalf("mkdir pkg: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "pkg", "util.go"), []byte("package pkg\n"), 0o644); err != nil {
+		t.Fatalf("write util.go: %v", err)
+	}
+	resp, err = http.Get(srv.URL + "/api/workspaces/" + ws.ID + "/search-files?q=pkg")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET workspace search-files: status=%v err=%v", resp.StatusCode, err)
+	}
+	var wsSearchResp sessionFilesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&wsSearchResp)
+	resp.Body.Close()
+	if len(wsSearchResp.Entries) == 0 || wsSearchResp.Entries[0].Path != "pkg/" || !wsSearchResp.Entries[0].IsDir {
+		t.Fatalf("expected pkg/ dir first from workspace search, got %+v", wsSearchResp.Entries)
+	}
+	resp, err = http.Get(srv.URL + "/api/workspaces/" + ws.ID + "/search-files?q=util&subpath=" + url.QueryEscape("pkg"))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET workspace search-files subpath: status=%v err=%v", resp.StatusCode, err)
+	}
+	var wsSubSearchResp sessionFilesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&wsSubSearchResp)
+	resp.Body.Close()
+	if len(wsSubSearchResp.Entries) == 0 || wsSubSearchResp.Entries[0].Path != "util.go" {
+		t.Fatalf("expected util.go from subpath search, got %+v", wsSubSearchResp.Entries)
+	}
+	resp, err = http.Get(srv.URL + "/api/workspaces/" + ws.ID + "/search-files?subpath=" + url.QueryEscape("../"))
+	if err != nil {
+		t.Fatalf("GET workspace search-files escape: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for escaping subpath, got %d", resp.StatusCode)
 	}
 
 	// 8. Update existing file succeeds and persists content.

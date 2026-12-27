@@ -139,6 +139,7 @@ export interface UploadedAttachment {
   size: number;
   mime_type: string;
   url: string;
+  sha256?: string;
 }
 
 export type WsClientMessage =

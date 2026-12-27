@@ -213,6 +213,13 @@ export const api = {
     const qs = subpath ? `?subpath=${encodeURIComponent(subpath)}` : '';
     return request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches${qs}`);
   },
+  searchWorkspaceFiles: (workspaceId: string, query: string, subpath?: string) => {
+    const params = new URLSearchParams({ q: query });
+    if (subpath) params.set('subpath', subpath);
+    return request<SessionFilesResponse>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/search-files?${params.toString()}`,
+    );
+  },
   listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
   listSessionShells: (id: string) =>
     request<{ shells: import('./types/api').SessionShell[] }>(

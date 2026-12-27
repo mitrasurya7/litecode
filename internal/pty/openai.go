@@ -544,7 +544,7 @@ func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (
 			return "error: command is required", "failed"
 		}
 		if p.openaiNeedsApproval(name) {
-			allowed, err := p.openaiRequestPermission(ctx, "run_command", command)
+			allowed, err := p.openaiRequestPermission(ctx, "Run "+command, command)
 			if err != nil {
 				return "error: permission cancelled", "failed"
 			}
@@ -725,6 +725,43 @@ func (p *ACPProcess) openaiStreamChat(ctx context.Context, model string, message
 	return textBuf.String(), calls, usageEv, nil
 }
 
+func formatOpenAIToolTitle(tc openAIToolCall) string {
+	name := strings.TrimSpace(tc.Function.Name)
+	var in struct {
+		Command string `json:"command"`
+		Path    string `json:"path"`
+	}
+	_ = json.Unmarshal([]byte(tc.Function.Arguments), &in)
+
+	switch name {
+	case "run_command":
+		if cmd := strings.TrimSpace(in.Command); cmd != "" {
+			return "Run " + cmd
+		}
+		return "Run command"
+	case "read_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Read " + filepath.Base(p)
+		}
+		return "Read file"
+	case "write_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Write " + filepath.Base(p)
+		}
+		return "Write file"
+	case "edit_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Edit " + filepath.Base(p)
+		}
+		return "Edit file"
+	default:
+		if name != "" {
+			return name
+		}
+		return "tool"
+	}
+}
+
 func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	p.mu.Lock()
@@ -783,10 +820,7 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 		}
 
 		for _, tc := range calls {
-			title := tc.Function.Name
-			if title == "" {
-				title = "tool"
-			}
+			title := formatOpenAIToolTitle(tc)
 			p.emit(ACPEvent{
 				Type:   "tool_call",
 				ID:     tc.ID,

@@ -167,6 +167,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/workspaces", s.handleListWorkspaces)
 		r.Post("/workspaces", s.handleCreateWorkspace)
 		r.Get("/workspaces/{id}/branches", s.handleWorkspaceBranches)
+		r.Get("/workspaces/{id}/search-files", s.handleWorkspaceSearchFiles)
 		r.Delete("/workspaces/{id}", s.handleDeleteWorkspace)
 
 		r.Get("/sessions", s.handleListSessions)

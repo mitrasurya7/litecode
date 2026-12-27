@@ -420,6 +420,12 @@ export function formatPromptWithAttachments(prompt: string, attachments: Uploade
   return text ? `${text}\n\n${lines.join('\n')}` : lines.join('\n');
 }
 
+async function hashImageFile(file: File): Promise<string | null> {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 interface Suggestion {
   key: string;
   label: string;
@@ -483,6 +489,10 @@ interface ComposerProps {
   placeholder: string;
   /** Enables @file search against the active session worktree. */
   sessionId?: string;
+  /** Enables @file/@folder search against the selected workspace before a session exists. */
+  workspaceId?: string;
+  /** Optional subfolder inside workspaceId for @file/@folder search. */
+  workspaceSubpath?: string;
   /** Installed global & workspace skills for @mention autocomplete and active badge. */
   skills?: Skill[];
   /** Available AI models for @mention switching / sub-agent delegation. */
@@ -520,6 +530,8 @@ export function Composer({
   onSubmit,
   placeholder,
   sessionId,
+  workspaceId,
+  workspaceSubpath,
   skills = [],
   models = [],
   delegatesSubagent = false,
@@ -563,9 +575,9 @@ export function Composer({
     return t;
   }, [value, cursor, disabled, dismissedAt]);
 
-  // Fetch worktree files for @ mentions when inside an active session.
+  // Fetch worktree or workspace files/folders for @ mentions.
   useEffect(() => {
-    if (!trigger || trigger.kind !== 'at' || !sessionId) {
+    if (!trigger || trigger.kind !== 'at' || (!sessionId && !workspaceId)) {
       setFileResults([]);
       setSearchingFiles(false);
       return;
@@ -573,8 +585,10 @@ export function Composer({
     let cancelled = false;
     setSearchingFiles(true);
     const timer = window.setTimeout(() => {
-      void api
-        .searchSessionFiles(sessionId, trigger.query)
+      const req = sessionId
+        ? api.searchSessionFiles(sessionId, trigger.query)
+        : api.searchWorkspaceFiles(workspaceId!, trigger.query, workspaceSubpath);
+      void req
         .then((res) => {
           if (!cancelled) setFileResults(res.entries ?? []);
         })
@@ -589,7 +603,7 @@ export function Composer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [trigger?.kind, trigger?.query, sessionId]);
+  }, [trigger?.kind, trigger?.query, sessionId, workspaceId, workspaceSubpath]);
 
   const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
 
@@ -680,6 +694,7 @@ export function Composer({
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
   const pendingIndicesRef = useRef<Set<number>>(new Set());
+  const pendingHashesRef = useRef<Set<string>>(new Set());
   const selectionRef = useRef<{ start: number; end: number }>({
     start: value.length,
     end: value.length,
@@ -842,21 +857,54 @@ export function Composer({
   async function uploadImageFiles(files: File[]) {
     if (!onAttachmentsChange || files.length === 0) return;
     setAttachError(null);
+    const hashed = await Promise.all(
+      files.map(async (file) => ({ file, hash: await hashImageFile(file) })),
+    );
+    const seen = new Set<string>(pendingHashesRef.current);
+    for (const a of attachmentsRef.current) {
+      if (a.sha256) seen.add(a.sha256);
+    }
+    const unique: { file: File; hash: string | null }[] = [];
+    let skipped = 0;
+    for (const item of hashed) {
+      if (item.hash && seen.has(item.hash)) {
+        skipped += 1;
+        continue;
+      }
+      if (item.hash) seen.add(item.hash);
+      unique.push(item);
+    }
+    if (skipped > 0) {
+      setAttachError(
+        unique.length === 0
+          ? 'This image is already attached.'
+          : 'Duplicate images were skipped.',
+      );
+    }
+    if (unique.length === 0) return;
+
     const startIdx = nextImageIndex(
       valueRef.current,
       attachmentsRef.current,
       pendingIndicesRef.current,
     );
-    const entries = files.map((file, offset) => ({ file, index: startIdx + offset }));
-    for (const { index } of entries) pendingIndicesRef.current.add(index);
+    const entries = unique.map(({ file, hash }, offset) => ({
+      file,
+      hash,
+      index: startIdx + offset,
+    }));
+    for (const { index, hash } of entries) {
+      pendingIndicesRef.current.add(index);
+      if (hash) pendingHashesRef.current.add(hash);
+    }
     setPendingIndices(Array.from(pendingIndicesRef.current));
     insertAtCursor(entries.map((entry) => imagePlaceholderToken(entry.index)).join(' '), true);
     setUploadingCount((c) => c + entries.length);
-    for (const { file, index } of entries) {
+    for (const { file, hash, index } of entries) {
       try {
         const uploaded = await api.uploadAttachment(file);
         if (new RegExp(`\\b${imagePlaceholderToken(index)}\\b`).test(valueRef.current)) {
-          appendAttachment(uploaded, index);
+          appendAttachment({ ...uploaded, sha256: uploaded.sha256 ?? hash ?? undefined }, index);
         }
       } catch (err) {
         const cleaned = removeImageToken(valueRef.current, index);
@@ -867,6 +915,7 @@ export function Composer({
         setAttachError(err instanceof Error ? err.message : 'Failed to upload image');
       } finally {
         pendingIndicesRef.current.delete(index);
+        if (hash) pendingHashesRef.current.delete(hash);
         setPendingIndices(Array.from(pendingIndicesRef.current));
         setUploadingCount((c) => Math.max(0, c - 1));
       }
@@ -930,6 +979,14 @@ export function Composer({
         .pasteClipboardImage()
         .then((uploaded) => {
           if (uploaded) {
+            if (
+              uploaded.sha256 &&
+              (pendingHashesRef.current.has(uploaded.sha256) ||
+                attachmentsRef.current.some((a) => a.sha256 === uploaded.sha256))
+            ) {
+              setAttachError('This image is already attached.');
+              return;
+            }
             const idx = nextImageIndex(
               valueRef.current,
               attachmentsRef.current,
