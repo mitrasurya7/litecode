@@ -11,18 +11,22 @@ performance budgets, and conventions we care about.
 
 ### Prerequisites
 
-- **Go** 1.26+
-- **Node.js** 18+ & **npm**
+- **Go** 1.26+ (plus a C compiler like `gcc` or `clang` to run `make test` with `-race`)
+- **Node.js** 20.19+ or 22+ & **npm** (CI runs on Node 22)
 - **Git**
-- Optional: agent CLIs (`agy`, `claude`, `codex`) and the `gh` CLI for PR features.
+- Optional:
+  - Agent CLIs (`agy`, `claude`, `codex`) and the `gh` CLI for PR features.
+  - **Flutter** SDK if working on `mobile/`.
+  - `libgtk-3-0` & `libwebkit2gtk-4.1-0` dev headers on Linux if building the optional `cmd/desktop` Wails wrapper.
 
 ### First-time setup
 
 ```bash
 git clone <your-fork-url>
-cd litecode
+cd LiteCode
 
-# Build the frontend once (required before `make run`)
+# Install frontend dependencies and build web/dist (required before `go run` / `go test`)
+npm --prefix web ci
 make web
 
 # Start the Go server
@@ -48,36 +52,43 @@ npm --prefix web run dev   # http://localhost:5173
    ```bash
    git checkout -b feat/your-feature
    ```
-3. **Make your change** — follow the [conventions](#conventions-and-guidelines) below.
-4. **Test** — run the checks in [Testing](#testing-and-verification).
+3. **Make your change** — follow the [conventions](#conventions--guidelines) below.
+4. **Test** — run the checks in [Testing](#testing--verification).
 5. **Commit with a clear message**, then open a pull request against `main`.
 
 ### Pull Request Checklist
 
 - [ ] Branch is based on the latest `main`.
 - [ ] Change matches an open issue or is clearly motivated in the PR description.
-- [ ] Backend + frontend changes keep the JSON API aligned (see [API alignment](#api-and-types)).
+- [ ] Backend, frontend, and mobile changes keep JSON payloads aligned (see [API alignment](#api--types)).
 - [ ] Performance budgets (RAM / startup / binary size) are not regressed.
-- [ ] Tests pass locally (`make test`) and the frontend builds (`npm --prefix web run build`).
+- [ ] Frontend builds (`make web`) and Go tests pass (`make test`).
 - [ ] CHANGELOG / docs updated if the change is user-visible.
 
 ---
 
 ## Testing & Verification
 
+Because `web/embed.go` embeds `web/dist` at compile time (`//go:embed all:dist`),
+always build the frontend before running Go tests on a clean checkout:
+
 ```bash
-# Run all Go tests with the race detector
+# 1. Install deps (first time / lockfile changes) & build the frontend (tsc + vite)
+npm --prefix web ci
+make web
+
+# 2. Run all Go tests with the race detector (requires CGO / C compiler)
 make test
 
-# Build the frontend (type-check + bundle)
-npm --prefix web run build
-
-# Build a native single binary
+# 3. Build a native CGO-free single binary
 make build
 ```
 
+If your change touches `mobile/` or remote API payloads used by the companion app,
+also verify the Flutter project (`cd mobile && flutter analyze && flutter test`).
+
 CI (see `.github/workflows/ci.yml`) runs on every PR against `main` and mirrors
-these steps, so what passes locally should pass there.
+steps 1–3, so what passes locally should pass there.
 
 ---
 
@@ -99,7 +110,8 @@ top-level directories outside that structure without discussing it first.
 
 Keep Go JSON payloads in `internal/api` strictly aligned with the TypeScript
 interfaces in `web/src/types`. If you change an API shape, update both sides in
-the same PR.
+the same PR and ensure backwards compatibility (or matching updates in `mobile/`)
+for endpoints consumed by the Flutter companion app.
 
 ### Performance Budgets
 
@@ -109,15 +121,17 @@ LiteCode's whole point is being lightweight. Please keep these in mind:
 - Startup time: `< 200 ms` until the HTTP UI is ready.
 - Binary size: `< 25 MB` including embedded frontend assets.
 
-Avoid heavy dependencies, unbounded memory growth, and anything that pulls in a
-webview runtime.
+Keep `cmd/server` pure-Go (`CGO_ENABLED=0`), avoid heavy dependencies or
+unbounded memory growth, and never bundle Electron/Chromium (the optional
+`cmd/desktop` wrapper relies solely on the OS system WebKitGTK webview).
 
-### Process & Resource Cleanup
+### Session Modes & Resource Cleanup
 
-Every session runs in its own `git worktree`
-(`.litecode/worktrees/<session-id>`). Always terminate child PTY processes and
-clean up temporary worktrees/branches when sessions are deleted or closed to
-avoid process and memory leaks.
+Sessions can run in **Local Mode** (directly in the workspace, including non-git
+folders) or **Worktree Mode** (isolated in `.litecode/worktrees/<session-id>` on
+a dedicated branch). Do not assume every session has a git worktree. Always
+terminate child PTY/agent processes on session close or deletion, and clean up
+temporary worktrees/branches for worktree-backed sessions to prevent leaks.
 
 ### Code Style
 
@@ -139,6 +153,16 @@ Please open an issue with:
 - A clear title and description.
 - Steps to reproduce (for bugs) and the expected vs. actual behavior.
 - Environment info: OS, Go/Node versions, and which agent CLIs are installed.
+
+---
+
+## Reporting Security Issues
+
+**Do not open a public GitHub issue for security vulnerabilities** (e.g. command
+injection, path traversal, or remote Bearer auth bypass). Please report them
+privately via GitHub's **Report a vulnerability** tab (Private Vulnerability
+Reporting) on the repository's **Security** page so we can coordinate a fix
+before disclosure.
 
 ---
 

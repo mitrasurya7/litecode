@@ -7,7 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-28
+
 ### Added
 
-- `CONTRIBUTING.md` with onboarding, testing, and contribution guidelines.
-- Issue and pull request templates (`.github/`).
+- Desktop close-confirmation modal (`OnBeforeClose` via `/api/lifecycle` and `POST /api/app/quit`) and browser `beforeunload` guard when sessions are actively working or awaiting approval.
+- Inline image reference chips (`imageN`), compact attachment thumbnails, and SHA-256 duplicate pasted-image detection in the composer and sent messages.
+- `@folder` mention search in active threads and `@file` / `@folder` search in the New Thread composer.
+- Drag-and-drop project reordering in the sidebar and a resizable bottom terminal drawer.
+- Markdown blockquote (`> ...`) parsing and rendering in chat messages.
+- Windows runtime and cross-build support: process group creation/termination (`taskkill`), `COMSPEC` shell execution, `.exe`/`.cmd`/`.bat` CLI and Whisper binary discovery, case-insensitive `PATH` enrichment, and native PowerShell folder picker dialog.
+- `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub issue/PR templates (`.github/`).
+- Application icon and UI preview screenshot in `README.md`.
+
+### Fixed
+
+- Provider authentication detection now verifies real local credentials and cleanly resets cached state on logout.
+- OpenAI-compatible tool call and permission prompt titles now include the command or target file basename.
+- Active session model lists now merge with cached `providerModels` instead of overwriting them.
+- Splash screen scrollbar flicker and GitHub Markdown issue template extensions (`.md`).
+
+## [0.1.4] - 2026-12-27
+
+### Added
+
+- Remote Bearer-token pairing, Tailscale Serve integration, and Flutter Android companion app (`mobile/`).
+- OpenAI-compatible provider runtime with custom provider editor, model cache, vision attachments, and custom question input.
+- Embedded live browser preview and MCP UI integration.
+- Resizable split panes, wrapped composer toolbar, and Inter / JetBrains Mono typography.
+- Desktop single-instance lock, application icon, MIT `LICENSE`, and GitHub Actions CI workflow.
+
+### Fixed
+
+- Concurrent WebSocket write race on ACP session streams.
+
+## [0.1.3] - 2026-12-26
+
+### Added
+
+- Standalone Research workspace mode (no Git repository required), inline file editing, GFM tables, and Mermaid diagram rendering.
+- Multi-shell terminal tabs with shell picker and MCP server configuration for ACP sessions.
+- Optional local voice input/output (Whisper STT and Piper TTS) and persisted application settings.
+- `-install-autostart` flag to configure a Linux `systemd` user service.
+
+### Fixed
+
+- Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
+
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/mitrasurya7/litecode/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/mitrasurya7/litecode/releases/tag/v0.1.4
