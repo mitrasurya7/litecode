@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -921,5 +922,60 @@ func TestAppSettingsAndSessionModelEndpoints(t *testing.T) {
 	stopResp.Body.Close()
 	if stopped.Status != "idle" || stopped.IsWorking {
 		t.Fatalf("expected idle & not working after stop, got status=%q is_working=%v", stopped.Status, stopped.IsWorking)
+	}
+}
+
+func TestActiveWorkingSessionCount(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	apiSrv := New(store, ptyMgr, http.NotFoundHandler())
+	defer apiSrv.Close()
+
+	ctx := context.Background()
+	if got := apiSrv.ActiveWorkingSessionCount(ctx); got != 0 {
+		t.Fatalf("expected 0 active sessions initially, got %d", got)
+	}
+
+	if _, err := store.CreateWorkspace(ctx, db.Workspace{
+		ID:       db.ResearchWorkspaceID,
+		Name:     "Research",
+		RepoPath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("create workspace: %v", err)
+	}
+
+	// Non-ACP running session is counted; idle ACP session is not.
+	if _, err := store.CreateSession(ctx, db.Session{
+		ID:           "pty-running",
+		WorkspaceID:  db.ResearchWorkspaceID,
+		AgentCommand: "sleep 30",
+		Status:       "running",
+	}); err != nil {
+		t.Fatalf("create running pty session: %v", err)
+	}
+	if _, err := store.CreateSession(ctx, db.Session{
+		ID:           "acp-idle",
+		WorkspaceID:  db.ResearchWorkspaceID,
+		AgentCommand: "agy acp",
+		Status:       "running",
+	}); err != nil {
+		t.Fatalf("create idle acp session: %v", err)
+	}
+	if got := apiSrv.ActiveWorkingSessionCount(ctx); got != 1 {
+		t.Fatalf("expected 1 active session, got %d", got)
+	}
+
+	if err := store.UpdateSessionStatus(ctx, "pty-running", "idle"); err != nil {
+		t.Fatalf("mark pty session idle: %v", err)
+	}
+	if got := apiSrv.ActiveWorkingSessionCount(ctx); got != 0 {
+		t.Fatalf("expected 0 active sessions after idle, got %d", got)
 	}
 }

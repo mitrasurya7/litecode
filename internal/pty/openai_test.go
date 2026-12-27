@@ -167,6 +167,10 @@ loop:
 				t.Fatal("subscriber closed unexpectedly")
 			}
 			switch ev.Type {
+			case "tool_call":
+				if ev.ID == "call_2" && !strings.HasPrefix(ev.Title, "Run ") {
+					t.Fatalf("expected run_command tool_call title to start with %q, got %q", "Run ", ev.Title)
+				}
 			case "permission_request":
 				permCount++
 				if permCount == 1 {
@@ -175,6 +179,9 @@ loop:
 						t.Fatalf("approve write_file: %v", err)
 					}
 				} else {
+					if !strings.HasPrefix(ev.Title, "Run ") {
+						t.Fatalf("expected run_command permission title to start with %q, got %q", "Run ", ev.Title)
+					}
 					// Deny run_command.
 					if err := proc.RespondPermission(ev.RawID, "reject-once"); err != nil {
 						t.Fatalf("deny run_command: %v", err)

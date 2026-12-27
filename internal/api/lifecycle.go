@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
@@ -18,6 +19,12 @@ const (
 // When auto-exit is enabled, the tracker invokes onExit after all connected
 // clients disconnect and stay disconnected for the configured grace duration
 // (preventing spurious exits during page reloads).
+type lifecycleClient struct {
+	conn    *websocket.Conn
+	writeMu sync.Mutex
+	isLocal bool
+}
+
 type lifecycleTracker struct {
 	mu             sync.Mutex
 	active         int
@@ -30,12 +37,12 @@ type lifecycleTracker struct {
 	startupTimer   *time.Timer
 	exited         bool
 	closed         bool
-	conns          map[*websocket.Conn]struct{}
+	conns          map[*websocket.Conn]*lifecycleClient
 }
 
 func newLifecycleTracker() *lifecycleTracker {
 	return &lifecycleTracker{
-		conns: make(map[*websocket.Conn]struct{}),
+		conns: make(map[*websocket.Conn]*lifecycleClient),
 	}
 }
 
@@ -89,13 +96,14 @@ func (l *lifecycleTracker) fireGraceTimeout() {
 	}
 }
 
-func (l *lifecycleTracker) addConn(conn *websocket.Conn) bool {
+func (l *lifecycleTracker) addConn(conn *websocket.Conn, isLocal bool) *lifecycleClient {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
-		return false
+		return nil
 	}
-	l.conns[conn] = struct{}{}
+	client := &lifecycleClient{conn: conn, isLocal: isLocal}
+	l.conns[conn] = client
 	l.active++
 	l.hadClient = true
 	if l.startupTimer != nil {
@@ -106,7 +114,7 @@ func (l *lifecycleTracker) addConn(conn *websocket.Conn) bool {
 		l.exitTimer.Stop()
 		l.exitTimer = nil
 	}
-	return true
+	return client
 }
 
 func (l *lifecycleTracker) removeConn(conn *websocket.Conn) {
@@ -163,13 +171,60 @@ func (l *lifecycleTracker) Close() {
 	for c := range l.conns {
 		conns = append(conns, c)
 	}
-	l.conns = make(map[*websocket.Conn]struct{})
+	l.conns = make(map[*websocket.Conn]*lifecycleClient)
 	l.active = 0
 	l.mu.Unlock()
 
 	for _, c := range conns {
 		_ = c.Close()
 	}
+}
+
+// BroadcastCloseConfirm notifies connected local GUI clients to show the
+// in-app close confirmation modal. Returns true if at least one local client
+// received the message.
+func (l *lifecycleTracker) BroadcastCloseConfirm(count int) bool {
+	payload, err := json.Marshal(struct {
+		Type  string `json:"type"`
+		Count int    `json:"count"`
+	}{
+		Type:  "close_confirm",
+		Count: count,
+	})
+	if err != nil {
+		return false
+	}
+
+	l.mu.Lock()
+	targets := make([]*lifecycleClient, 0, len(l.conns))
+	for _, c := range l.conns {
+		if c.isLocal {
+			targets = append(targets, c)
+		}
+	}
+	l.mu.Unlock()
+
+	sent := false
+	for _, c := range targets {
+		c.writeMu.Lock()
+		_ = c.conn.SetWriteDeadline(time.Now().Add(lifecycleWriteWait))
+		err := c.conn.WriteMessage(websocket.TextMessage, payload)
+		c.writeMu.Unlock()
+		if err == nil {
+			sent = true
+		}
+	}
+	return sent
+}
+
+// RequestCloseConfirm notifies connected local GUI clients to show the in-app
+// close confirmation modal. Returns true if at least one local client received
+// the notification.
+func (s *Server) RequestCloseConfirm(count int) bool {
+	if s.lifecycle == nil {
+		return false
+	}
+	return s.lifecycle.BroadcastCloseConfirm(count)
 }
 
 // EnableAutoExit configures the server to invoke onExit after all connected
@@ -180,11 +235,13 @@ func (s *Server) EnableAutoExit(grace, startupTimeout time.Duration, onExit func
 }
 
 func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
+	isLocal := isDirectLocalRequest(r)
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	if !s.lifecycle.addConn(conn) {
+	client := s.lifecycle.addConn(conn, isLocal)
+	if client == nil {
 		_ = conn.Close()
 		return
 	}
@@ -210,8 +267,11 @@ func (s *Server) handleLifecycle(w http.ResponseWriter, r *http.Request) {
 			case <-stopPing:
 				return
 			case <-ticker.C:
+				client.writeMu.Lock()
 				_ = conn.SetWriteDeadline(time.Now().Add(lifecycleWriteWait))
-				if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				err := conn.WriteMessage(websocket.PingMessage, nil)
+				client.writeMu.Unlock()
+				if err != nil {
 					_ = conn.Close()
 					return
 				}

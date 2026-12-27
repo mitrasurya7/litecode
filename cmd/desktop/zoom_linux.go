@@ -86,6 +86,34 @@ static gboolean on_zoom_scroll(GtkWidget *widget, GdkEventScroll *event, gpointe
     return FALSE;
 }
 
+static void open_external_navigation(WebKitNavigationAction *action) {
+    if (!action) return;
+    WebKitURIRequest *req = webkit_navigation_action_get_request(action);
+    const char *uri = req ? webkit_uri_request_get_uri(req) : NULL;
+    if (uri && (g_str_has_prefix(uri, "https://") || g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "mailto:"))) {
+        g_app_info_launch_default_for_uri(uri, NULL, NULL);
+    }
+}
+
+static GtkWidget* on_create_web_view(WebKitWebView *wv, WebKitNavigationAction *action, gpointer user_data) {
+    (void)wv;
+    (void)user_data;
+    open_external_navigation(action);
+    return NULL;
+}
+
+static gboolean on_decide_policy(WebKitWebView *wv, WebKitPolicyDecision *decision, WebKitPolicyDecisionType decision_type, gpointer user_data) {
+    (void)wv;
+    (void)user_data;
+    if (decision_type == WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION) {
+        WebKitNavigationPolicyDecision *nav_decision = WEBKIT_NAVIGATION_POLICY_DECISION(decision);
+        open_external_navigation(webkit_navigation_policy_decision_get_navigation_action(nav_decision));
+        webkit_policy_decision_ignore(decision);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static gboolean install_zoom_idle(gpointer user_data) {
     (void)user_data;
     GList *toplevels = gtk_window_list_toplevels();
@@ -97,8 +125,14 @@ static gboolean install_zoom_idle(gpointer user_data) {
         GtkWidget *wv = find_webview(win);
         if (wv) {
             g_object_set_data(G_OBJECT(win), "litecode-zoom-installed", GINT_TO_POINTER(1));
+            WebKitSettings *settings = webkit_web_view_get_settings(WEBKIT_WEB_VIEW(wv));
+            if (settings) {
+                webkit_settings_set_javascript_can_open_windows_automatically(settings, TRUE);
+            }
             g_signal_connect(win, "key-press-event", G_CALLBACK(on_zoom_key_press), wv);
             g_signal_connect(wv, "scroll-event", G_CALLBACK(on_zoom_scroll), wv);
+            g_signal_connect(wv, "decide-policy", G_CALLBACK(on_decide_policy), NULL);
+            g_signal_connect(wv, "create", G_CALLBACK(on_create_web_view), NULL);
         }
     }
     g_list_free(toplevels);

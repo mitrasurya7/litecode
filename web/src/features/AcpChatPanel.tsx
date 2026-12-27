@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ArrowLeftRight,
   Brain,
@@ -11,10 +11,12 @@ import {
   Eye,
   FilePenLine,
   Hammer,
+  Image as ImageIcon,
   Loader2,
   MessageSquareDashed,
   Pencil,
   Play,
+  RotateCcw,
   Quote,
   ShieldAlert,
   ShieldCheck,
@@ -28,7 +30,12 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { api } from '../api';
-import { Composer, formatPromptWithAttachments, parseDelegatedModel } from '../components/Composer';
+import {
+  Composer,
+  formatPromptWithAttachments,
+  parseAttachmentIndex,
+  parseDelegatedModel,
+} from '../components/Composer';
 import { MarkdownMessage } from '../components/MarkdownMessage';
 import {
   buildLaunchModels,
@@ -245,6 +252,46 @@ function parseUserMessage(raw: string): { text: string; images: { name: string; 
     .replace(/\n{3,}/g, '\n\n')
     .trim();
   return { text, images };
+}
+
+function renderUserTextWithImageRefs(
+  text: string,
+  images: { name: string; url: string }[],
+  onOpenImage: (img: { name: string; url: string }) => void,
+) {
+  if (images.length === 0) return text;
+  const byIndex = new Map<number, { name: string; url: string }>();
+  for (const img of images) {
+    const idx = parseAttachmentIndex(img.name);
+    if (idx !== null && !byIndex.has(idx)) byIndex.set(idx, img);
+  }
+  if (byIndex.size === 0) return text;
+
+  const parts: ReactNode[] = [];
+  const re = /\bimage(\d+)\b/g;
+  let lastIdx = 0;
+  for (const m of text.matchAll(re)) {
+    const start = m.index ?? 0;
+    const img = byIndex.get(Number(m[1]));
+    if (!img) continue;
+    if (start > lastIdx) parts.push(text.slice(lastIdx, start));
+    parts.push(
+      <button
+        key={`img-ref-${start}`}
+        type="button"
+        title={`View ${img.name}`}
+        onClick={() => onOpenImage(img)}
+        className="mx-0.5 inline-flex cursor-pointer items-center gap-1 rounded bg-background/60 px-1.5 py-px align-baseline text-[13px] font-medium leading-snug text-info underline decoration-info/50 underline-offset-2 transition-colors hover:bg-background/80 hover:text-info/80 hover:decoration-info"
+      >
+        <ImageIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <span>{m[0]}</span>
+      </button>,
+    );
+    lastIdx = start + m[0].length;
+  }
+  if (lastIdx === 0) return text;
+  if (lastIdx < text.length) parts.push(text.slice(lastIdx));
+  return parts;
 }
 
 function extractTurns(items: ChatItem[]): TurnEntry[] {
@@ -1065,7 +1112,15 @@ export function AcpChatPanel({
       currentProviderId !== 'codex' &&
       currentProviderId !== 'terminal'
     ) {
-      return { ...providerModels, [currentProviderId]: models };
+      const existing = providerModels[currentProviderId] ?? [];
+      if (existing.length === 0) {
+        return { ...providerModels, [currentProviderId]: models };
+      }
+      const seen = new Set(existing.map((m) => m.id));
+      const extras = models.filter((m) => !seen.has(m.id));
+      return extras.length > 0
+        ? { ...providerModels, [currentProviderId]: [...existing, ...extras] }
+        : providerModels;
     }
     return providerModels;
   }, [providerModels, currentProviderId, models]);
@@ -1206,6 +1261,14 @@ export function AcpChatPanel({
       if (items[i].kind === 'user') return items[i].key;
     }
     return null;
+  })();
+
+  const lastUserText = (() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === 'user') return it.text;
+    }
+    return '';
   })();
 
   useEffect(() => {
@@ -1430,10 +1493,20 @@ export function AcpChatPanel({
                                 {quotedUser.quote}
                               </p>
                             </div>
-                            <div className="whitespace-pre-wrap">{quotedUser.body}</div>
+                            <div className="whitespace-pre-wrap">
+                              {renderUserTextWithImageRefs(quotedUser.body, userImages, (img) => {
+                                setLightboxZoomed(false);
+                                setLightboxImage(img);
+                              })}
+                            </div>
                           </>
                         ) : (
-                          <div className="whitespace-pre-wrap">{userText}</div>
+                          <div className="whitespace-pre-wrap">
+                            {renderUserTextWithImageRefs(userText, userImages, (img) => {
+                              setLightboxZoomed(false);
+                              setLightboxImage(img);
+                            })}
+                          </div>
                         )}
                       </div>
                     )}
@@ -1568,7 +1641,16 @@ export function AcpChatPanel({
                   className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs text-destructive"
                 >
                   <CircleAlert className="mt-px size-3.5 shrink-0" />
-                  <span className="whitespace-pre-wrap">{item.text}</span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+                  {lastUserText && !isBusy && (
+                    <button
+                      type="button"
+                      onClick={() => submitDirectPrompt(lastUserText)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-destructive/30 px-1.5 py-0.5 font-medium hover:bg-destructive/15"
+                    >
+                      <RotateCcw className="size-3" /> Retry
+                    </button>
+                  )}
                 </div>
               );
             }

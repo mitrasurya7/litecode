@@ -94,9 +94,11 @@ func LookupCLI(name string) (string, error) {
 		return p, nil
 	}
 	for _, dir := range userBinDirs() {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
+		for _, candName := range executableCandidates(name) {
+			candidate := filepath.Join(dir, candName)
+			if info, err := os.Stat(candidate); err == nil && !info.IsDir() && isExecutableFile(info) {
+				return candidate, nil
+			}
 		}
 	}
 	return "", exec.ErrNotFound
@@ -113,7 +115,7 @@ func EnrichPATH(env []string) []string {
 	pathIdx := -1
 	var curPath string
 	for i, kv := range out {
-		if strings.HasPrefix(kv, "PATH=") {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") {
 			pathIdx = i
 			curPath = kv[len("PATH="):]
 			break
@@ -162,7 +164,8 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 		return nil, fmt.Errorf("session %s already running", sessionID)
 	}
 
-	cmd := exec.Command("/bin/sh", "-c", command)
+	shell, shellArgs := shellCommand(command)
+	cmd := exec.Command(shell, shellArgs...)
 	cmd.Dir = workDir
 	baseEnv := env
 	if len(baseEnv) == 0 {
@@ -438,9 +441,8 @@ func (p *Process) Close() error {
 	}
 
 	if pid > 0 {
-		// Signal the session process group with SIGHUP + SIGTERM so interactive shells exit promptly.
-		_ = syscall.Kill(-pid, syscall.SIGHUP)
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		// Signal the session process group so interactive shells exit promptly.
+		terminateProcessGroup(pid, true)
 	}
 	if ptmx != nil {
 		_ = ptmx.Close()
@@ -450,8 +452,7 @@ func (p *Process) Close() error {
 	case <-p.done:
 	case <-time.After(1500 * time.Millisecond):
 		if pid > 0 {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-			_ = syscall.Kill(pid, syscall.SIGKILL)
+			killProcessGroup(pid)
 		}
 		select {
 		case <-p.done:

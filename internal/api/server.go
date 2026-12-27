@@ -46,6 +46,13 @@ type Server struct {
 	listenPort     int
 	lanAccessible  bool
 	tailscaleErr   string
+
+	quitMu sync.RWMutex
+	quitFn func()
+
+	updater   *updater
+	restartMu sync.RWMutex
+	restartFn func()
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -85,6 +92,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		acpMgr:      acpMgr,
 		liveBrowser: liveBrowser,
 		lifecycle:   newLifecycleTracker(),
+		updater:     newUpdater(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -101,12 +109,15 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Get("/update/status", s.handleUpdateStatus)
 		r.Group(func(r chi.Router) {
 			r.Use(localOnly)
 			r.Get("/remote/pairing", s.handleGetRemotePairing)
 			r.Post("/remote/token", s.handleGenerateRemoteToken)
 			r.Delete("/remote/token", s.handleDeleteRemoteToken)
 			r.Post("/remote/tailscale", s.handleStartTailscaleServe)
+			r.Post("/app/quit", s.handleAppQuit)
+			r.Post("/update/apply", s.handleUpdateApply)
 		})
 		r.Get("/settings", s.handleGetSettings)
 		r.Put("/settings", s.handlePutSettings)
@@ -167,6 +178,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/workspaces", s.handleListWorkspaces)
 		r.Post("/workspaces", s.handleCreateWorkspace)
 		r.Get("/workspaces/{id}/branches", s.handleWorkspaceBranches)
+		r.Get("/workspaces/{id}/search-files", s.handleWorkspaceSearchFiles)
 		r.Delete("/workspaces/{id}", s.handleDeleteWorkspace)
 
 		r.Get("/sessions", s.handleListSessions)
@@ -229,10 +241,55 @@ func (s *Server) Close() {
 	}
 }
 
+// SetQuitHandler registers a callback invoked by POST /api/app/quit so the
+// desktop shell can exit after the user confirms closing in the UI.
+func (s *Server) SetQuitHandler(fn func()) {
+	s.quitMu.Lock()
+	s.quitFn = fn
+	s.quitMu.Unlock()
+}
+
+func (s *Server) handleAppQuit(w http.ResponseWriter, _ *http.Request) {
+	s.quitMu.RLock()
+	fn := s.quitFn
+	s.quitMu.RUnlock()
+	if fn == nil {
+		writeError(w, http.StatusNotFound, "quit handler not configured")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+	go fn()
+}
+
+// ActiveWorkingSessionCount returns the number of sessions currently working,
+// awaiting approval, or running as a non-ACP PTY process.
+func (s *Server) ActiveWorkingSessionCount(ctx context.Context) int {
+	active := make(map[string]struct{})
+	if s.acpMgr != nil {
+		for id := range s.acpMgr.WorkingSessions() {
+			active[id] = struct{}{}
+		}
+		for id := range s.acpMgr.PendingApprovals() {
+			active[id] = struct{}{}
+		}
+	}
+	if s.store != nil {
+		if sessions, err := s.store.ListSessions(ctx, ""); err == nil {
+			for _, sess := range sessions {
+				if !pty.IsACPCommand(sess.AgentCommand) && sess.Status == "running" {
+					active[sess.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	return len(active)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status":  "ok",
 		"service": "litecode",
+		"version": Version,
 	})
 }
 
@@ -311,19 +368,23 @@ func (s *Server) handlePickFolder(w http.ResponseWriter, r *http.Request) {
 
 const acpLoginSessionID = "acp-login"
 
-// hasACPAuthData checks whether LiteCode's isolated ACP home has any non-log
-// state written inside .gemini/ without ever reading credential file contents.
+// hasACPAuthData checks whether LiteCode's isolated Antigravity ACP home has
+// actual sign-in state (not just runtime/cache/onboarding files created before login).
 func hasACPAuthData(acpHome string) bool {
-	root := filepath.Join(acpHome, ".gemini", "antigravity-cli")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if name == "log" || name == "logs" {
-			continue
+	if data, err := os.ReadFile(filepath.Join(acpHome, ".gemini", "antigravity-cli", "cache", "acp-auth-state.json")); err == nil {
+		var st struct {
+			MethodID string `json:"methodId"`
 		}
+		if json.Unmarshal(data, &st) == nil && strings.TrimSpace(st.MethodID) != "" {
+			return true
+		}
+	}
+	if hasNonEmptyFile(filepath.Join(acpHome, ".config", "antigravity", "credential-user-scope")) ||
+		hasNonEmptyFile(filepath.Join(acpHome, "Library", "Application Support", "antigravity", "credential-user-scope")) {
+		return true
+	}
+	if hasJSONCredentials(filepath.Join(acpHome, ".gemini", "oauth_creds.json")) ||
+		hasJSONCredentials(filepath.Join(acpHome, ".gemini", "antigravity-cli", "oauth_creds.json")) {
 		return true
 	}
 	return false
@@ -571,8 +632,8 @@ func (s *Server) handleACPLogin(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleACPLogout(w http.ResponseWriter, _ *http.Request) {
 	_ = s.ptyMgr.Stop(acpLoginSessionID)
-	geminiDir := filepath.Join(s.acpMgr.Home(), ".gemini")
-	if err := os.RemoveAll(geminiDir); err != nil {
+	p, _ := findProvider("agy")
+	if err := clearProviderAuthState(p, s.acpMgr.Home()); err != nil {
 		writeError(w, http.StatusInternalServerError, "clear isolated acp state: "+err.Error())
 		return
 	}
@@ -861,9 +922,11 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 	return wsPath
 }
 
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. Instead, explain your plan and emit a fenced ```litecode-spawn block so LiteCode can spawn visible isolated child threads for approval:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
+
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
-		return ""
+		return singleRepoSpawnInstruction
 	}
 	subRepos := git.DiscoverSubRepos(ctx, ws.RepoPath)
 	if len(subRepos) == 0 {

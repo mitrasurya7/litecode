@@ -19,6 +19,8 @@ import type {
   SessionFilesResponse,
   Skill,
   SkillsResponse,
+  UpdateApplyResponse,
+  UpdateStatus,
   UploadedAttachment,
   VoiceLanguage,
   VoiceStatus,
@@ -88,6 +90,18 @@ export const api = {
     }),
   pickFolder: () =>
     request<{ path: string; cancelled: boolean }>('/api/dialog/folder', {
+      method: 'POST',
+    }),
+  quitApp: () =>
+    request<void>('/api/app/quit', {
+      method: 'POST',
+    }),
+  getHealth: () =>
+    request<{ status: string; service: string; version?: string }>('/api/health'),
+  getUpdateStatus: (force = false) =>
+    request<UpdateStatus>(force ? '/api/update/status?force=1' : '/api/update/status'),
+  applyUpdate: (restart = true) =>
+    request<UpdateApplyResponse>(restart ? '/api/update/apply' : '/api/update/apply?restart=0', {
       method: 'POST',
     }),
   uploadAttachment: async (file: File): Promise<UploadedAttachment> => {
@@ -213,6 +227,13 @@ export const api = {
     const qs = subpath ? `?subpath=${encodeURIComponent(subpath)}` : '';
     return request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches${qs}`);
   },
+  searchWorkspaceFiles: (workspaceId: string, query: string, subpath?: string) => {
+    const params = new URLSearchParams({ q: query });
+    if (subpath) params.set('subpath', subpath);
+    return request<SessionFilesResponse>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/search-files?${params.toString()}`,
+    );
+  },
   listShells: () => request<{ shells: import('./types/api').ShellInfo[] }>('/api/shells'),
   listSessionShells: (id: string) =>
     request<{ shells: import('./types/api').SessionShell[] }>(
@@ -236,13 +257,25 @@ export const api = {
       `/api/sessions/${encodeURIComponent(id)}/shells/${encodeURIComponent(shellId)}`,
       { method: 'DELETE' },
     ),
-  getGHStatus: () =>
-    request<{ installed: boolean; authenticated: boolean }>('/api/gh/status'),
+  getGHStatus: (sessionId?: string) =>
+    request<{
+      installed: boolean;
+      authenticated: boolean;
+      provider?: 'github' | 'gitlab';
+      cli?: 'gh' | 'glab';
+    }>(
+      sessionId
+        ? `/api/gh/status?session_id=${encodeURIComponent(sessionId)}`
+        : '/api/gh/status',
+    ),
   createSessionPR: (id: string, title?: string, body?: string) =>
-    request<{ status: string; url: string }>(`/api/sessions/${encodeURIComponent(id)}/pr`, {
-      method: 'POST',
-      body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
-    }),
+    request<{ status: string; url: string; provider?: 'github' | 'gitlab' }>(
+      `/api/sessions/${encodeURIComponent(id)}/pr`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ title: title ?? '', body: body ?? '' }),
+      },
+    ),
   generateSessionPRTitle: (id: string) =>
     request<{ title: string }>(`/api/sessions/${encodeURIComponent(id)}/pr/generate-title`, {
       method: 'POST',
