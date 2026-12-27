@@ -166,10 +166,13 @@ type TableAlign = 'left' | 'center' | 'right';
 type Block =
   | { kind: 'code'; lang: string; content: string; closed: boolean }
   | { kind: 'heading'; level: number; text: string }
+  | { kind: 'hr' }
   | { kind: 'table'; headers: string[]; aligns: TableAlign[]; rows: string[][] }
   | { kind: 'ul'; items: { text: string; indent: number }[] }
   | { kind: 'ol'; items: string[] }
   | { kind: 'p'; text: string };
+
+const HR_RE = /^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
 
 function splitTableRow(line: string): string[] {
   let s = line.trim();
@@ -280,10 +283,18 @@ function parseBlocks(raw: string): Block[] {
       continue;
     }
 
+    // Horizontal rule (---, ***, ___)
+    if (HR_RE.test(line)) {
+      blocks.push({ kind: 'hr' });
+      i++;
+      continue;
+    }
+
     // Unordered list (supports 2-space nesting and wrapped link destinations)
     if (/^\s*[-*]\s+/.test(line)) {
       const items: { text: string; indent: number }[] = [];
       while (i < lines.length) {
+        if (HR_RE.test(lines[i])) break;
         const m = lines[i].match(/^(\s*)[-*]\s+(.*)$/);
         if (!m) break;
         let text = m[2];
@@ -344,6 +355,7 @@ function parseBlocks(raw: string): Block[] {
       lines[i].trim() !== '' &&
       !/^\s*```/.test(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
+      !HR_RE.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !parseTableHeader(lines, i)
@@ -440,6 +452,9 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
               {renderInline(b.text, k, onOpenFile, basePaths)}
             </h3>
           );
+        }
+        if (b.kind === 'hr') {
+          return <hr key={k} className="my-2 border-t border-border/70" />;
         }
         if (b.kind === 'table') {
           const alignClass = (a: TableAlign) =>

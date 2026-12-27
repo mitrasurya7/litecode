@@ -10,6 +10,7 @@ import type {
   CreateWorkspaceRequest,
   IDEInfo,
   MCPServer,
+  RemotePairingInfo,
   ReportToParentResponse,
   Session,
   SessionDiffResponse,
@@ -52,6 +53,20 @@ export const api = {
     request<Record<string, unknown>>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
+    }),
+  getRemotePairing: () => request<RemotePairingInfo>('/api/remote/pairing'),
+  generateRemoteToken: (url?: string) =>
+    request<RemotePairingInfo>('/api/remote/token', {
+      method: 'POST',
+      body: JSON.stringify(url !== undefined ? { url } : {}),
+    }),
+  deleteRemoteToken: () =>
+    request<{ enabled: boolean }>('/api/remote/token', {
+      method: 'DELETE',
+    }),
+  startRemoteTailscale: () =>
+    request<RemotePairingInfo>('/api/remote/tailscale', {
+      method: 'POST',
     }),
   getACPStatus: () => request<ACPStatus>('/api/acp/status'),
   getACPModels: () =>

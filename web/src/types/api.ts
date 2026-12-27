@@ -348,6 +348,28 @@ export interface VoiceStatus {
   download_error?: string;
 }
 
+export interface TailscaleStatus {
+  installed: boolean;
+  running: boolean;
+  serving: boolean;
+  url?: string;
+  needs_setup?: 'not_installed' | 'not_logged_in' | 'needs_operator' | '';
+  error?: string;
+  operator_cmd?: string;
+}
+
+export interface RemotePairingInfo {
+  enabled: boolean;
+  source: 'flag' | 'db' | 'none';
+  url?: string;
+  lan_url?: string;
+  lan_accessible: boolean;
+  tailscale_url?: string;
+  tailscale?: TailscaleStatus;
+  token?: string;
+  qr_payload?: string;
+}
+
 export interface TTSStatus {
   piper_installed: boolean;
   piper_path?: string;

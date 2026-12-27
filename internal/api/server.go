@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,6 +38,13 @@ type Server struct {
 
 	customModelsMu sync.Mutex
 	customModels   map[string]cachedCustomModels
+
+	remoteMu       sync.RWMutex
+	remoteToken    string
+	remoteFromFlag bool
+	listenPort     int
+	lanAccessible  bool
+	tailscaleErr   string
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -83,13 +89,22 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		},
 	}
 
+	s.loadPersistedRemoteToken()
+
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
-	r.Use(localOnly)
+	r.Use(s.requestGuard)
 	r.Use(localCORS)
 
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
+		r.Group(func(r chi.Router) {
+			r.Use(localOnly)
+			r.Get("/remote/pairing", s.handleGetRemotePairing)
+			r.Post("/remote/token", s.handleGenerateRemoteToken)
+			r.Delete("/remote/token", s.handleDeleteRemoteToken)
+			r.Post("/remote/tailscale", s.handleStartTailscaleServe)
+		})
 		r.Get("/settings", s.handleGetSettings)
 		r.Put("/settings", s.handlePutSettings)
 		r.Get("/voice/status", s.handleVoiceStatus)
@@ -228,6 +243,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make(map[string]json.RawMessage, len(raw))
 	for k, v := range raw {
+		if isInternalSettingKey(k) {
+			continue
+		}
 		if json.Valid([]byte(v)) {
 			out[k] = json.RawMessage(v)
 		} else if encoded, err := json.Marshal(v); err == nil {
@@ -244,7 +262,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for k, v := range patch {
-		if !isValidSettingKey(k) {
+		if !isValidSettingKey(k) || isInternalSettingKey(k) {
 			writeError(w, http.StatusBadRequest, "invalid setting key")
 			return
 		}
@@ -1741,22 +1759,27 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 	})
 	defer unsub()
 
+	var writeMu sync.Mutex
+	writeJSON := func(v any, timeout time.Duration) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		return conn.WriteJSON(v)
+	}
+
 	writeDone := make(chan struct{})
 	go func() {
 		defer close(writeDone)
 		for _, ev := range snapshot {
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(ev); err != nil {
+			if err := writeJSON(ev, 10*time.Second); err != nil {
 				return
 			}
 		}
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if err := conn.WriteJSON(pty.ACPEvent{Type: "snapshot_done"}); err != nil {
+		if err := writeJSON(pty.ACPEvent{Type: "snapshot_done"}, 10*time.Second); err != nil {
 			return
 		}
 		for ev := range ch {
-			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := conn.WriteJSON(ev); err != nil {
+			if err := writeJSON(ev, 10*time.Second); err != nil {
 				return
 			}
 		}
@@ -1782,8 +1805,7 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 			skillPrefix, skillFPs := s.buildSkillContextPrefix(skillCtx, proc.WorkDir(), ctrl.Text, proc, true)
 			cancel()
 			if err := proc.PromptWithContext(ctrl.Text, skillPrefix); err != nil {
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: err.Error()})
+				_ = writeJSON(pty.ACPEvent{Type: "error", Text: err.Error()}, 5*time.Second)
 			} else {
 				proc.MarkSkillsInjected(skillFPs)
 			}
@@ -1792,8 +1814,7 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 		case "set_model":
 			modelID := strings.TrimSpace(ctrl.ModelID)
 			if err := proc.SetModel(modelID); err != nil {
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: "set model: " + err.Error()})
+				_ = writeJSON(pty.ACPEvent{Type: "error", Text: "set model: " + err.Error()}, 5*time.Second)
 			} else if modelID != "" {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = s.store.UpdateSessionModel(ctx, sessionID, modelID)
@@ -1801,8 +1822,7 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 			}
 		case "set_mode":
 			if err := proc.SetMode(ctrl.ModeID); err != nil {
-				_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_ = conn.WriteJSON(pty.ACPEvent{Type: "error", Text: "set mode: " + err.Error()})
+				_ = writeJSON(pty.ACPEvent{Type: "error", Text: "set mode: " + err.Error()}, 5*time.Second)
 			}
 		case "set_permission_mode":
 			proc.SetPermissionMode(ctrl.PermissionMode)
@@ -2057,16 +2077,13 @@ func isLoopbackHost(host string) bool {
 	return host == "localhost" || host == "127.0.0.1" || host == "::1"
 }
 
-// localOnly rejects DNS-rebinding requests (non-loopback Host) and cross-site
-// state-changing requests (non-loopback Origin). CORS headers alone don't stop
-// "simple" cross-origin POSTs from executing.
+// localOnly rejects DNS-rebinding requests (non-loopback Host), proxied
+// requests (X-Forwarded-* / Forwarded), and cross-site state-changing requests
+// (non-loopback Origin). CORS headers alone don't stop "simple" cross-origin
+// POSTs from executing.
 func localOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		if !isLoopbackHost(strings.Trim(host, "[]")) || !allowLocalOrigin(r) {
+		if !isDirectLocalRequest(r) {
 			writeError(w, http.StatusForbidden, "forbidden: non-local request")
 			return
 		}

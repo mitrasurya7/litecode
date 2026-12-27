@@ -1,5 +1,6 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { Bell, Blocks, Check, Copy, Download, GitBranch, Info, Keyboard, Loader2, Mic, Monitor, Moon, Plug, RefreshCw, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Bell, Blocks, Check, Copy, Download, ExternalLink, GitBranch, Info, Keyboard, Loader2, Mic, Monitor, Moon, Plug, RefreshCw, Smartphone, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { encode as encodeQR } from 'uqr';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
 import { buildLaunchModels, ProviderMark } from '../components/ModelPickerPopover';
@@ -10,7 +11,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
+import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -26,10 +27,11 @@ interface SettingsDialogProps {
   onOpenSkills: () => void;
 }
 
-type Section = 'general' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+type Section = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
 const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'general', label: 'General', icon: <Monitor className="size-3.5" /> },
+  { id: 'remote', label: 'Mobile / Remote', icon: <Smartphone className="size-3.5" /> },
   { id: 'voice', label: 'Voice', icon: <Mic className="size-3.5" /> },
   { id: 'skills', label: 'Skills', icon: <Sparkles className="size-3.5" /> },
   { id: 'mcp', label: 'MCP Servers', icon: <Plug className="size-3.5" /> },
@@ -272,6 +274,8 @@ export function SettingsDialog({
                 ))}
             </>
           )}
+
+          {section === 'remote' && <RemotePairingSection />}
 
           {section === 'worktrees' && (
             <>
@@ -992,6 +996,336 @@ function MCPServersSection() {
           ))
         )}
       </div>
+    </div>
+  );
+}
+
+function QrSvg({ value, size = 168 }: { value: string; size?: number }) {
+  const { modules, path } = useMemo(() => {
+    const qr = encodeQR(value, { border: 2, ecc: 'M' });
+    const parts: string[] = [];
+    for (let y = 0; y < qr.size; y++) {
+      for (let x = 0; x < qr.size; x++) {
+        if (qr.data[y][x]) {
+          parts.push(`M${x},${y}h1v1h-1z`);
+        }
+      }
+    }
+    return { modules: qr.size, path: parts.join('') };
+  }, [value]);
+
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox={`0 0 ${modules} ${modules}`}
+      shapeRendering="crispEdges"
+      className="rounded-md bg-white p-1"
+      role="img"
+      aria-label="Mobile pairing QR code"
+    >
+      <rect width={modules} height={modules} fill="#ffffff" />
+      <path d={path} fill="#000000" />
+    </svg>
+  );
+}
+
+function RemotePairingSection() {
+  const [info, setInfo] = useState<RemotePairingInfo | null>(null);
+  const [urlInput, setUrlInput] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [tsBusy, setTsBusy] = useState(false);
+  const [copied, setCopied] = useState<'token' | 'payload' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const data = await api.getRemotePairing();
+      setInfo(data);
+      setUrlInput(data.url ?? data.lan_url ?? data.tailscale_url ?? '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load remote pairing status');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const handleGenerate = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await api.generateRemoteToken(urlInput.trim());
+      setInfo(data);
+      setUrlInput(data.url ?? data.lan_url ?? data.tailscale_url ?? '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to generate token');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevoke = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.deleteRemoteToken();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke token');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartTailscale = async () => {
+    setTsBusy(true);
+    setError(null);
+    try {
+      const data = await api.startRemoteTailscale();
+      setInfo(data);
+      setUrlInput((prev) => prev.trim() || data.url || data.tailscale_url || '');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start Tailscale Serve');
+    } finally {
+      setTsBusy(false);
+    }
+  };
+
+  const copyText = async (kind: 'token' | 'payload', text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(kind);
+      window.setTimeout(() => setCopied((c) => (c === kind ? null : c)), 1500);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 animate-spin" />
+        Loading remote pairing status...
+      </div>
+    );
+  }
+
+  const managedByFlag = info?.source === 'flag';
+  const ts = info?.tailscale;
+
+  return (
+    <div className="space-y-4">
+      <Field
+        label="Remote Bearer Auth"
+        hint="Allow the LiteCode Android app to connect over local Wi-Fi (LAN) or Tailscale using a Bearer token."
+      >
+        <Badge variant={info?.enabled ? 'success' : 'outline'}>
+          {info?.enabled ? (managedByFlag ? 'Enabled (CLI flag)' : 'Enabled') : 'Disabled'}
+        </Badge>
+      </Field>
+
+      <div className="space-y-1.5 rounded-lg border border-border p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[13px] font-medium">Local Wi-Fi / LAN</span>
+            {info?.lan_accessible ? (
+              <Badge variant="success">Ready</Badge>
+            ) : (
+              <Badge variant="warning">Loopback only</Badge>
+            )}
+          </div>
+          {info?.lan_url && urlInput.trim() !== info.lan_url && !managedByFlag && (
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={busy}
+              onClick={() => setUrlInput(info.lan_url ?? '')}
+            >
+              Use LAN URL
+            </Button>
+          )}
+        </div>
+        <p className="text-xs text-muted-foreground">
+          {info?.lan_accessible
+            ? info.lan_url
+              ? `Reachable on the same Wi-Fi at ${info.lan_url} (Bearer token required, no Tailscale needed).`
+              : 'Listening on LAN interfaces (Bearer token required). Enter your machine LAN IP below.'
+            : 'Started with a loopback-only -addr flag. Restart with -addr :27480 to allow local Wi-Fi connections.'}
+        </p>
+      </div>
+
+      {ts && (
+        <div className="space-y-2.5 rounded-lg border border-border p-3">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-medium">Tailscale Auto-Tunnel (optional)</span>
+                {!ts.installed ? (
+                  <Badge variant="outline">Not installed</Badge>
+                ) : !ts.running ? (
+                  <Badge variant="warning">Not connected</Badge>
+                ) : ts.serving ? (
+                  <Badge variant="success">Auto-active</Badge>
+                ) : ts.needs_setup === 'needs_operator' ? (
+                  <Badge variant="warning">One-time permission needed</Badge>
+                ) : (
+                  <Badge variant="outline">{info?.enabled ? 'Inactive' : 'Ready'}</Badge>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                {!ts.installed
+                  ? 'Tailscale is not installed on this machine. Install it if you want automatic HTTPS remote access from outside your Wi-Fi — or skip it and connect over local Wi-Fi.'
+                  : !ts.running
+                    ? 'Tailscale is installed, but not signed in or running yet.'
+                    : ts.serving
+                      ? `Automatically exposing LiteCode on your tailnet at ${ts.url || 'Tailscale HTTPS'}.`
+                      : ts.needs_setup === 'needs_operator'
+                        ? 'Allow LiteCode to start Tailscale Serve automatically without sudo.'
+                        : info?.enabled
+                          ? 'Tailscale is connected, but Serve is not active for this port yet.'
+                          : 'Tailscale is connected and will auto-start when you enable Remote Access below.'}
+              </p>
+            </div>
+            <Button
+              variant="ghost"
+              size="icon-xs"
+              title="Refresh Tailscale status"
+              aria-label="Refresh Tailscale status"
+              disabled={busy || tsBusy}
+              onClick={() => void load()}
+            >
+              <RefreshCw className={cn('size-3.5', (loading || tsBusy) && 'animate-spin')} />
+            </Button>
+          </div>
+
+          {!ts.installed && (
+            <div className="space-y-2 pt-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <a
+                  href="https://tailscale.com/download"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-background px-2.5 text-xs font-medium text-foreground transition-colors hover:bg-accent"
+                >
+                  <ExternalLink className="size-3" />
+                  Install Tailscale
+                </a>
+                <span className="text-[11px] text-muted-foreground">
+                  After installing & signing in, click Refresh above.
+                </span>
+              </div>
+              <CopyCommand command="curl -fsSL https://tailscale.com/install.sh | sh" />
+            </div>
+          )}
+
+          {ts.installed && !ts.running && (
+            <div className="space-y-1.5 pt-0.5">
+              <div className="text-[11px] text-muted-foreground">
+                Start & sign in to Tailscale, then click Refresh above:
+              </div>
+              <CopyCommand command="tailscale up" />
+            </div>
+          )}
+
+          {ts.installed && ts.running && ts.needs_setup === 'needs_operator' && (
+            <div className="space-y-2 pt-0.5">
+              {ts.operator_cmd && <CopyCommand command={ts.operator_cmd} />}
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={tsBusy || !info?.enabled}
+                  onClick={() => void handleStartTailscale()}
+                >
+                  <RefreshCw className={cn('size-3', tsBusy && 'animate-spin')} />
+                  Retry auto-start
+                </Button>
+                <span className="text-[11px] text-muted-foreground">
+                  Run the command once, then click Retry.
+                </span>
+              </div>
+            </div>
+          )}
+
+          {ts.installed && ts.running && !ts.serving && ts.needs_setup !== 'needs_operator' && info?.enabled && (
+            <div className="space-y-1.5 pt-0.5">
+              {ts.error && <p className="text-[11px] text-amber-500">{ts.error}</p>}
+              <Button variant="outline" size="xs" disabled={tsBusy} onClick={() => void handleStartTailscale()}>
+                <RefreshCw className={cn('size-3', tsBusy && 'animate-spin')} />
+                Start Tailscale Serve
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="space-y-2 rounded-lg border border-border p-3">
+        <div className="text-[12px] font-medium">Server URL (LAN or Tailscale)</div>
+        <Input
+          placeholder={info?.lan_url || (ts?.installed ? 'https://my-laptop.tail1234.ts.net' : 'http://192.168.1.10:27480')}
+          value={urlInput}
+          disabled={managedByFlag || busy}
+          onChange={(e) => setUrlInput(e.target.value)}
+          className="h-8 font-mono text-xs"
+        />
+        <p className="text-[11px] text-muted-foreground">
+          Leave blank to auto-detect your local Wi-Fi URL (or Tailscale URL when Serve is active), or enter a custom URL.
+        </p>
+
+        {error && <p className="text-xs text-destructive">{error}</p>}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button size="xs" disabled={managedByFlag || busy} onClick={() => void handleGenerate()}>
+            <RefreshCw className={cn('size-3.5', busy && 'animate-spin')} />
+            {info?.enabled ? 'Rotate token & save URL' : 'Enable & generate QR'}
+          </Button>
+          {info?.enabled && !managedByFlag && (
+            <Button variant="outline" size="xs" disabled={busy} onClick={() => void handleRevoke()}>
+              <Trash2 className="size-3.5" />
+              Revoke access
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {info?.enabled && info.qr_payload && (
+        <div className="flex flex-col items-center gap-3 rounded-lg border border-border bg-muted/20 p-4 sm:flex-row sm:items-start">
+          <QrSvg value={info.qr_payload} />
+          <div className="min-w-0 flex-1 space-y-2 text-xs">
+            <div className="font-medium text-foreground">Scan with LiteCode Mobile</div>
+            <p className="text-muted-foreground">
+              Open the Android app and tap <strong>Scan Pairing QR</strong>. Keep this token private.
+            </p>
+            {info.token && (
+              <div className="flex flex-wrap gap-2 pt-1">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => void copyText('token', info.token ?? '')}
+                >
+                  {copied === 'token' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  {copied === 'token' ? 'Token copied' : 'Copy token'}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => void copyText('payload', info.qr_payload ?? '')}
+                >
+                  {copied === 'payload' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+                  {copied === 'payload' ? 'JSON copied' : 'Copy pairing JSON'}
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

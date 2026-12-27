@@ -756,6 +756,18 @@ func (s *Store) ListAppSettings(ctx context.Context) (map[string]string, error) 
 	return out, rows.Err()
 }
 
+func (s *Store) GetAppSetting(ctx context.Context, key string) (string, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM app_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", fmt.Errorf("get app setting: %w", err)
+	}
+	return val, nil
+}
+
 func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO app_settings (key, value, updated_at)
@@ -765,6 +777,14 @@ func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("set app setting: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) DeleteAppSetting(ctx context.Context, key string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, key)
+	if err != nil {
+		return fmt.Errorf("delete app setting: %w", err)
 	}
 	return nil
 }

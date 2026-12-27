@@ -22,15 +22,16 @@ LiteCode/
 │   ├── git/                # os/exec wrappers for git worktree, status, diff, merge
 │   ├── pty/                # Agent process lifecycle & PTY streaming (creack/pty)
 │   └── db/                 # SQLite connection, migrations, and repository queries
-└── web/                    # Frontend SPA (React + Vite + TypeScript + Tailwind CSS)
-    ├── index.html
-    ├── package.json
-    ├── vite.config.ts
-    └── src/
-        ├── components/     # Reusable UI components
-        ├── features/       # Workspace, Session, Terminal, DiffViewer modules
-        ├── hooks/          # Custom hooks (e.g., WebSocket stream)
-        └── types/          # Shared TypeScript interfaces matching Go API payloads
+├── web/                    # Frontend SPA (React + Vite + TypeScript + Tailwind CSS)
+│   ├── index.html
+│   ├── package.json
+│   ├── vite.config.ts
+│   └── src/
+│       ├── components/     # Reusable UI components
+│       ├── features/       # Workspace, Session, Terminal, DiffViewer modules
+│       ├── hooks/          # Custom hooks (e.g., WebSocket stream)
+│       └── types/          # Shared TypeScript interfaces matching Go API payloads
+└── mobile/                 # Flutter Android companion app (connects via remote Bearer auth)
 ```
 
 ## 2. Tech Stack & Constraints

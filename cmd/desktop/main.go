@@ -29,7 +29,7 @@ func main() {
 	if os.Getenv("GOGC") == "" {
 		debug.SetGCPercent(50)
 	}
-	addr := flag.String("addr", "127.0.0.1:0", "Internal HTTP listen address")
+	addr := flag.String("addr", ":27480", "HTTP listen address (non-loopback requests require Bearer token; use 127.0.0.1:27480 for loopback-only)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	flag.Parse()
 
@@ -98,7 +98,22 @@ func main() {
 			_ = store.MarkRunningSessionsIdle(context.Background())
 
 			ptyMgr = pty.NewManager()
+			tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+			if !ok {
+				log.Fatalf("unexpected listener address type: %T", ln.Addr())
+			}
 			handler = api.New(store, ptyMgr, web.Handler())
+			handler.SetListenAddr(*addr, tcpAddr.Port)
+			if handler.RemoteEnabled() {
+				go func() {
+					st := handler.EnsureTailscaleServe(context.Background())
+					if st.Serving && st.URL != "" {
+						log.Printf("Tailscale Serve active at %s -> 127.0.0.1:%d", st.URL, tcpAddr.Port)
+					} else if st.Error != "" {
+						log.Printf("Tailscale Serve auto-start skipped: %s", st.Error)
+					}
+				}()
+			}
 			srv = &http.Server{
 				Handler:           handler,
 				ReadHeaderTimeout: 10 * time.Second,
@@ -109,10 +124,6 @@ func main() {
 				}
 			}()
 
-			tcpAddr, ok := ln.Addr().(*net.TCPAddr)
-			if !ok {
-				log.Fatalf("unexpected listener address type: %T", ln.Addr())
-			}
 			localURL = fmt.Sprintf("http://127.0.0.1:%d/", tcpAddr.Port)
 			log.Printf("LiteCode desktop serving %s (db: %s)", localURL, *dbPath)
 			close(ready)

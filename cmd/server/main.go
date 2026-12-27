@@ -30,7 +30,7 @@ const (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:27480", "HTTP listen address (keep on loopback: the API has no auth)")
+	addr := flag.String("addr", ":27480", "HTTP listen address (non-loopback requests require Bearer token; use 127.0.0.1:27480 for loopback-only)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window (auto-exits when closed)")
 	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode (implies -open)")
@@ -38,7 +38,22 @@ func main() {
 	autoExit := flag.Bool("auto-exit", false, "Automatically exit when all connected browser windows close")
 	installAuto := flag.Bool("install-autostart", false, "Linux: install a systemd user service that starts LiteCode on login/boot, then exit")
 	uninstallAuto := flag.Bool("uninstall-autostart", false, "Linux: remove the systemd user service, then exit")
+	remoteToken := flag.String("remote-token", "", "Bearer token for remote access (e.g. via Tailscale Serve); overrides stored token")
+	pairMode := flag.Bool("pair", false, "Ensure a remote pairing token exists, print pairing JSON for mobile setup, and exit")
+	remoteURL := flag.String("remote-url", "", "Optional public URL (e.g. https://<host>.<tailnet>.ts.net) saved with -pair")
 	flag.Parse()
+
+	effectiveRemoteToken := strings.TrimSpace(*remoteToken)
+	if effectiveRemoteToken == "" {
+		effectiveRemoteToken = strings.TrimSpace(os.Getenv("LITECODE_REMOTE_TOKEN"))
+	}
+
+	if *pairMode {
+		if err := runPairingCLI(*addr, *dbPath, effectiveRemoteToken, *remoteURL); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 
 	if *installAuto || *uninstallAuto {
 		var err error
@@ -93,6 +108,22 @@ func main() {
 
 	ptyMgr := pty.NewManager()
 	handler := api.New(store, ptyMgr, web.Handler())
+	if effectiveRemoteToken != "" {
+		handler.SetRemoteToken(effectiveRemoteToken)
+	}
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.Port > 0 {
+		handler.SetListenAddr(*addr, tcp.Port)
+		if handler.RemoteEnabled() {
+			go func() {
+				st := handler.EnsureTailscaleServe(context.Background())
+				if st.Serving && st.URL != "" {
+					log.Printf("Tailscale Serve active at %s -> 127.0.0.1:%d", st.URL, tcp.Port)
+				} else if st.Error != "" {
+					log.Printf("Tailscale Serve auto-start skipped: %s", st.Error)
+				}
+			}()
+		}
+	}
 
 	autoShutdown := make(chan struct{})
 	var shutdownOnce sync.Once
@@ -291,4 +322,60 @@ func defaultDBPath() string {
 		return filepath.Join(".litecode", "litecode.db")
 	}
 	return filepath.Join(home, ".litecode", "litecode.db")
+}
+
+func runPairingCLI(addr, dbPath, overrideToken, publicURL string) error {
+	// If a local LiteCode instance is already running, talk to it so its
+	// in-memory remote token stays in sync without requiring a restart.
+	if probeURL := buildListenURL(addr, nil); probeURL != "" && isLiteCodeHealthy(probeURL) {
+		client := &http.Client{Timeout: 3 * time.Second}
+		resp, err := client.Get(strings.TrimRight(probeURL, "/") + "/api/remote/pairing")
+		if err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var info api.RemotePairingInfo
+				if decErr := json.NewDecoder(resp.Body).Decode(&info); decErr == nil {
+					if !info.Enabled {
+						body := "{}"
+						if publicURL != "" {
+							b, _ := json.Marshal(map[string]string{"url": publicURL})
+							body = string(b)
+						}
+						postResp, postErr := client.Post(
+							strings.TrimRight(probeURL, "/")+"/api/remote/token",
+							"application/json",
+							strings.NewReader(body),
+						)
+						if postErr != nil {
+							return fmt.Errorf("generate remote token: %w", postErr)
+						}
+						defer postResp.Body.Close()
+						if postResp.StatusCode != http.StatusOK {
+							return fmt.Errorf("generate remote token: server returned %d", postResp.StatusCode)
+						}
+						if err := json.NewDecoder(postResp.Body).Decode(&info); err != nil {
+							return err
+						}
+					}
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					return enc.Encode(info)
+				}
+			}
+		}
+	}
+
+	store, err := db.Open(dbPath)
+	if err != nil {
+		return fmt.Errorf("open db: %w", err)
+	}
+	defer store.Close()
+
+	info, err := api.EnsureRemotePairing(context.Background(), store, overrideToken, publicURL)
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(info)
 }
