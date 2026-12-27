@@ -1,17 +1,25 @@
-# litecode_mobile
+# LiteCode Mobile
 
-A new Flutter project.
+Flutter Android companion app for **LiteCode**. Connects to a running LiteCode server over a remote URL (e.g., Tailscale Serve) using Bearer token pairing (`litecode -pair`).
 
-## Getting Started
+## Prerequisites
 
-This project is a starting point for a Flutter application.
+- Flutter SDK (`dart` SDK `^3.13.1`)
+- Android SDK / device or emulator
 
-A few resources to get you started if this is your first Flutter project:
+## Development
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+```bash
+flutter pub get
+flutter run
+```
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## Pairing with LiteCode Server
+
+On the host running LiteCode:
+
+```bash
+litecode -pair -remote-url https://<host>.<tailnet>.ts.net
+```
+
+Scan the QR code from the LiteCode web UI (or enter the server URL and Bearer token manually) in the app.

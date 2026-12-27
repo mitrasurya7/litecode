@@ -21,7 +21,7 @@ A lightweight local orchestrator for running AI coding agents (**Google Antigrav
 
 ## Prerequisites
 
-- **Go** 1.23+
+- **Go** 1.26+
 - **Node.js** 18+ & **npm**
 - **Git**
 - Optional:
@@ -115,12 +115,17 @@ litecode
 
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `-addr` | `127.0.0.1:27480` | HTTP server address and port (e.g., `127.0.0.1:9090`). |
+| `-addr` | `:27480` | HTTP listen address (non-loopback requests require Bearer token; use `127.0.0.1:27480` for loopback-only). |
 | `-db` | `~/.litecode/litecode.db` | Path to the SQLite database file. |
 | `-open` | `false` | Open LiteCode in a maximized standalone browser window and auto-exit when all windows close. |
 | `-fullscreen` | `false` | Launch in fullscreen mode (`--start-fullscreen`), implies `-open`. |
 | `-keep-alive` | `false` | Keep the server running in the background after GUI windows close (overrides auto-exit). |
 | `-auto-exit` | `false` | Automatically exit when all connected browser windows close (even without `-open`). |
+| `-install-autostart` | `false` | Linux: install and start a `systemd` user service for LiteCode, then exit. |
+| `-uninstall-autostart` | `false` | Linux: stop and remove the `systemd` user service, then exit. |
+| `-remote-token` | `""` | Bearer token for remote access (e.g. via Tailscale Serve); overrides stored token (or set `LITECODE_REMOTE_TOKEN`). |
+| `-pair` | `false` | Ensure a remote pairing token exists, print pairing JSON for mobile setup, and exit. |
+| `-remote-url` | `""` | Optional public URL (e.g. `https://<host>.<tailnet>.ts.net`) saved with `-pair`. |
 
 Example:
 ```bash
@@ -152,6 +157,11 @@ LiteCode/
 │   ├── git/          # Wrapper for git worktree, status, diff, merge
 │   └── pty/          # PTY & ACP (stdio JSON-RPC) process management
 ├── web/              # React + Vite + TypeScript + Tailwind CSS frontend
+├── mobile/           # Flutter Android companion app (remote Bearer auth)
 ├── docs/             # PRD & task checklist
 └── Makefile          # Build, run, test, and cross-compile targets
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
