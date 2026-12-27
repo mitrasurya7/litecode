@@ -43,6 +43,376 @@ export function parseDelegatedModel(
   return { model: target, rest: (m[2] ?? '').trim() };
 }
 
+const IMAGE_TOKEN_RE = /\bimage(\d+)\b/g;
+const GENERIC_IMAGE_NAME_RE = /^(?:pasted(?:-\d+)*|image)\.[a-z0-9]+$/i;
+
+export function imagePlaceholderToken(index: number): string {
+  return `image${index}`;
+}
+
+export function parseAttachmentIndex(name: string): number | null {
+  const m = /^image(\d+)\b/.exec(name);
+  return m ? Number(m[1]) : null;
+}
+
+export function formatAttachmentName(index: number, origName: string): string {
+  const clean = origName.replace(/["\]\r\n]/g, '').trim();
+  if (!clean || GENERIC_IMAGE_NAME_RE.test(clean) || /^image\d+\b/.test(clean)) {
+    return `image${index}`;
+  }
+  return `image${index} (${clean})`;
+}
+
+export function nextImageIndex(
+  text: string,
+  attachments: UploadedAttachment[],
+  pendingIndices: Iterable<number> = [],
+): number {
+  let max = 0;
+  for (const m of text.matchAll(IMAGE_TOKEN_RE)) {
+    const n = Number(m[1]);
+    if (Number.isSafeInteger(n) && n > max) max = n;
+  }
+  for (const a of attachments) {
+    const n = parseAttachmentIndex(a.name);
+    if (n !== null && n > max) max = n;
+  }
+  for (const n of pendingIndices) {
+    if (n > max) max = n;
+  }
+  return max + 1;
+}
+
+export function insertInlineText(
+  text: string,
+  start: number,
+  end: number,
+  inserted: string,
+): { value: string; cursor: number } {
+  const s = Math.max(0, Math.min(start, text.length));
+  const e = Math.max(s, Math.min(end, text.length));
+  const before = text.slice(0, s);
+  const after = text.slice(e);
+  const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : '';
+  const trail = after.length === 0 || !/^\s/.test(after) ? ' ' : '';
+  const chunk = `${lead}${inserted}${trail}`;
+  return {
+    value: `${before}${chunk}${after}`,
+    cursor: s + chunk.length,
+  };
+}
+
+export function removeImageToken(text: string, index: number): string {
+  const token = imagePlaceholderToken(index);
+  return text
+    .replace(new RegExp(`[ \\t]+\\b${token}\\b[ \\t]+`, 'g'), ' ')
+    .replace(new RegExp(`\\b${token}\\b[ \\t]+`, 'g'), '')
+    .replace(new RegExp(`[ \\t]+\\b${token}\\b`, 'g'), '')
+    .replace(new RegExp(`\\b${token}\\b`, 'g'), '');
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const BLOCK_TAGS = new Set(['DIV', 'P', 'LI', 'BLOCKQUOTE']);
+
+function createImageChip(token: string): HTMLSpanElement {
+  const chip = document.createElement('span');
+  chip.contentEditable = 'false';
+  chip.dataset.imageToken = token;
+  chip.className =
+    'mx-0.5 inline-flex select-none items-center gap-1 rounded bg-muted/60 px-1.5 py-px align-baseline text-[13px] font-medium leading-snug text-foreground';
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'shrink-0 opacity-80');
+
+  const rect = document.createElementNS(SVG_NS, 'rect');
+  rect.setAttribute('width', '18');
+  rect.setAttribute('height', '18');
+  rect.setAttribute('x', '3');
+  rect.setAttribute('y', '3');
+  rect.setAttribute('rx', '2');
+  rect.setAttribute('ry', '2');
+  const circle = document.createElementNS(SVG_NS, 'circle');
+  circle.setAttribute('cx', '9');
+  circle.setAttribute('cy', '9');
+  circle.setAttribute('r', '2');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', 'm21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21');
+  svg.append(rect, circle, path);
+
+  const label = document.createElement('span');
+  label.textContent = token;
+
+  chip.append(svg, label);
+  return chip;
+}
+
+function appendTextWithBreaks(frag: DocumentFragment, chunk: string) {
+  if (!chunk) return;
+  const lines = chunk.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    if (i > 0) {
+      const br = document.createElement('br');
+      br.dataset.newline = 'true';
+      frag.append(br);
+    }
+    if (lines[i]) frag.append(document.createTextNode(lines[i]));
+  }
+}
+
+function buildEditorDom(el: HTMLElement, text: string, activeIndices: ReadonlySet<number>) {
+  const frag = document.createDocumentFragment();
+  if (text) {
+    let lastIdx = 0;
+    for (const m of text.matchAll(IMAGE_TOKEN_RE)) {
+      const idx = Number(m[1]);
+      if (!activeIndices.has(idx) || m.index === undefined) continue;
+      if (m.index > lastIdx) appendTextWithBreaks(frag, text.slice(lastIdx, m.index));
+      frag.append(createImageChip(m[0]));
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < text.length) appendTextWithBreaks(frag, text.slice(lastIdx));
+    if (text.endsWith('\n')) {
+      const sentinel = document.createElement('br');
+      sentinel.dataset.sentinel = 'true';
+      frag.append(sentinel);
+    }
+  }
+  el.replaceChildren(frag);
+}
+
+function normalizeEditorText(s: string): string {
+  return s.replace(/\u200B/g, '').replace(/\u00A0/g, ' ');
+}
+
+function isBogusTrailingBr(node: Node, root: HTMLElement): boolean {
+  if (node.nodeType !== Node.ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  if (el.tagName !== 'BR' || el.dataset.newline === 'true' || el.dataset.sentinel === 'true') {
+    return false;
+  }
+  return node.parentNode === root && node === root.lastChild;
+}
+
+function serializeNode(node: Node, root: HTMLElement): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return normalizeEditorText((node as Text).data);
+  }
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const el = node as HTMLElement;
+  if (el.dataset.imageToken) return el.dataset.imageToken;
+  if (el.tagName === 'BR') {
+    if (el.dataset.sentinel === 'true' || isBogusTrailingBr(el, root)) return '';
+    return '\n';
+  }
+  let out = '';
+  for (let i = 0; i < el.childNodes.length; i++) {
+    const child = el.childNodes[i];
+    if (
+      i > 0 &&
+      child.nodeType === Node.ELEMENT_NODE &&
+      BLOCK_TAGS.has((child as HTMLElement).tagName) &&
+      out.length > 0 &&
+      !out.endsWith('\n')
+    ) {
+      out += '\n';
+    }
+    out += serializeNode(child, root);
+  }
+  return out;
+}
+
+function serializeEditor(el: HTMLElement): string {
+  // Browsers often leave a lone <br> or <div><br></div> after deleting all content.
+  if (el.childNodes.length === 0) return '';
+  if (el.childNodes.length === 1) {
+    const only = el.firstChild;
+    if (only?.nodeName === 'BR' && (only as HTMLElement).dataset.newline !== 'true') return '';
+    if (
+      only?.nodeType === Node.ELEMENT_NODE &&
+      BLOCK_TAGS.has((only as HTMLElement).tagName) &&
+      only.childNodes.length === 1 &&
+      only.firstChild?.nodeName === 'BR' &&
+      (only.firstChild as HTMLElement).dataset.newline !== 'true'
+    ) {
+      return '';
+    }
+  }
+  return serializeNode(el, el);
+}
+
+function domPointToTextOffset(root: HTMLElement, targetNode: Node, targetOffset: number): number {
+  let count = 0;
+  let found = false;
+
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === targetNode) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        count += normalizeEditorText((node as Text).data.slice(0, targetOffset)).length;
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as HTMLElement;
+        if (el.dataset.imageToken) {
+          count += targetOffset > 0 ? el.dataset.imageToken.length : 0;
+        } else {
+          const limit = Math.min(targetOffset, el.childNodes.length);
+          for (let i = 0; i < limit; i++) {
+            const child = el.childNodes[i];
+            if (
+              i > 0 &&
+              child.nodeType === Node.ELEMENT_NODE &&
+              BLOCK_TAGS.has((child as HTMLElement).tagName) &&
+              count > 0
+            ) {
+              const prev = serializeNode(el.childNodes[i - 1], root);
+              if (prev.length > 0 && !prev.endsWith('\n')) count += 1;
+            }
+            count += serializeNode(child, root).length;
+          }
+        }
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      count += normalizeEditorText((node as Text).data).length;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.dataset.imageToken) {
+      if (el.contains(targetNode)) {
+        count += el.dataset.imageToken.length;
+        found = true;
+      } else {
+        count += el.dataset.imageToken.length;
+      }
+      return;
+    }
+    if (el.tagName === 'BR') {
+      if (el.dataset.sentinel !== 'true' && !isBogusTrailingBr(el, root)) count += 1;
+      return;
+    }
+    for (let i = 0; i < el.childNodes.length; i++) {
+      const child = el.childNodes[i];
+      if (
+        i > 0 &&
+        child.nodeType === Node.ELEMENT_NODE &&
+        BLOCK_TAGS.has((child as HTMLElement).tagName) &&
+        count > 0
+      ) {
+        const prev = serializeNode(el.childNodes[i - 1], root);
+        if (prev.length > 0 && !prev.endsWith('\n')) count += 1;
+      }
+      walk(child);
+      if (found) return;
+    }
+  };
+
+  walk(root);
+  return count;
+}
+
+function getSelectionOffsets(el: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return null;
+  const start = domPointToTextOffset(el, range.startContainer, range.startOffset);
+  const end = range.collapsed ? start : domPointToTextOffset(el, range.endContainer, range.endOffset);
+  return start <= end ? { start, end } : { start: end, end: start };
+}
+
+function setCaretOffset(el: HTMLElement, targetOffset: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  let count = 0;
+  let placed = false;
+
+  const place = (node: Node, offset: number) => {
+    range.setStart(node, offset);
+    range.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    placed = true;
+  };
+
+  const walk = (parent: HTMLElement) => {
+    for (let i = 0; i < parent.childNodes.length; i++) {
+      if (placed) return;
+      const child = parent.childNodes[i];
+      if (child.nodeType === Node.TEXT_NODE) {
+        const data = (child as Text).data;
+        const len = normalizeEditorText(data).length;
+        if (targetOffset <= count + len) {
+          place(child, Math.max(0, Math.min(targetOffset - count, data.length)));
+          return;
+        }
+        count += len;
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        const childEl = child as HTMLElement;
+        if (childEl.dataset.imageToken) {
+          const len = childEl.dataset.imageToken.length;
+          if (targetOffset <= count) {
+            place(parent, i);
+            return;
+          }
+          if (targetOffset <= count + len) {
+            place(parent, i + 1);
+            return;
+          }
+          count += len;
+        } else if (childEl.tagName === 'BR') {
+          if (childEl.dataset.sentinel === 'true') continue;
+          if (targetOffset <= count) {
+            place(parent, i);
+            return;
+          }
+          count += 1;
+          if (targetOffset === count) {
+            const next = parent.childNodes[i + 1];
+            if (next && next.nodeType === Node.TEXT_NODE) {
+              place(next, 0);
+            } else {
+              place(parent, i + 1);
+            }
+            return;
+          }
+        } else {
+          walk(childEl);
+        }
+      }
+    }
+  };
+
+  walk(el);
+  if (!placed) {
+    let endIdx = el.childNodes.length;
+    while (
+      endIdx > 0 &&
+      el.childNodes[endIdx - 1].nodeType === Node.ELEMENT_NODE &&
+      (el.childNodes[endIdx - 1] as HTMLElement).dataset.sentinel === 'true'
+    ) {
+      endIdx -= 1;
+    }
+    const last = endIdx > 0 ? el.childNodes[endIdx - 1] : null;
+    if (last && last.nodeType === Node.TEXT_NODE) {
+      place(last, (last as Text).data.length);
+    } else {
+      place(el, endIdx);
+    }
+  }
+}
+
 export function formatPromptWithAttachments(prompt: string, attachments: UploadedAttachment[]): string {
   const text = prompt.trim();
   if (attachments.length === 0) return text;
@@ -170,8 +540,12 @@ export function Composer({
   voiceLanguage = 'auto',
   className,
 }: ComposerProps) {
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const editorRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const domValueRef = useRef<string | null>(null);
+  const domActiveKeyRef = useRef<string>('');
+  const composingRef = useRef(false);
+  const [pendingIndices, setPendingIndices] = useState<number[]>([]);
   const [cursor, setCursor] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -287,84 +661,219 @@ export function Composer({
     setActiveIdx(0);
   }, [trigger?.kind, trigger?.query]);
 
+  const activeIndices = useMemo(() => {
+    const set = new Set<number>(pendingIndices);
+    for (const a of attachments) {
+      const idx = parseAttachmentIndex(a.name);
+      if (idx !== null) set.add(idx);
+    }
+    return set;
+  }, [attachments, pendingIndices]);
+
+  const activeKey = useMemo(
+    () => Array.from(activeIndices).sort((a, b) => a - b).join(','),
+    [activeIndices],
+  );
+
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const pendingIndicesRef = useRef<Set<number>>(new Set());
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: value.length,
+    end: value.length,
+  });
+
+  function currentActiveIndices(): Set<number> {
+    const set = new Set<number>(pendingIndicesRef.current);
+    for (const a of attachmentsRef.current) {
+      const idx = parseAttachmentIndex(a.name);
+      if (idx !== null) set.add(idx);
+    }
+    return set;
+  }
+
+  function syncEditorDom(nextVal: string, caretOffset?: number, focus = false) {
+    const el = editorRef.current;
+    if (!el) return;
+    const indices = currentActiveIndices();
+    buildEditorDom(el, nextVal, indices);
+    domValueRef.current = nextVal;
+    domActiveKeyRef.current = Array.from(indices).sort((a, b) => a - b).join(',');
+    if (caretOffset !== undefined && (focus || document.activeElement === el)) {
+      if (focus) el.focus();
+      setCaretOffset(el, Math.max(0, Math.min(caretOffset, nextVal.length)));
+    }
+  }
+
+  function commitValue(nextVal: string, nextCursor: number, focus = false) {
+    const clamped = Math.max(0, Math.min(nextCursor, nextVal.length));
+    valueRef.current = nextVal;
+    selectionRef.current = { start: clamped, end: clamped };
+    syncEditorDom(nextVal, clamped, focus);
+    onChange(nextVal);
+    setCursor(clamped);
+  }
+
+  useEffect(() => {
+    if (composingRef.current) return;
+    if (domValueRef.current === value && domActiveKeyRef.current === activeKey) return;
+    const el = editorRef.current;
+    if (!el) return;
+    const wasFocused = document.activeElement === el;
+    const caret = wasFocused ? (getSelectionOffsets(el)?.start ?? selectionRef.current.start) : undefined;
+    buildEditorDom(el, value, activeIndices);
+    domValueRef.current = value;
+    domActiveKeyRef.current = activeKey;
+    if (wasFocused && caret !== undefined) {
+      setCaretOffset(el, Math.max(0, Math.min(caret, value.length)));
+    }
+  }, [value, activeKey, activeIndices]);
+
   useEffect(() => {
     if (!focusNonce) return;
     requestAnimationFrame(() => {
-      const el = textareaRef.current;
+      const el = editorRef.current;
       if (!el) return;
       el.focus();
-      const end = el.value.length;
-      el.setSelectionRange(end, end);
+      const end = valueRef.current.length;
+      selectionRef.current = { start: end, end };
+      setCaretOffset(el, end);
       setCursor(end);
     });
   }, [focusNonce]);
 
+  function getSelectionRange(): { start: number; end: number } {
+    const max = valueRef.current.length;
+    const clamp = (r: { start: number; end: number }) => {
+      const start = Math.max(0, Math.min(r.start, max));
+      const end = Math.max(start, Math.min(r.end, max));
+      return { start, end };
+    };
+    const el = editorRef.current;
+    if (el && document.activeElement === el) {
+      const offsets = getSelectionOffsets(el);
+      if (offsets) return clamp(offsets);
+    }
+    return clamp(selectionRef.current);
+  }
+
   function applySuggestion(s: Suggestion) {
     if (!trigger) return;
-    const next = value.slice(0, trigger.start) + s.insert + value.slice(trigger.end);
+    const next = valueRef.current.slice(0, trigger.start) + s.insert + valueRef.current.slice(trigger.end);
     const nextCursor = trigger.start + s.insert.length;
-    onChange(next);
-    setCursor(nextCursor);
     setDismissedAt(trigger.start);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCursor, nextCursor);
-      }
-    });
+    commitValue(next, nextCursor, true);
   }
 
   function insertTrigger(symbol: '/' | '@') {
-    const el = textareaRef.current;
-    const pos = el?.selectionStart ?? value.length;
-    const needsSpace = pos > 0 && !/\s/.test(value[pos - 1]);
+    const { start, end } = getSelectionRange();
+    const curVal = valueRef.current;
+    const needsSpace = start > 0 && !/\s/.test(curVal[start - 1]);
     const insert = (needsSpace ? ' ' : '') + symbol;
-    const next = value.slice(0, pos) + insert + value.slice(pos);
-    const nextCursor = pos + insert.length;
-    onChange(next);
-    setCursor(nextCursor);
+    const next = curVal.slice(0, start) + insert + curVal.slice(end);
+    const nextCursor = start + insert.length;
     setDismissedAt(null);
-    requestAnimationFrame(() => {
-      el?.focus();
-      el?.setSelectionRange(nextCursor, nextCursor);
-    });
+    commitValue(next, nextCursor, true);
   }
 
   function togglePlanMode() {
-    setPlanMode((prev) => {
-      const next = !prev;
-      const trimmed = value.trimStart();
-      if (next && !trimmed.startsWith('/plan ')) {
-        onChange(`/plan ${value}`);
-      } else if (!next && value.startsWith('/plan ')) {
-        onChange(value.slice(6));
-      }
-      textareaRef.current?.focus();
-      return next;
-    });
+    const next = !planMode;
+    setPlanMode(next);
+    const curVal = valueRef.current;
+    const trimmed = curVal.trimStart();
+    if (next && !trimmed.startsWith('/plan ')) {
+      commitValue(`/plan ${curVal}`, selectionRef.current.start + 6, true);
+    } else if (!next && curVal.startsWith('/plan ')) {
+      commitValue(curVal.slice(6), Math.max(0, selectionRef.current.start - 6), true);
+    } else {
+      editorRef.current?.focus();
+    }
   }
 
-  const attachmentsRef = useRef(attachments);
-  attachmentsRef.current = attachments;
+  function insertAtCursor(inserted: string, focus = true) {
+    const { start, end } = getSelectionRange();
+    const { value: nextVal, cursor: nextCursor } = insertInlineText(
+      valueRef.current,
+      start,
+      end,
+      inserted,
+    );
+    setDismissedAt(null);
+    commitValue(nextVal, nextCursor, focus);
+  }
+
+  function replaceSelection(rawText: string, focus = true) {
+    const { start, end } = getSelectionRange();
+    const curVal = valueRef.current;
+    const nextVal = curVal.slice(0, start) + rawText + curVal.slice(end);
+    setDismissedAt(null);
+    commitValue(nextVal, start + rawText.length, focus);
+  }
+
+  function appendAttachment(uploaded: UploadedAttachment, index: number) {
+    if (!onAttachmentsChange) return;
+    const labeled: UploadedAttachment = {
+      ...uploaded,
+      name: formatAttachmentName(index, uploaded.name),
+    };
+    const next = [...attachmentsRef.current, labeled];
+    attachmentsRef.current = next;
+    onAttachmentsChange(next);
+  }
+
+  function removeAttachment(att: UploadedAttachment) {
+    const nextAtts = attachmentsRef.current.filter((x) => x.id !== att.id);
+    attachmentsRef.current = nextAtts;
+    onAttachmentsChange?.(nextAtts);
+    const idx = parseAttachmentIndex(att.name);
+    if (idx !== null) {
+      const nextVal = removeImageToken(valueRef.current, idx);
+      if (nextVal !== valueRef.current) {
+        const nextPos = Math.min(selectionRef.current.start, nextVal.length);
+        commitValue(nextVal, nextPos, false);
+        return;
+      }
+    }
+    syncEditorDom(valueRef.current);
+  }
 
   async function uploadImageFiles(files: File[]) {
     if (!onAttachmentsChange || files.length === 0) return;
     setAttachError(null);
-    setUploadingCount((c) => c + files.length);
-    for (const file of files) {
+    const startIdx = nextImageIndex(
+      valueRef.current,
+      attachmentsRef.current,
+      pendingIndicesRef.current,
+    );
+    const entries = files.map((file, offset) => ({ file, index: startIdx + offset }));
+    for (const { index } of entries) pendingIndicesRef.current.add(index);
+    setPendingIndices(Array.from(pendingIndicesRef.current));
+    insertAtCursor(entries.map((entry) => imagePlaceholderToken(entry.index)).join(' '), true);
+    setUploadingCount((c) => c + entries.length);
+    for (const { file, index } of entries) {
       try {
         const uploaded = await api.uploadAttachment(file);
-        onAttachmentsChange([...attachmentsRef.current, uploaded]);
+        if (new RegExp(`\\b${imagePlaceholderToken(index)}\\b`).test(valueRef.current)) {
+          appendAttachment(uploaded, index);
+        }
       } catch (err) {
+        const cleaned = removeImageToken(valueRef.current, index);
+        if (cleaned !== valueRef.current) {
+          const nextPos = Math.min(selectionRef.current.start, cleaned.length);
+          commitValue(cleaned, nextPos, false);
+        }
         setAttachError(err instanceof Error ? err.message : 'Failed to upload image');
       } finally {
+        pendingIndicesRef.current.delete(index);
+        setPendingIndices(Array.from(pendingIndicesRef.current));
         setUploadingCount((c) => Math.max(0, c - 1));
       }
     }
   }
 
-  function handlePaste(e: ClipboardEvent<HTMLTextAreaElement>) {
+  function handlePaste(e: ClipboardEvent<HTMLDivElement>) {
     const images: File[] = [];
     const others: File[] = [];
     const pushFile = (file: File, mime: string) => {
@@ -373,7 +882,7 @@ export function Composer({
         const named =
           file.name && file.name !== 'image.png'
             ? file
-            : new File([file], `pasted-${Date.now()}.${ext}`, { type: mime });
+            : new File([file], `pasted-${Date.now()}-${images.length + 1}.${ext}`, { type: mime });
         images.push(named);
       } else {
         others.push(file);
@@ -388,7 +897,7 @@ export function Composer({
         if (file) pushFile(file, item.type || file.type);
       }
     }
-    if (images.length === 0 && e.clipboardData?.files?.length) {
+    if (images.length === 0 && others.length === 0 && e.clipboardData?.files?.length) {
       for (const file of Array.from(e.clipboardData.files)) {
         pushFile(file, file.type);
       }
@@ -399,23 +908,35 @@ export function Composer({
         void uploadImageFiles(images);
       }
       if (others.length > 0) {
-        const refs = others.map((f) => `@${f.name}`).join(' ');
-        const sep = value.length > 0 && !/\s$/.test(value) ? ' ' : '';
-        onChange(`${value}${sep}${refs} `);
+        insertAtCursor(others.map((f) => `@${f.name}`).join(' '), true);
       }
       return;
     }
 
-    // Fallback for Linux WebKitGTK (Wails .deb), where pasting an image into a
-    // <textarea> often omits image entries from clipboardData.
-    if (onAttachmentsChange && !(e.clipboardData?.getData('text/plain') ?? '').trim()) {
+    const plain = e.clipboardData?.getData('text/plain') ?? '';
+    if (plain) {
+      e.preventDefault();
+      replaceSelection(plain.replace(/\r\n?/g, '\n'), true);
+      return;
+    }
+
+    // Fallback for Linux WebKitGTK (Wails .deb), where pasting an image into an
+    // editable element often omits image entries from clipboardData.
+    if (onAttachmentsChange) {
+      e.preventDefault();
       setAttachError(null);
       setUploadingCount((c) => c + 1);
       void api
         .pasteClipboardImage()
         .then((uploaded) => {
           if (uploaded) {
-            onAttachmentsChange([...attachmentsRef.current, uploaded]);
+            const idx = nextImageIndex(
+              valueRef.current,
+              attachmentsRef.current,
+              pendingIndicesRef.current,
+            );
+            appendAttachment(uploaded, idx);
+            insertAtCursor(imagePlaceholderToken(idx), false);
           }
         })
         .catch(() => {
@@ -437,18 +958,47 @@ export function Composer({
     }
     const textFiles = onAttachmentsChange ? others : all;
     if (textFiles.length > 0) {
-      const refs = textFiles.map((f) => `@${f.name}`).join(' ');
-      const sep = value.length > 0 && !/\s$/.test(value) ? ' ' : '';
-      onChange(`${value}${sep}${refs} `);
+      insertAtCursor(textFiles.map((f) => `@${f.name}`).join(' '), true);
     }
-    textareaRef.current?.focus();
+    editorRef.current?.focus();
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
 
   const effectiveCanSubmit =
     (canSubmit || attachments.length > 0) && uploadingCount === 0;
 
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
+  function pruneDeletedAttachments(prevVal: string, nextVal: string) {
+    if (!onAttachmentsChange || attachmentsRef.current.length === 0) return;
+    const nextAtts = attachmentsRef.current.filter((a) => {
+      const idx = parseAttachmentIndex(a.name);
+      if (idx === null) return true;
+      const re = new RegExp(`\\b${imagePlaceholderToken(idx)}\\b`);
+      return !re.test(prevVal) || re.test(nextVal);
+    });
+    if (nextAtts.length !== attachmentsRef.current.length) {
+      attachmentsRef.current = nextAtts;
+      onAttachmentsChange(nextAtts);
+    }
+  }
+
+  function handleInput() {
+    const el = editorRef.current;
+    if (!el) return;
+    const prevVal = valueRef.current;
+    const nextVal = serializeEditor(el);
+    const offsets = getSelectionOffsets(el) ?? { start: nextVal.length, end: nextVal.length };
+    domValueRef.current = nextVal;
+    valueRef.current = nextVal;
+    selectionRef.current = offsets;
+    onChange(nextVal);
+    setCursor(offsets.start);
+    setDismissedAt(null);
+    if (!composingRef.current) {
+      pruneDeletedAttachments(prevVal, nextVal);
+    }
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
     if (trigger && suggestions.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -482,6 +1032,75 @@ export function Composer({
         return;
       }
     }
+    if (
+      (e.key === 'Backspace' || e.key === 'Delete') &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !e.nativeEvent.isComposing &&
+      onAttachmentsChange
+    ) {
+      const { start, end } = getSelectionRange();
+      if (start === end) {
+        const curVal = valueRef.current;
+        const pos = Math.min(start, curVal.length);
+        let matchToken: string | null = null;
+        let idx: number | null = null;
+        let tokStart = pos;
+        let tokEnd = pos;
+        if (e.key === 'Backspace' && !/^\w/.test(curVal.slice(pos))) {
+          const m = /\bimage(\d+)$/.exec(curVal.slice(0, pos));
+          if (m) {
+            matchToken = m[0];
+            idx = Number(m[1]);
+            tokStart = pos - m[0].length;
+            tokEnd = pos;
+          }
+        } else if (e.key === 'Delete' && !/\w$/.test(curVal.slice(0, pos))) {
+          const m = /^image(\d+)\b/.exec(curVal.slice(pos));
+          if (m) {
+            matchToken = m[0];
+            idx = Number(m[1]);
+            tokStart = pos;
+            tokEnd = pos + m[0].length;
+          }
+        }
+        if (
+          matchToken &&
+          idx !== null &&
+          (attachmentsRef.current.some((a) => parseAttachmentIndex(a.name) === idx) ||
+            pendingIndicesRef.current.has(idx))
+        ) {
+          e.preventDefault();
+          if (
+            tokStart > 0 &&
+            curVal[tokStart - 1] === ' ' &&
+            (tokEnd === curVal.length || curVal[tokEnd] === ' ')
+          ) {
+            tokStart -= 1;
+          } else if (tokStart === 0 && curVal[tokEnd] === ' ') {
+            tokEnd += 1;
+          }
+          const nextVal = curVal.slice(0, tokStart) + curVal.slice(tokEnd);
+          if (!new RegExp(`\\b${matchToken}\\b`).test(nextVal)) {
+            const nextAtts = attachmentsRef.current.filter(
+              (a) => parseAttachmentIndex(a.name) !== idx,
+            );
+            if (nextAtts.length !== attachmentsRef.current.length) {
+              attachmentsRef.current = nextAtts;
+              onAttachmentsChange(nextAtts);
+            }
+          }
+          commitValue(nextVal, tokStart, true);
+          return;
+        }
+      }
+    }
+    if (e.key === 'Enter' && e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      replaceSelection('\n', true);
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (!effectiveCanSubmit || submitting) return;
@@ -495,8 +1114,12 @@ export function Composer({
   }
 
   const syncCursor = () => {
-    const pos = textareaRef.current?.selectionStart ?? value.length;
-    setCursor(pos);
+    const el = editorRef.current;
+    if (!el) return;
+    const offsets = getSelectionOffsets(el);
+    if (!offsets) return;
+    selectionRef.current = offsets;
+    setCursor(offsets.start);
     setDismissedAt(null);
   };
 
@@ -590,54 +1213,80 @@ export function Composer({
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="group relative flex items-center gap-1.5 rounded-lg border border-border bg-muted/40 p-1 pr-2 text-[11px]"
+                className="group relative size-14 shrink-0 overflow-hidden rounded-lg border border-border bg-muted/40"
                 title={att.name}
               >
                 <img
                   src={att.url}
                   alt={att.name}
-                  className="size-8 rounded object-cover"
+                  className="size-full object-cover"
                 />
-                <span className="max-w-[120px] truncate text-muted-foreground">{att.name}</span>
                 <button
                   type="button"
                   aria-label={`Remove ${att.name}`}
-                  onClick={() => onAttachmentsChange?.(attachments.filter((x) => x.id !== att.id))}
-                  className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  onClick={() => removeAttachment(att)}
+                  className="absolute right-1 top-1 flex size-5 items-center justify-center rounded-full border border-white/20 bg-black/75 text-white transition-colors hover:bg-black"
                 >
                   <X className="size-3" />
                 </button>
               </div>
             ))}
             {uploadingCount > 0 && (
-              <div className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-border bg-muted/40 px-2.5 text-[11px] text-muted-foreground">
-                <Loader2 className="size-3.5 animate-spin" />
-                Uploading image…
+              <div
+                aria-label="Uploading image"
+                title="Uploading image…"
+                className="flex size-14 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-muted-foreground"
+              >
+                <Loader2 className="size-4 animate-spin" />
               </div>
             )}
             {attachError && <span className="text-[11px] text-destructive">{attachError}</span>}
             {voice.error && <span className="text-[11px] text-destructive">{voice.error}</span>}
           </div>
         )}
-        <textarea
-          ref={textareaRef}
-          rows={rows}
-          value={value}
-          disabled={disabled}
-          onPaste={handlePaste}
-          onChange={(e) => {
-            onChange(e.target.value);
-            setCursor(e.target.selectionStart ?? e.target.value.length);
-            setDismissedAt(null);
-          }}
-          onClick={syncCursor}
-          onKeyUp={(e) => {
-            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) syncCursor();
-          }}
-          onKeyDown={handleKeyDown}
-          placeholder={placeholder}
-          className="block max-h-60 min-h-12 w-full resize-none bg-transparent px-3.5 pt-3 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
-        />
+        <div className="relative">
+          {!value && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-3.5 top-3 truncate text-sm leading-relaxed text-muted-foreground"
+            >
+              {placeholder}
+            </div>
+          )}
+          <div
+            ref={editorRef}
+            role="textbox"
+            aria-multiline="true"
+            aria-label={placeholder}
+            aria-disabled={disabled || undefined}
+            tabIndex={disabled ? -1 : 0}
+            contentEditable={!disabled}
+            suppressContentEditableWarning
+            onInput={handleInput}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            onKeyUp={(e) => {
+              if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) {
+                syncCursor();
+              }
+            }}
+            onMouseUp={syncCursor}
+            onClick={syncCursor}
+            onFocus={syncCursor}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+              handleInput();
+            }}
+            style={{ minHeight: rows > 2 ? `${rows * 1.5 + 0.75}rem` : '3rem' }}
+            className={cn(
+              'block max-h-60 w-full overflow-y-auto whitespace-pre-wrap break-words px-3.5 pt-3 text-sm leading-relaxed text-foreground outline-none',
+              disabled && 'cursor-not-allowed',
+            )}
+          />
+        </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1 px-2 pb-2 pt-1">
           <input
             ref={fileInputRef}
