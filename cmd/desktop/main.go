@@ -38,6 +38,13 @@ func main() {
 
 	api.CleanupOldExecutable()
 
+	if os.Getenv("LITECODE_RESTARTED") == "1" {
+		_ = os.Unsetenv("LITECODE_RESTARTED")
+		// Give the session D-Bus daemon a brief moment after execve closes the
+		// previous socket so Wails SingleInstanceLock reacquires cleanly.
+		time.Sleep(200 * time.Millisecond)
+	}
+
 	if *showVersion {
 		fmt.Printf("litecode-desktop v%s\n", api.Version)
 		return
@@ -214,7 +221,7 @@ func main() {
 		log.Fatalf("wails run: %v", err)
 	}
 	if restarting.Load() {
-		if err := api.ReexecSelf(); err != nil {
+		if err := api.ReexecSelf("LITECODE_RESTARTED=1"); err != nil {
 			log.Fatalf("restart after update failed: %v", err)
 		}
 	}

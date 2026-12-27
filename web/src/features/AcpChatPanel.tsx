@@ -16,6 +16,7 @@ import {
   MessageSquareDashed,
   Pencil,
   Play,
+  RotateCcw,
   Quote,
   ShieldAlert,
   ShieldCheck,
@@ -1262,6 +1263,14 @@ export function AcpChatPanel({
     return null;
   })();
 
+  const lastUserText = (() => {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const it = items[i];
+      if (it.kind === 'user') return it.text;
+    }
+    return '';
+  })();
+
   useEffect(() => {
     onWorkingChangeRef.current?.(isWorking);
   }, [isWorking, session.id]);
@@ -1632,7 +1641,16 @@ export function AcpChatPanel({
                   className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3 py-2 text-xs text-destructive"
                 >
                   <CircleAlert className="mt-px size-3.5 shrink-0" />
-                  <span className="whitespace-pre-wrap">{item.text}</span>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap">{item.text}</span>
+                  {lastUserText && !isBusy && (
+                    <button
+                      type="button"
+                      onClick={() => submitDirectPrompt(lastUserText)}
+                      className="inline-flex shrink-0 items-center gap-1 rounded border border-destructive/30 px-1.5 py-0.5 font-medium hover:bg-destructive/15"
+                    >
+                      <RotateCcw className="size-3" /> Retry
+                    </button>
+                  )}
                 </div>
               );
             }

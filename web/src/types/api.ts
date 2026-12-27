@@ -407,6 +407,7 @@ export interface UpdateStatus {
   current_version: string;
   latest_version?: string;
   update_available: boolean;
+  pending_restart_version?: string;
   release_url?: string;
   release_notes?: string;
   published_at?: string;
@@ -414,6 +415,7 @@ export interface UpdateStatus {
   asset_size?: number;
   deb_url?: string;
   can_self_update: boolean;
+  requires_elevation?: boolean;
   read_only_reason?: string;
   checked_at?: string;
 }

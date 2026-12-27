@@ -65,6 +65,8 @@ interface ThreadSidebarProps {
   activeSkillsCount?: number;
   onOpenSettings: () => void;
   onOpenUpdate?: () => void;
+  onRestartUpdate?: () => void;
+  restartingUpdate?: boolean;
   onCollapse: () => void;
 }
 
@@ -122,6 +124,8 @@ export function ThreadSidebar({
   activeSkillsCount = 0,
   onOpenSettings,
   onOpenUpdate,
+  onRestartUpdate,
+  restartingUpdate = false,
   onCollapse,
 }: ThreadSidebarProps) {
   const [query, setQuery] = useState('');
@@ -798,15 +802,31 @@ export function ThreadSidebar({
           <div className="flex min-w-0 items-center gap-1.5 text-emerald-400">
             <ArrowUpCircle className="size-3.5 shrink-0" />
             <span className="truncate font-medium">
-              v{updateStatus.latest_version} available
+              {updateStatus.pending_restart_version
+                ? `v${updateStatus.pending_restart_version} ready`
+                : `v${updateStatus.latest_version} available`}
             </span>
           </div>
           <Button
             size="xs"
-            onClick={onOpenUpdate ?? onOpenSettings}
+            disabled={restartingUpdate}
+            onClick={
+              updateStatus.pending_restart_version && onRestartUpdate
+                ? onRestartUpdate
+                : (onOpenUpdate ?? onOpenSettings)
+            }
             className="h-6 shrink-0 bg-emerald-600 px-2 text-[11px] text-white hover:bg-emerald-500"
           >
-            Update
+            {restartingUpdate ? (
+              <>
+                <Loader2 className="size-3 animate-spin" />
+                Restarting
+              </>
+            ) : updateStatus.pending_restart_version ? (
+              'Restart'
+            ) : (
+              'Update'
+            )}
           </Button>
         </div>
       )}

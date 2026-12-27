@@ -518,6 +518,8 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [restartingUpdate, setRestartingUpdate] = useState(false);
+  const autoStagedVersionRef = useRef<string | null>(null);
   const [showSkillsModal, setShowSkillsModal] = useState(false);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillTemplates, setSkillTemplates] = useState<SkillTemplate[]>([]);
@@ -631,6 +633,97 @@ export function App() {
     };
   }, []);
 
+  // Automatically download & stage updates in the background when enabled and writable.
+  useEffect(() => {
+    if (
+      !prefs.autoUpdate ||
+      !updateStatus?.update_available ||
+      !updateStatus.can_self_update ||
+      updateStatus.requires_elevation ||
+      updateStatus.pending_restart_version
+    ) {
+      return;
+    }
+    const target = updateStatus.latest_version ?? '';
+    if (!target || autoStagedVersionRef.current === target) return;
+    autoStagedVersionRef.current = target;
+
+    let cancelled = false;
+    void api
+      .applyUpdate(false)
+      .then(async (res) => {
+        if (cancelled || !res.updated) return;
+        try {
+          const fresh = await api.getUpdateStatus(false);
+          if (!cancelled) setUpdateStatus(fresh);
+        } catch {
+          if (!cancelled) {
+            setUpdateStatus((prev) =>
+              prev ? { ...prev, pending_restart_version: res.version } : prev,
+            );
+          }
+        }
+        if (!cancelled) {
+          notifyDone(
+            'Update ready',
+            `LiteCode v${res.version} is installed — restart anytime to apply.`,
+            'success',
+          );
+        }
+      })
+      .catch(() => {
+        // Allow retry on next update check cycle.
+        if (autoStagedVersionRef.current === target) {
+          autoStagedVersionRef.current = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [prefs.autoUpdate, updateStatus, notifyDone]);
+
+  const handleRestartStagedUpdate = useCallback(async () => {
+    if (restartingUpdate) return;
+    const workingCount = sessions.filter(
+      (s) =>
+        isSessionWorking(s, workingSessionIds) ||
+        (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
+    ).length;
+    if (workingCount > 0) {
+      setSettingsSection('about');
+      setShowSettings(true);
+      return;
+    }
+    setRestartingUpdate(true);
+    try {
+      const res = await api.applyUpdate(true);
+      if (!res.restarting) {
+        setRestartingUpdate(false);
+        return;
+      }
+      quittingRef.current = true;
+      const targetVersion = res.version;
+      const startedAt = Date.now();
+      let sawDisconnect = false;
+      while (Date.now() - startedAt < 30000) {
+        await new Promise((r) => window.setTimeout(r, 600));
+        try {
+          const health = await api.getHealth();
+          if (health.status === 'ok' && (health.version === targetVersion || sawDisconnect)) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          sawDisconnect = true;
+        }
+      }
+      window.location.reload();
+    } catch (err) {
+      quittingRef.current = false;
+      setRestartingUpdate(false);
+      setError(err instanceof Error ? err.message : 'Failed to restart for update');
+    }
+  }, [restartingUpdate, sessions, workingSessionIds]);
   // Poll session states lightly only while any session is actively working or
   // waiting on an approval, so idle/finished threads don't keep polling.
   const hasWorkingSession = sessions.some(
@@ -1203,6 +1296,8 @@ export function App() {
             setSettingsSection('about');
             setShowSettings(true);
           }}
+          onRestartUpdate={() => void handleRestartStagedUpdate()}
+          restartingUpdate={restartingUpdate}
           onCollapse={() => setSidebarOpen(false)}
         />
       </div>

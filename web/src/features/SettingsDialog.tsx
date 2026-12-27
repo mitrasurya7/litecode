@@ -3,6 +3,7 @@ import { Bell, Blocks, Check, Copy, Download, ExternalLink, GitBranch, Info, Key
 import { encode as encodeQR } from 'uqr';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
+import { MarkdownMessage } from '../components/MarkdownMessage';
 import { buildLaunchModels, ProviderMark } from '../components/ModelPickerPopover';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
@@ -168,6 +169,16 @@ export function SettingsDialog({
                   onChange={(v) => onUpdatePrefs({ notificationSound: v })}
                 />
               </Field>
+              <Field
+                label="Automatic updates"
+                hint="Automatically download and prepare updates in the background when available."
+              >
+                <Toggle
+                  ariaLabel="Automatic updates"
+                  checked={prefs.autoUpdate}
+                  onChange={(v) => onUpdatePrefs({ autoUpdate: v })}
+                />
+              </Field>
               <Field label="Confirm before deleting threads" hint="Ask for confirmation before removing a worktree.">
                 <Toggle
                   checked={prefs.confirmDelete}
@@ -331,6 +342,8 @@ export function SettingsDialog({
             <AboutSection
               updateStatus={updateStatus ?? null}
               activeWorkingCount={activeWorkingCount}
+              autoUpdate={prefs.autoUpdate}
+              onToggleAutoUpdate={(v) => onUpdatePrefs({ autoUpdate: v })}
               onUpdateStatusChange={onUpdateStatusChange}
               onBeforeRestart={onBeforeRestart}
             />
@@ -344,11 +357,15 @@ export function SettingsDialog({
 function AboutSection({
   updateStatus,
   activeWorkingCount,
+  autoUpdate,
+  onToggleAutoUpdate,
   onUpdateStatusChange,
   onBeforeRestart,
 }: {
   updateStatus: UpdateStatus | null;
   activeWorkingCount: number;
+  autoUpdate: boolean;
+  onToggleAutoUpdate: (enabled: boolean) => void;
   onUpdateStatusChange?: (status: UpdateStatus) => void;
   onBeforeRestart?: () => void;
 }) {
@@ -447,7 +464,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.1.6';
+  const currentVersion = status?.current_version || '0.1.7';
 
   return (
     <div className="space-y-4 text-[13px]">
@@ -511,9 +528,13 @@ function AboutSection({
           <div className="flex items-start justify-between gap-3">
             <div>
               <div className="flex items-center gap-2 font-medium text-foreground">
-                <span>LiteCode v{status.latest_version} is available</span>
+                <span>
+                  {status.pending_restart_version
+                    ? `LiteCode v${status.pending_restart_version} is ready to launch`
+                    : `LiteCode v${status.latest_version} is available`}
+                </span>
                 <Badge variant="outline" className="border-emerald-500/40 text-emerald-400">
-                  New
+                  {status.pending_restart_version ? 'Ready' : 'New'}
                 </Badge>
               </div>
               {status.asset_size ? (
@@ -536,9 +557,9 @@ function AboutSection({
           </div>
 
           {status.release_notes && (
-            <pre className="max-h-36 overflow-y-auto whitespace-pre-wrap rounded-md border border-border/60 bg-background/60 p-2.5 font-mono text-[11px] leading-relaxed text-muted-foreground">
-              {status.release_notes}
-            </pre>
+            <div className="max-h-36 overflow-y-auto rounded-md border border-border/60 bg-background/60 p-2.5 text-xs [&_h3]:text-xs [&_li]:text-xs [&_p]:text-xs">
+              <MarkdownMessage text={status.release_notes} />
+            </div>
           )}
 
           {status.can_self_update ? (
@@ -548,7 +569,7 @@ function AboutSection({
                   Note: {activeWorkingCount} active {activeWorkingCount === 1 ? 'session' : 'sessions'} will stop when LiteCode restarts.
                 </p>
               )}
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <Button
                   size="xs"
                   disabled={updating || restarting}
@@ -557,16 +578,39 @@ function AboutSection({
                 >
                   {updating || restarting ? (
                     <Loader2 className="size-3.5 animate-spin" />
+                  ) : status.pending_restart_version ? (
+                    <RefreshCw className="size-3.5" />
                   ) : (
                     <Download className="size-3.5" />
                   )}
                   {restarting
                     ? 'Restarting LiteCode…'
                     : updating
-                      ? 'Downloading & verifying…'
-                      : `Update to v${status.latest_version} & Restart`}
+                      ? status.requires_elevation
+                        ? 'Downloading & awaiting authentication…'
+                        : 'Downloading & verifying…'
+                      : status.pending_restart_version
+                        ? `Restart to apply v${status.pending_restart_version}`
+                        : `Update to v${status.latest_version} & Restart`}
                 </Button>
+                {status.requires_elevation && !status.pending_restart_version && (
+                  <span className="text-[11px] text-muted-foreground">
+                    Prompts for system password to upgrade package.
+                  </span>
+                )}
               </div>
+              {status.requires_elevation && status.deb_url && (
+                <details className="pt-1 text-[11px] text-muted-foreground">
+                  <summary className="cursor-pointer select-none hover:text-foreground">
+                    Or update manually via terminal (.deb)
+                  </summary>
+                  <div className="mt-1.5">
+                    <CopyCommand
+                      command={`curl -fL '${status.deb_url.replace(/'/g, "'\\''")}' -o /tmp/litecode-desktop.deb && sudo dpkg -i /tmp/litecode-desktop.deb`}
+                    />
+                  </div>
+                </details>
+              )}
             </div>
           ) : (
             <div className="space-y-2 pt-0.5">
@@ -597,6 +641,22 @@ function AboutSection({
           )}
         </div>
       )}
+
+      <div className="flex items-center justify-between gap-4 rounded-lg border border-border px-3.5 py-2.5 text-xs">
+        <div className="min-w-0">
+          <div className="font-medium text-foreground">Automatic updates</div>
+          <p className="mt-0.5 text-[11px] text-muted-foreground">
+            {status?.requires_elevation
+              ? 'System package installs notify you automatically and update in 1 click.'
+              : 'Automatically download and prepare updates in the background.'}
+          </p>
+        </div>
+        <Toggle
+          ariaLabel="Automatic updates"
+          checked={autoUpdate}
+          onChange={onToggleAutoUpdate}
+        />
+      </div>
 
       <div className="space-y-1.5 border-t border-border pt-3 text-xs text-muted-foreground">
         <div className="font-medium text-foreground">CLI Self-Update</div>

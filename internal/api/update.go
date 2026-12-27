@@ -25,7 +25,7 @@ import (
 
 // Version is the semantic version of this LiteCode build. Release builds
 // override it via -ldflags "-X litecode/internal/api.Version=x.y.z".
-var Version = "0.1.6"
+var Version = "0.1.7"
 
 const (
 	defaultReleaseAPIURL = "https://api.github.com/repos/mitrasurya7/litecode/releases/latest"
@@ -105,18 +105,20 @@ func ReexecSelf(extraEnv ...string) error {
 // UpdateStatus describes the current build version and whether a newer GitHub
 // Release is available for this platform.
 type UpdateStatus struct {
-	CurrentVersion  string `json:"current_version"`
-	LatestVersion   string `json:"latest_version,omitempty"`
-	UpdateAvailable bool   `json:"update_available"`
-	ReleaseURL      string `json:"release_url,omitempty"`
-	ReleaseNotes    string `json:"release_notes,omitempty"`
-	PublishedAt     string `json:"published_at,omitempty"`
-	AssetName       string `json:"asset_name,omitempty"`
-	AssetSize       int64  `json:"asset_size,omitempty"`
-	DebURL          string `json:"deb_url,omitempty"`
-	CanSelfUpdate   bool   `json:"can_self_update"`
-	ReadOnlyReason  string `json:"read_only_reason,omitempty"`
-	CheckedAt       string `json:"checked_at,omitempty"`
+	CurrentVersion        string `json:"current_version"`
+	LatestVersion         string `json:"latest_version,omitempty"`
+	UpdateAvailable       bool   `json:"update_available"`
+	PendingRestartVersion string `json:"pending_restart_version,omitempty"`
+	ReleaseURL            string `json:"release_url,omitempty"`
+	ReleaseNotes          string `json:"release_notes,omitempty"`
+	PublishedAt           string `json:"published_at,omitempty"`
+	AssetName             string `json:"asset_name,omitempty"`
+	AssetSize             int64  `json:"asset_size,omitempty"`
+	DebURL                string `json:"deb_url,omitempty"`
+	CanSelfUpdate         bool   `json:"can_self_update"`
+	RequiresElevation     bool   `json:"requires_elevation,omitempty"`
+	ReadOnlyReason        string `json:"read_only_reason,omitempty"`
+	CheckedAt             string `json:"checked_at,omitempty"`
 }
 
 // UpdateApplyResponse is returned after applying an update.
@@ -142,42 +144,74 @@ type ghRelease struct {
 	Assets      []ghReleaseAsset `json:"assets"`
 }
 
+const debInstalledDesktopPath = "/usr/local/bin/litecode-desktop"
+
 type exeCapabilities struct {
-	path      string
-	isDesktop bool
-	writable  bool
-	reason    string
+	path       string
+	isDesktop  bool
+	writable   bool
+	canElevate bool
+	preferDeb  bool
+	pkexecPath string
+	dpkgPath   string
+	reason     string
 }
 
 type updater struct {
 	apiURL            string
 	goos              string
 	goarch            string
+	debExePath        string
 	versionFn         func() string
 	exePathFn         func() (string, error)
+	lookPathFn        func(string) (string, error)
+	runPrivCmdFn      func(ctx context.Context, name string, args ...string) ([]byte, error)
 	allowInsecureHTTP bool
 	cacheTTL          time.Duration
 
 	exeOnce sync.Once
 	exeCap  exeCapabilities
 
-	fetchMu  sync.Mutex
-	mu       sync.Mutex
-	cached   *UpdateStatus
-	cachedAt time.Time
+	fetchMu       sync.Mutex
+	mu            sync.Mutex
+	cached        *UpdateStatus
+	cachedAt      time.Time
+	stagedVersion string
 
 	applying atomic.Bool
 }
 
+func defaultRunPrivCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdin = nil
+	return cmd.CombinedOutput()
+}
+
 func newUpdater() *updater {
 	return &updater{
-		apiURL:    defaultReleaseAPIURL,
-		goos:      runtime.GOOS,
-		goarch:    runtime.GOARCH,
-		versionFn: func() string { return Version },
-		exePathFn: currentExecutablePath,
-		cacheTTL:  defaultUpdateCache,
+		apiURL:       defaultReleaseAPIURL,
+		goos:         runtime.GOOS,
+		goarch:       runtime.GOARCH,
+		versionFn:    func() string { return Version },
+		exePathFn:    currentExecutablePath,
+		lookPathFn:   exec.LookPath,
+		runPrivCmdFn: defaultRunPrivCmd,
+		cacheTTL:     defaultUpdateCache,
 	}
+}
+
+func (u *updater) lookPath(file string) (string, error) {
+	if u.lookPathFn != nil {
+		return u.lookPathFn(file)
+	}
+	return exec.LookPath(file)
+}
+
+func (u *updater) runPrivCmd(ctx context.Context, name string, args ...string) ([]byte, error) {
+	if u.runPrivCmdFn != nil {
+		return u.runPrivCmdFn(ctx, name, args...)
+	}
+	return defaultRunPrivCmd(ctx, name, args...)
 }
 
 func (u *updater) httpClient(timeout time.Duration) *http.Client {
@@ -271,6 +305,34 @@ func inspectExecutable(exePath string) exeCapabilities {
 	}
 }
 
+func (u *updater) inspectExecutableWithElevation(exePath string) exeCapabilities {
+	capInfo := inspectExecutable(exePath)
+	if capInfo.writable || exePath == "" || isDevOrTestBinary(exePath) {
+		return capInfo
+	}
+	if u.goos != "linux" {
+		return capInfo
+	}
+	st, err := os.Stat(exePath)
+	if err != nil || !st.Mode().IsRegular() {
+		return capInfo
+	}
+	pkexecPath, err := u.lookPath("pkexec")
+	if err != nil || pkexecPath == "" {
+		return capInfo
+	}
+	dpkgPath, _ := u.lookPath("dpkg")
+	debTarget := debInstalledDesktopPath
+	if u.debExePath != "" {
+		debTarget = u.debExePath
+	}
+	capInfo.canElevate = true
+	capInfo.pkexecPath = pkexecPath
+	capInfo.dpkgPath = dpkgPath
+	capInfo.preferDeb = capInfo.isDesktop && filepath.Clean(exePath) == filepath.Clean(debTarget) && dpkgPath != ""
+	return capInfo
+}
+
 func (u *updater) capabilities() exeCapabilities {
 	u.exeOnce.Do(func() {
 		exe, err := u.exePathFn()
@@ -281,7 +343,7 @@ func (u *updater) capabilities() exeCapabilities {
 			}
 			return
 		}
-		u.exeCap = inspectExecutable(exe)
+		u.exeCap = u.inspectExecutableWithElevation(exe)
 	})
 	return u.exeCap
 }
@@ -338,6 +400,10 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 	assetName := expectedReleaseAssetName(capInfo.isDesktop, u.goos, u.goarch)
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 
+	u.mu.Lock()
+	staged := u.stagedVersion
+	u.mu.Unlock()
+
 	st := UpdateStatus{
 		CurrentVersion: cur,
 		LatestVersion:  cur,
@@ -346,20 +412,32 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 		ReadOnlyReason: capInfo.reason,
 		CheckedAt:      nowStr,
 	}
+	if staged != "" && compareSemver(cur, staged) < 0 {
+		st.PendingRestartVersion = staged
+		st.LatestVersion = staged
+		st.UpdateAvailable = true
+	}
 	if rel == nil {
+		if st.PendingRestartVersion != "" {
+			st.CanSelfUpdate = true
+			st.ReadOnlyReason = ""
+		}
 		return st
 	}
 
 	latest := normalizeVersion(rel.TagName)
-	st.LatestVersion = latest
+	if compareSemver(st.LatestVersion, latest) < 0 {
+		st.LatestVersion = latest
+	}
 	if htmlURL := strings.TrimSpace(rel.HTMLURL); u.validateDownloadURL(htmlURL) == nil {
 		st.ReleaseURL = htmlURL
 	}
 	st.ReleaseNotes = strings.TrimSpace(rel.Body)
 	st.PublishedAt = strings.TrimSpace(rel.PublishedAt)
-	st.UpdateAvailable = compareSemver(cur, latest) < 0
+	st.UpdateAvailable = compareSemver(cur, st.LatestVersion) < 0
 
 	var binAsset *ghReleaseAsset
+	var debAsset *ghReleaseAsset
 	var checksumsAsset *ghReleaseAsset
 	debSuffix := "_" + u.goarch + ".deb"
 	for i := range rel.Assets {
@@ -372,26 +450,33 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 		case u.goos == "linux" && strings.HasSuffix(a.Name, debSuffix):
 			if debURL := strings.TrimSpace(a.BrowserDownloadURL); u.validateDownloadURL(debURL) == nil {
 				st.DebURL = debURL
+				debAsset = a
 			}
 		}
 	}
 
-	if binAsset != nil {
-		st.AssetSize = binAsset.Size
+	targetAsset := binAsset
+	if !capInfo.writable && capInfo.canElevate && capInfo.preferDeb && debAsset != nil {
+		targetAsset = debAsset
+	}
+	if targetAsset != nil {
+		st.AssetName = targetAsset.Name
+		st.AssetSize = targetAsset.Size
 	}
 
 	switch {
-	case !capInfo.writable:
+	case !capInfo.writable && !capInfo.canElevate:
 		st.CanSelfUpdate = false
 		st.ReadOnlyReason = capInfo.reason
-	case binAsset == nil:
+	case targetAsset == nil:
 		st.CanSelfUpdate = false
-		st.ReadOnlyReason = fmt.Sprintf("Release does not include a prebuilt binary for %s/%s (%s).", u.goos, u.goarch, assetName)
+		st.ReadOnlyReason = fmt.Sprintf("Release does not include a prebuilt package for %s/%s (%s).", u.goos, u.goarch, assetName)
 	case checksumsAsset == nil:
 		st.CanSelfUpdate = false
 		st.ReadOnlyReason = "Release does not include checksums.txt for SHA-256 verification."
 	default:
 		st.CanSelfUpdate = true
+		st.RequiresElevation = !capInfo.writable && capInfo.canElevate
 		st.ReadOnlyReason = ""
 	}
 
@@ -494,72 +579,119 @@ func isHexString(s string) bool {
 	return true
 }
 
-func (u *updater) Apply(ctx context.Context) (UpdateApplyResponse, error) {
+func (u *updater) Apply(ctx context.Context, background bool) (UpdateApplyResponse, error) {
 	if !u.applying.CompareAndSwap(false, true) {
 		return UpdateApplyResponse{}, errUpdateInProgress
 	}
 	defer u.applying.Store(false)
 
+	cur := normalizeVersion(u.versionFn())
+	u.mu.Lock()
+	staged := u.stagedVersion
+	var cachedLatest string
+	if u.cached != nil && time.Since(u.cachedAt) < u.cacheTTL {
+		cachedLatest = u.cached.LatestVersion
+	}
+	u.mu.Unlock()
+
+	if !background && staged != "" && compareSemver(cur, staged) < 0 && cachedLatest != "" && compareSemver(staged, cachedLatest) >= 0 {
+		return UpdateApplyResponse{Updated: true, Version: staged}, nil
+	}
+
 	exePath, err := u.exePathFn()
 	if err != nil {
 		return UpdateApplyResponse{}, fmt.Errorf("resolve executable path: %w", err)
 	}
-	capInfo := inspectExecutable(exePath)
-	if !capInfo.writable {
+	capInfo := u.inspectExecutableWithElevation(exePath)
+	if !capInfo.writable && !capInfo.canElevate {
 		return UpdateApplyResponse{}, errors.New(capInfo.reason)
+	}
+	if background && !capInfo.writable {
+		return UpdateApplyResponse{Updated: false, Version: cur}, errors.New("automatic background update requires a user-writable install directory")
 	}
 
 	rel, err := u.fetchLatestRelease(ctx)
 	if err != nil {
+		if !background && staged != "" && compareSemver(cur, staged) < 0 {
+			return UpdateApplyResponse{Updated: true, Version: staged}, nil
+		}
 		return UpdateApplyResponse{}, err
 	}
-	cur := normalizeVersion(u.versionFn())
 	if rel == nil {
+		if staged != "" && compareSemver(cur, staged) < 0 {
+			return UpdateApplyResponse{Updated: true, Version: staged}, nil
+		}
 		return UpdateApplyResponse{Updated: false, Version: cur}, nil
 	}
 	latest := normalizeVersion(rel.TagName)
 	if compareSemver(cur, latest) >= 0 {
 		return UpdateApplyResponse{Updated: false, Version: cur}, nil
 	}
+	if staged != "" && compareSemver(staged, latest) >= 0 {
+		return UpdateApplyResponse{Updated: true, Version: staged}, nil
+	}
 
-	assetName := expectedReleaseAssetName(capInfo.isDesktop, u.goos, u.goarch)
+	binAssetName := expectedReleaseAssetName(capInfo.isDesktop, u.goos, u.goarch)
+	debSuffix := "_" + u.goarch + ".deb"
 	var binAsset *ghReleaseAsset
+	var debAsset *ghReleaseAsset
 	var checksumsAsset *ghReleaseAsset
 	for i := range rel.Assets {
 		a := &rel.Assets[i]
-		if a.Name == assetName {
+		switch {
+		case a.Name == binAssetName:
 			binAsset = a
-		} else if a.Name == "checksums.txt" {
+		case a.Name == "checksums.txt":
 			checksumsAsset = a
+		case u.goos == "linux" && strings.HasSuffix(a.Name, debSuffix):
+			if u.validateDownloadURL(a.BrowserDownloadURL) == nil {
+				debAsset = a
+			}
 		}
 	}
-	if binAsset == nil {
-		return UpdateApplyResponse{}, fmt.Errorf("release v%s does not contain asset %s", latest, assetName)
+
+	useDeb := !capInfo.writable && capInfo.canElevate && capInfo.preferDeb && debAsset != nil
+	targetAsset := binAsset
+	if useDeb {
+		targetAsset = debAsset
+	}
+	if targetAsset == nil {
+		return UpdateApplyResponse{}, fmt.Errorf("release v%s does not contain asset %s", latest, binAssetName)
 	}
 	if checksumsAsset == nil {
 		return UpdateApplyResponse{}, fmt.Errorf("release v%s is missing checksums.txt", latest)
 	}
-	if binAsset.Size > maxUpdateAssetBytes {
-		return UpdateApplyResponse{}, fmt.Errorf("release asset %s exceeds maximum allowed size", assetName)
+	if targetAsset.Size > maxUpdateAssetBytes {
+		return UpdateApplyResponse{}, fmt.Errorf("release asset %s exceeds maximum allowed size", targetAsset.Name)
 	}
 
 	checksums, err := u.fetchChecksums(ctx, checksumsAsset.BrowserDownloadURL)
 	if err != nil {
 		return UpdateApplyResponse{}, err
 	}
-	expectedHash, ok := checksums[assetName]
+	expectedHash, ok := checksums[targetAsset.Name]
 	if !ok {
-		return UpdateApplyResponse{}, fmt.Errorf("checksums.txt does not contain an entry for %s", assetName)
+		if useDeb && binAsset != nil {
+			if fallbackHash, okBin := checksums[binAsset.Name]; okBin {
+				useDeb = false
+				targetAsset = binAsset
+				expectedHash = fallbackHash
+				ok = true
+			}
+		}
+		if !ok {
+			return UpdateApplyResponse{}, fmt.Errorf("checksums.txt does not contain an entry for %s", targetAsset.Name)
+		}
 	}
 
-	if err := u.validateDownloadURL(binAsset.BrowserDownloadURL); err != nil {
+	if err := u.validateDownloadURL(targetAsset.BrowserDownloadURL); err != nil {
 		return UpdateApplyResponse{}, err
 	}
 
 	dlCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, binAsset.BrowserDownloadURL, nil)
+	req, err := http.NewRequestWithContext(dlCtx, http.MethodGet, targetAsset.BrowserDownloadURL, nil)
 	if err != nil {
 		return UpdateApplyResponse{}, err
 	}
@@ -567,11 +699,11 @@ func (u *updater) Apply(ctx context.Context) (UpdateApplyResponse, error) {
 
 	resp, err := u.httpClient(5 * time.Minute).Do(req)
 	if err != nil {
-		return UpdateApplyResponse{}, fmt.Errorf("download %s: %w", assetName, err)
+		return UpdateApplyResponse{}, fmt.Errorf("download %s: %w", targetAsset.Name, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return UpdateApplyResponse{}, fmt.Errorf("download %s returned HTTP %d", assetName, resp.StatusCode)
+		return UpdateApplyResponse{}, fmt.Errorf("download %s returned HTTP %d", targetAsset.Name, resp.StatusCode)
 	}
 
 	mode := os.FileMode(0o755)
@@ -579,17 +711,38 @@ func (u *updater) Apply(ctx context.Context) (UpdateApplyResponse, error) {
 		mode = st.Mode().Perm() | 0o111
 	}
 
-	tmpFile, err := os.CreateTemp(filepath.Dir(exePath), ".litecode-update-*")
-	if err != nil {
-		return UpdateApplyResponse{}, fmt.Errorf("create temporary update file: %w", err)
+	var (
+		tmpFile *os.File
+		tmpPath string
+		tmpDir  string
+		keepTmp bool
+	)
+	if capInfo.writable {
+		tmpFile, err = os.CreateTemp(filepath.Dir(exePath), ".litecode-update-*")
+		if err != nil {
+			return UpdateApplyResponse{}, fmt.Errorf("create temporary update file: %w", err)
+		}
+		tmpPath = tmpFile.Name()
+	} else {
+		tmpDir, err = os.MkdirTemp("", "litecode-update-*")
+		if err != nil {
+			return UpdateApplyResponse{}, fmt.Errorf("create temporary update directory: %w", err)
+		}
+		_ = os.Chmod(tmpDir, 0o755)
+		tmpPath = filepath.Join(tmpDir, filepath.Base(targetAsset.Name))
+		tmpFile, err = os.OpenFile(tmpPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return UpdateApplyResponse{}, fmt.Errorf("create temporary package file: %w", err)
+		}
 	}
-	tmpPath := tmpFile.Name()
-	keepTmp := false
 	defer func() {
 		if tmpFile != nil {
 			_ = tmpFile.Close()
 		}
-		if !keepTmp {
+		if tmpDir != "" {
+			_ = os.RemoveAll(tmpDir)
+		} else if !keepTmp && tmpPath != "" {
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -600,36 +753,43 @@ func (u *updater) Apply(ctx context.Context) (UpdateApplyResponse, error) {
 		return UpdateApplyResponse{}, fmt.Errorf("write update file: %w", err)
 	}
 	if written > maxUpdateAssetBytes {
-		return UpdateApplyResponse{}, fmt.Errorf("downloaded binary exceeds maximum allowed size")
+		return UpdateApplyResponse{}, fmt.Errorf("downloaded package exceeds maximum allowed size")
 	}
-	if binAsset.Size > 0 && written != binAsset.Size {
-		return UpdateApplyResponse{}, fmt.Errorf("incomplete download: got %d bytes, expected %d", written, binAsset.Size)
+	if targetAsset.Size > 0 && written != targetAsset.Size {
+		return UpdateApplyResponse{}, fmt.Errorf("incomplete download: got %d bytes, expected %d", written, targetAsset.Size)
 	}
 
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
 	if !strings.EqualFold(actualHash, expectedHash) {
-		return UpdateApplyResponse{}, fmt.Errorf("SHA-256 checksum mismatch for %s", assetName)
+		return UpdateApplyResponse{}, fmt.Errorf("SHA-256 checksum mismatch for %s", targetAsset.Name)
 	}
 
-	if u.goos != "windows" {
+	if capInfo.writable && u.goos != "windows" {
 		if err := tmpFile.Chmod(mode); err != nil {
 			return UpdateApplyResponse{}, fmt.Errorf("chmod updated binary: %w", err)
 		}
 	}
 	if err := tmpFile.Sync(); err != nil {
-		return UpdateApplyResponse{}, fmt.Errorf("sync updated binary: %w", err)
+		return UpdateApplyResponse{}, fmt.Errorf("sync updated file: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		return UpdateApplyResponse{}, fmt.Errorf("close updated binary: %w", err)
+		return UpdateApplyResponse{}, fmt.Errorf("close updated file: %w", err)
 	}
 	tmpFile = nil
 
-	if err := replaceExecutable(exePath, tmpPath, u.goos); err != nil {
-		return UpdateApplyResponse{}, err
+	if capInfo.writable {
+		if err := replaceExecutable(exePath, tmpPath, u.goos); err != nil {
+			return UpdateApplyResponse{}, err
+		}
+		keepTmp = true
+	} else {
+		if err := u.applyElevatedInstall(capInfo, exePath, tmpPath, mode, useDeb); err != nil {
+			return UpdateApplyResponse{}, err
+		}
 	}
-	keepTmp = true
 
 	u.mu.Lock()
+	u.stagedVersion = latest
 	u.cached = nil
 	u.mu.Unlock()
 
@@ -637,6 +797,55 @@ func (u *updater) Apply(ctx context.Context) (UpdateApplyResponse, error) {
 		Updated: true,
 		Version: latest,
 	}, nil
+}
+
+func (u *updater) applyElevatedInstall(capInfo exeCapabilities, exePath, verifiedTmpPath string, mode os.FileMode, useDeb bool) error {
+	// Detach from HTTP request cancellation once privileged install starts so a
+	// closed tab never aborts dpkg mid-unpack.
+	installCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	var (
+		out []byte
+		err error
+	)
+	if useDeb {
+		out, err = u.runPrivCmd(installCtx, capInfo.pkexecPath, capInfo.dpkgPath, "-i", verifiedTmpPath)
+	} else {
+		const atomicRootSwap = `tmp=$(mktemp "$2.litecode-upd.XXXXXX") || exit 1; trap 'rm -f "$tmp"' EXIT; cp -f -- "$1" "$tmp" && chmod "$3" "$tmp" && mv -f -- "$tmp" "$2"`
+		out, err = u.runPrivCmd(
+			installCtx,
+			capInfo.pkexecPath,
+			"sh",
+			"-c",
+			atomicRootSwap,
+			"litecode-updater",
+			verifiedTmpPath,
+			exePath,
+			fmt.Sprintf("%04o", mode.Perm()),
+		)
+	}
+	if err == nil {
+		return nil
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		switch exitErr.ExitCode() {
+		case 126:
+			return errors.New("update cancelled: administrator authentication was dismissed")
+		case 127:
+			return errors.New("administrator password prompt unavailable (no polkit agent); please update using the terminal command")
+		}
+	}
+	detail := strings.TrimSpace(string(out))
+	if len(detail) > 280 {
+		detail = detail[len(detail)-280:]
+	}
+	if detail != "" {
+		return fmt.Errorf("install update failed: %s", detail)
+	}
+	return fmt.Errorf("install update failed: %w", err)
 }
 
 func replaceExecutable(exePath, tmpPath, goos string) error {
@@ -682,7 +891,10 @@ func RunCLIUpdate(ctx context.Context, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "Downloading and verifying LiteCode v%s (%s)...\n", st.LatestVersion, st.AssetName)
-	res, err := u.Apply(ctx)
+	if st.RequiresElevation {
+		fmt.Fprintln(out, "Administrator permission is required to update the system installation.")
+	}
+	res, err := u.Apply(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -726,7 +938,10 @@ func (s *Server) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
-	res, err := s.updater.Apply(r.Context())
+	qRestart := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("restart")))
+	shouldRestart := qRestart != "0" && qRestart != "false"
+
+	res, err := s.updater.Apply(r.Context(), !shouldRestart)
 	if err != nil {
 		if errors.Is(err, errUpdateInProgress) {
 			writeError(w, http.StatusConflict, err.Error())
@@ -740,7 +955,7 @@ func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	restartFn := s.restartFn
 	s.restartMu.RUnlock()
 
-	if res.Updated && restartFn != nil {
+	if shouldRestart && res.Updated && restartFn != nil {
 		res.Restarting = true
 		go func() {
 			time.Sleep(250 * time.Millisecond)

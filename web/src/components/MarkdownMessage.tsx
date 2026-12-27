@@ -69,7 +69,7 @@ function renderInline(
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const tokenRe =
-    /(\[[^\]]+\]\s*\((?:file:\/\/|https?:\/\/)[^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
+    /(\[[^\]]+\]\s*\((?:file:\/\/|https?:\/\/)[^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -151,6 +151,39 @@ function renderInline(
           {renderInline(tok.slice(1, -1), k, onOpenFile, basePaths)}
         </em>,
       );
+    } else if (tok.startsWith('https://') || tok.startsWith('http://')) {
+      let url = tok;
+      let trailing = '';
+      while (url.length > 0) {
+        const last = url[url.length - 1];
+        if (/[.,;:!?]/.test(last)) {
+          trailing = last + trailing;
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === ')') {
+          const opens = (url.match(/\(/g) ?? []).length;
+          const closes = (url.match(/\)/g) ?? []).length;
+          if (closes > opens) {
+            trailing = ')' + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+        }
+        break;
+      }
+      nodes.push(
+        <a
+          key={k}
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          className="break-all text-info underline decoration-info/50 underline-offset-2 hover:decoration-info"
+        >
+          {url}
+        </a>,
+      );
+      if (trailing) nodes.push(trailing);
     }
     lastIndex = tokenRe.lastIndex;
   }
