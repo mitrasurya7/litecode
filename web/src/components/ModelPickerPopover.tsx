@@ -282,6 +282,7 @@ export function ProviderMark({
         draggable={false}
         className={cn(
           'size-3.5 shrink-0 select-none object-contain',
+          mark === 'Cx' && 'dark:invert',
           mark === 'Om' && 'rounded-[3px]',
           className,
         )}

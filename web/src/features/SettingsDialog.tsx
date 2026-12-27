@@ -11,7 +11,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, VoiceLanguage, VoiceStatus } from '../types/api';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -809,6 +809,21 @@ function VoiceSection({
   );
 }
 
+const BROWSER_MCP_PRESETS = [
+  {
+    name: 'playwright',
+    label: '+ Playwright MCP',
+    command: 'npx',
+    args: ['-y', '@playwright/mcp@latest', '--headless'],
+  },
+  {
+    name: 'chrome-devtools',
+    label: '+ Chrome DevTools MCP',
+    command: 'npx',
+    args: ['-y', 'chrome-devtools-mcp@latest'],
+  },
+] as const;
+
 function MCPServersSection() {
   const [servers, setServers] = useState<MCPServer[]>([]);
   const [name, setName] = useState('');
@@ -819,6 +834,7 @@ function MCPServersSection() {
   const [kvText, setKvText] = useState('');
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const [browserDeps, setBrowserDeps] = useState<BrowserMCPDepsStatus | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -828,10 +844,37 @@ function MCPServersSection() {
         if (!cancelled) setServers(res.servers ?? []);
       })
       .catch(() => {});
+    void api
+      .getBrowserMCPDeps()
+      .then((res) => {
+        if (!cancelled) setBrowserDeps(res);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!browserDeps?.installing) return;
+    const timer = window.setInterval(() => {
+      void api
+        .getBrowserMCPDeps()
+        .then((res) => setBrowserDeps(res))
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [browserDeps?.installing]);
+
+  const handleInstallChromium = async () => {
+    setError('');
+    try {
+      const status = await api.installPlaywrightChromium();
+      setBrowserDeps(status);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to install Chromium');
+    }
+  };
 
   const handleAdd = async () => {
     setError('');
@@ -885,12 +928,98 @@ function MCPServersSection() {
     }
   };
 
+  const handleAddPreset = async (preset: (typeof BROWSER_MCP_PRESETS)[number]) => {
+    setError('');
+    setSaving(true);
+    try {
+      const created = await api.createMCPServer({
+        name: preset.name,
+        transport: 'stdio',
+        command: preset.command,
+        args: [...preset.args],
+        env: [],
+      });
+      setServers((prev) => [created, ...prev]);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : `Failed to add ${preset.name}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <p className="text-xs text-muted-foreground">
         Passed to ACP agent sessions via <code className="font-mono">session/new</code>. Changes apply to newly started
         or resumed sessions. Secret values are stored in SQLite and never returned here.
       </p>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[11px] text-muted-foreground">Browser presets:</span>
+        {BROWSER_MCP_PRESETS.map((preset) => {
+          const exists = servers.some((s) => s.name === preset.name);
+          return (
+            <Button
+              key={preset.name}
+              variant="outline"
+              size="xs"
+              disabled={saving || exists}
+              title={exists ? `${preset.name} already configured` : `${preset.command} ${preset.args.join(' ')}`}
+              onClick={() => void handleAddPreset(preset)}
+            >
+              {exists ? `${preset.name} added` : preset.label}
+            </Button>
+          );
+        })}
+      </div>
+
+      {browserDeps && (() => {
+        const showNPXWarning = !browserDeps.npx_installed;
+        const showPlaywrightNotice =
+          browserDeps.npx_installed &&
+          (!browserDeps.playwright_chromium_installed || browserDeps.installing || Boolean(browserDeps.install_error));
+        const showChromeWarning =
+          !browserDeps.chrome_installed && servers.some((s) => s.name === 'chrome-devtools');
+        if (!showNPXWarning && !showPlaywrightNotice && !showChromeWarning) return null;
+        return (
+          <div className="space-y-1.5 rounded-md border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">
+            {showNPXWarning && (
+              <p className="text-amber-600 dark:text-amber-400">
+                Node.js (<code className="font-mono">npx</code>) is required to run browser MCP presets.
+              </p>
+            )}
+            {showPlaywrightNotice && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  {browserDeps.installing
+                    ? 'Installing Chromium for Playwright MCP...'
+                    : browserDeps.playwright_chromium_installed
+                      ? 'Playwright Chromium is ready.'
+                      : 'Playwright MCP requires Chromium if you want to enable it.'}
+                </span>
+                {!browserDeps.playwright_chromium_installed && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    disabled={browserDeps.installing}
+                    onClick={() => void handleInstallChromium()}
+                  >
+                    {browserDeps.installing ? 'Installing...' : 'Install Chromium'}
+                  </Button>
+                )}
+              </div>
+            )}
+            {browserDeps.install_error && (
+              <p className="text-destructive">{browserDeps.install_error}</p>
+            )}
+            {showChromeWarning && (
+              <p className="text-amber-600 dark:text-amber-400">
+                Chrome DevTools MCP requires Google Chrome or Chromium installed on this system.
+              </p>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="space-y-2 rounded-md border border-border p-3">
         <div className="grid grid-cols-2 gap-2">

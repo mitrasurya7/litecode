@@ -29,6 +29,7 @@ type Server struct {
 	store           *db.Store
 	ptyMgr          *pty.Manager
 	acpMgr          *pty.ACPManager
+	liveBrowser     *liveBrowserManager
 	lifecycle       *lifecycleTracker
 	router          chi.Router
 	upgrader        websocket.Upgrader
@@ -58,8 +59,9 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		defer cancel()
 		_ = store.AppendSessionEvent(ctx, sessionID, string(raw))
 	})
+	liveBrowser := newLiveBrowserManager()
 	acpMgr.SetMCPServersProvider(func() []pty.MCPServer {
-		return loadEnabledACPMCPServers(store)
+		return rewriteBrowserMCPForLive(loadEnabledACPMCPServers(store), liveBrowser.CDPURL())
 	})
 	acpMgr.SetCustomProviderResolver(func(id string) (pty.OpenAIProviderConfig, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -78,10 +80,11 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 	})
 
 	s := &Server{
-		store:     store,
-		ptyMgr:    ptyMgr,
-		acpMgr:    acpMgr,
-		lifecycle: newLifecycleTracker(),
+		store:       store,
+		ptyMgr:      ptyMgr,
+		acpMgr:      acpMgr,
+		liveBrowser: liveBrowser,
+		lifecycle:   newLifecycleTracker(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -137,8 +140,16 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 
 		r.Get("/mcp-servers", s.handleListMCPServers)
 		r.Post("/mcp-servers", s.handleCreateMCPServer)
+		r.Get("/mcp-servers/browser-deps", s.handleBrowserMCPDeps)
+		r.Post("/mcp-servers/browser-deps/install", s.handleInstallPlaywrightChromium)
 		r.Patch("/mcp-servers/{id}/toggle", s.handleToggleMCPServer)
 		r.Delete("/mcp-servers/{id}", s.handleDeleteMCPServer)
+
+		r.Get("/browser/live/status", s.handleLiveBrowserStatus)
+		r.Post("/browser/live/start", s.handleLiveBrowserStart)
+		r.Post("/browser/live/stop", s.handleLiveBrowserStop)
+		r.Post("/browser/live/navigate", s.handleLiveBrowserNavigate)
+		r.Get("/browser/live/stream", s.handleLiveBrowserStream)
 
 		r.Get("/skills", s.handleListSkills)
 		r.Post("/skills", s.handleCreateSkill)
@@ -207,6 +218,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) Close() {
+	if s.liveBrowser != nil {
+		s.liveBrowser.Close()
+	}
 	if s.lifecycle != nil {
 		s.lifecycle.Close()
 	}

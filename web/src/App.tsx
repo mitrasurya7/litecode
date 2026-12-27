@@ -37,7 +37,8 @@ import { useAppLifecycle } from './hooks/useAppLifecycle';
 import { cn } from './lib/utils';
 import { AcpAccountModal } from './features/AcpAccountModal';
 import { AcpChatPanel } from './features/AcpChatPanel';
-import { BrowserPanel } from './features/BrowserPanel';
+import { BrowserPanel, type BrowserCommand } from './features/BrowserPanel';
+import { type BrowserPanelAction } from './features/AcpChatPanel';
 import { DiffViewer } from './features/DiffViewer';
 import { FileViewer } from './features/FileViewer';
 import { InspectorPanel } from './features/InspectorPanel';
@@ -323,6 +324,24 @@ export function App() {
   const [fileExpanded, setFileExpanded] = useState(false);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [browserExpanded, setBrowserExpanded] = useState(false);
+  const [browserCommand, setBrowserCommand] = useState<BrowserCommand | null>(null);
+  const browserCommandIdRef = useRef(0);
+
+  const handleBrowserCommand = useCallback((cmd: BrowserPanelAction) => {
+    if (cmd.action === 'close') {
+      setBrowserOpen(false);
+      setBrowserExpanded(false);
+      setBrowserCommand(null);
+      return;
+    }
+    setSelectedFilePath(null);
+    setFileExpanded(false);
+    setBrowserOpen(true);
+    if (cmd.action !== 'open') {
+      const id = ++browserCommandIdRef.current;
+      setBrowserCommand({ ...cmd, id } as BrowserCommand);
+    }
+  }, []);
   const [splitPct, setSplitPct] = useState<number>(loadSplitPct);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -1284,8 +1303,10 @@ export function App() {
                   onOpenFile={(path) => {
                     setBrowserOpen(false);
                     setBrowserExpanded(false);
+                    setBrowserCommand(null);
                     setSelectedFilePath(path);
                   }}
+                  onBrowserCommand={handleBrowserCommand}
                   onWorkingChange={(working) => handleWorkingChange(selectedSession.id, working)}
                   onTurnDone={(durationSec) => {
                     setInspectorRefreshTick((t) => t + 1);
@@ -1367,10 +1388,12 @@ export function App() {
                 >
                   <BrowserPanel
                     expanded={browserExpanded}
+                    command={browserCommand}
                     onToggleExpand={() => setBrowserExpanded((v) => !v)}
                     onClose={() => {
                       setBrowserOpen(false);
                       setBrowserExpanded(false);
+                      setBrowserCommand(null);
                     }}
                   />
                 </div>
@@ -1433,10 +1456,12 @@ export function App() {
                 >
                   <BrowserPanel
                     expanded={browserExpanded}
+                    command={browserCommand}
                     onToggleExpand={() => setBrowserExpanded((v) => !v)}
                     onClose={() => {
                       setBrowserOpen(false);
                       setBrowserExpanded(false);
+                      setBrowserCommand(null);
                     }}
                   />
                 </div>

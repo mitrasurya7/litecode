@@ -43,6 +43,13 @@ import { QuestionCard, parseQuestions } from '../components/QuestionCard';
 import { SpawnProposalCard, parseSpawnProposals } from '../components/SpawnProposalCard';
 import { Button } from '../components/ui/button';
 import { Tooltip } from '../components/ui/tooltip';
+import { normalizeBrowserUrl, type ViewportMode } from './BrowserPanel';
+
+export type BrowserPanelAction =
+  | { action: 'open' | 'close' }
+  | { action: 'navigate'; url: string }
+  | { action: 'reload' | 'back' | 'forward' }
+  | { action: 'viewport'; viewport: ViewportMode };
 import { cn } from '../lib/utils';
 import { useVoiceOutput } from '../hooks/useVoiceOutput';
 import { BtwSidechat, type BtwTurn } from './BtwSidechat';
@@ -74,6 +81,7 @@ interface AcpChatPanelProps {
   onRefreshModels?: () => void;
   onSpawnProposedSubagents?: (requests: CreateSubagentRequest[]) => Promise<void>;
   onOpenFile?: (path: string) => void;
+  onBrowserCommand?: (cmd: BrowserPanelAction) => void;
   onWorkingChange?: (working: boolean) => void;
   onTurnDone?: (durationSec: number | null) => void;
   onApprovalRequired?: (title: string, requestKey: string) => void;
@@ -291,6 +299,7 @@ export function AcpChatPanel({
   onRefreshModels,
   onSpawnProposedSubagents,
   onOpenFile,
+  onBrowserCommand,
   onWorkingChange,
   onTurnDone,
   onApprovalRequired,
@@ -792,6 +801,60 @@ export function AcpChatPanel({
     return true;
   }
 
+  function tryHandleBrowserCommand(raw: string): boolean {
+    if (!onBrowserCommand) return false;
+    const match = /^\s*\/browser(?:\s+([\s\S]*))?$/i.exec(raw);
+    if (!match) return false;
+    const arg = (match[1] ?? '').trim();
+    const clear = () => {
+      setPrompt('');
+      setAttachments([]);
+    };
+
+    if (!arg) {
+      onBrowserCommand({ action: 'open' });
+      clear();
+      return true;
+    }
+
+    const lower = arg.toLowerCase();
+    if (lower === 'reload' || lower === 'refresh') {
+      onBrowserCommand({ action: 'reload' });
+      clear();
+      return true;
+    }
+    if (lower === 'back' || lower === 'forward') {
+      onBrowserCommand({ action: lower });
+      clear();
+      return true;
+    }
+    if (lower === 'close' || lower === 'hide') {
+      onBrowserCommand({ action: 'close' });
+      clear();
+      return true;
+    }
+    if (lower === 'desktop' || lower === 'tablet' || lower === 'mobile') {
+      onBrowserCommand({ action: 'viewport', viewport: lower });
+      clear();
+      return true;
+    }
+
+    const looksLikeUrl =
+      !/\s/.test(arg) &&
+      (/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(arg) ||
+        /^:?\d{2,5}(\/.*)?$/.test(arg) ||
+        /^(localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(:\d+)?(\/.*)?$/i.test(arg) ||
+        /\.[a-z]{2,}(:\d+)?(\/.*)?$/i.test(arg));
+
+    if (looksLikeUrl && normalizeBrowserUrl(arg)) {
+      onBrowserCommand({ action: 'navigate', url: arg });
+      clear();
+      return true;
+    }
+
+    return false;
+  }
+
   async function tryHandleModelMention(
     rawPrompt: string,
     prevAttachments: UploadedAttachment[],
@@ -836,6 +899,7 @@ export function AcpChatPanel({
   async function sendPrompt() {
     const rawPrompt = prompt;
     if (tryHandleBtwCommand(rawPrompt)) return;
+    if (tryHandleBrowserCommand(rawPrompt)) return;
     const prevAttachments = attachments;
     if (await tryHandleModelMention(rawPrompt, prevAttachments)) return;
     const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
@@ -905,6 +969,7 @@ export function AcpChatPanel({
   function sendPromptImmediate() {
     const rawPrompt = prompt;
     if (tryHandleBtwCommand(rawPrompt)) return;
+    if (tryHandleBrowserCommand(rawPrompt)) return;
     const prevAttachments = attachments;
     const text = formatPromptWithAttachments(rawPrompt, prevAttachments);
     if (!text || resuming) return;

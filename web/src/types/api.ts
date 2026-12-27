@@ -329,6 +329,24 @@ export interface CreateMCPServerRequest {
   enabled?: boolean;
 }
 
+export interface BrowserMCPDepsStatus {
+  npx_installed: boolean;
+  npx_path?: string;
+  chrome_installed: boolean;
+  chrome_path?: string;
+  playwright_chromium_installed: boolean;
+  installing: boolean;
+  install_error?: string;
+}
+
+export interface LiveBrowserStatus {
+  running: boolean;
+  cdp_url?: string;
+  current_url?: string;
+  binary_path?: string;
+  error?: string;
+}
+
 export type VoiceLanguage = 'auto' | 'id' | 'en';
 export type TTSModelId = 'id_ID-news_tts-medium' | 'en_US-lessac-medium';
 

@@ -8,15 +8,24 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
+  Radio,
   RotateCw,
   Smartphone,
+  Square,
   Tablet,
   X,
 } from 'lucide-react';
+import { api } from '../api';
 import { Button } from '../components/ui/button';
 import { cn } from '../lib/utils';
 
-type ViewportMode = 'desktop' | 'tablet' | 'mobile';
+export type ViewportMode = 'desktop' | 'tablet' | 'mobile';
+type BrowserMode = 'preview' | 'live';
+
+export type BrowserCommand =
+  | { id: number; action: 'navigate'; url: string }
+  | { id: number; action: 'reload' | 'back' | 'forward' }
+  | { id: number; action: 'viewport'; viewport: ViewportMode };
 
 const STORAGE_KEY = 'litecode:browser';
 const DEFAULT_PRESETS = [
@@ -102,11 +111,12 @@ function isLocalUrl(url: string): boolean {
 
 interface BrowserPanelProps {
   expanded?: boolean;
+  command?: BrowserCommand | null;
   onToggleExpand?: () => void;
   onClose: () => void;
 }
 
-export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: BrowserPanelProps) {
+export function BrowserPanel({ expanded = false, command, onToggleExpand, onClose }: BrowserPanelProps) {
   const initial = useRef<StoredBrowserState | null>(null);
   if (initial.current === null) {
     initial.current = loadBrowserState();
@@ -121,6 +131,13 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
   const [viewport, setViewport] = useState<ViewportMode>('desktop');
   const [urlError, setUrlError] = useState<string | null>(null);
   const [loading, setLoading] = useState(Boolean(startUrl));
+  const [mode, setMode] = useState<BrowserMode>('preview');
+  const [liveRunning, setLiveRunning] = useState(false);
+  const [liveStarting, setLiveStarting] = useState(false);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [liveFrame, setLiveFrame] = useState<string | null>(null);
+  const [liveUrl, setLiveUrl] = useState<string>('');
+  const lastCommandIdRef = useRef(0);
 
   const currentUrl = historyIndex >= 0 ? (history[historyIndex] ?? '') : '';
   const canBack = historyIndex > 0;
@@ -129,6 +146,90 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
   useEffect(() => {
     saveBrowserState({ lastUrl: currentUrl, recents });
   }, [currentUrl, recents]);
+
+  useEffect(() => {
+    if (mode !== 'live') return;
+    let cancelled = false;
+    api
+      .getLiveBrowserStatus()
+      .then((st) => {
+        if (cancelled) return;
+        setLiveRunning(st.running);
+        if (st.current_url) {
+          setLiveUrl(st.current_url);
+          setInputValue(st.current_url);
+        }
+        setLiveError(st.error ?? null);
+      })
+      .catch((err) => {
+        if (!cancelled) setLiveError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode]);
+
+  useEffect(() => {
+    if (mode !== 'live' || !liveRunning) return;
+    const ws = new WebSocket(api.liveBrowserStreamUrl());
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as {
+          type: 'frame' | 'url' | 'error' | 'stopped';
+          data?: string;
+          url?: string;
+          message?: string;
+        };
+        if (msg.type === 'frame' && msg.data) {
+          setLiveFrame(`data:image/jpeg;base64,${msg.data}`);
+          setLiveError(null);
+          if (msg.url) setLiveUrl(msg.url);
+        } else if (msg.type === 'url' && msg.url) {
+          setLiveUrl(msg.url);
+          setInputValue(msg.url);
+        } else if (msg.type === 'error' && msg.message) {
+          setLiveError(msg.message);
+        } else if (msg.type === 'stopped') {
+          setLiveRunning(false);
+        }
+      } catch {
+        // Ignore malformed frame messages.
+      }
+    };
+    ws.onerror = () => {
+      setLiveError('Lost connection to live browser stream.');
+    };
+    return () => {
+      ws.close();
+    };
+  }, [mode, liveRunning]);
+
+  async function handleStartLive(targetUrl?: string) {
+    setLiveStarting(true);
+    setLiveError(null);
+    try {
+      const st = await api.startLiveBrowser(targetUrl ?? (inputValue.trim() || currentUrl || undefined));
+      setLiveRunning(st.running);
+      if (st.current_url) {
+        setLiveUrl(st.current_url);
+        setInputValue(st.current_url);
+      }
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveStarting(false);
+    }
+  }
+
+  async function handleStopLive() {
+    try {
+      await api.stopLiveBrowser();
+    } finally {
+      setLiveRunning(false);
+      setLiveFrame(null);
+      setLiveError(null);
+    }
+  }
 
   const navigate = useCallback(
     (raw: string) => {
@@ -154,6 +255,24 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault();
+    if (mode === 'live') {
+      const raw = inputValue.trim();
+      if (!raw) return;
+      const normalized = normalizeBrowserUrl(raw);
+      if (!normalized) {
+        setUrlError('Enter a valid http:// or https:// URL (or a port like 3000).');
+        return;
+      }
+      setUrlError(null);
+      if (!liveRunning) {
+        void handleStartLive(normalized);
+      } else {
+        void api.navigateLiveBrowser(normalized).catch((err) => {
+          setLiveError(err instanceof Error ? err.message : String(err));
+        });
+      }
+      return;
+    }
     if (!inputValue.trim()) {
       setHistory([]);
       setHistoryIndex(-1);
@@ -186,6 +305,28 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
     setLoading(true);
     setReloadKey((k) => k + 1);
   }
+
+  useEffect(() => {
+    if (!command || command.id <= lastCommandIdRef.current) return;
+    lastCommandIdRef.current = command.id;
+    switch (command.action) {
+      case 'navigate':
+        navigate(command.url);
+        break;
+      case 'reload':
+        handleReload();
+        break;
+      case 'back':
+        handleBack();
+        break;
+      case 'forward':
+        handleForward();
+        break;
+      case 'viewport':
+        setViewport(command.viewport);
+        break;
+    }
+  });
 
   const frameWidth = VIEWPORT_WIDTH[viewport];
   const showExternalHint = Boolean(currentUrl) && !isLocalUrl(currentUrl);
@@ -222,6 +363,37 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
             />
           </div>
         </form>
+
+        <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-border bg-background p-0.5">
+          <button
+            type="button"
+            onClick={() => setMode('preview')}
+            aria-pressed={mode === 'preview'}
+            className={cn(
+              'cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors',
+              mode === 'preview'
+                ? 'bg-accent text-foreground'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            Preview
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('live')}
+            aria-pressed={mode === 'live'}
+            title="View-only live screencast from headless Chromium"
+            className={cn(
+              'flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors',
+              mode === 'live'
+                ? 'bg-accent text-foreground'
+                : 'text-muted-foreground hover:text-foreground',
+            )}
+          >
+            <Radio className={cn('size-2.5', liveRunning && 'text-emerald-500')} />
+            Live
+          </button>
+        </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
           <Button
@@ -289,99 +461,173 @@ export function BrowserPanel({ expanded = false, onToggleExpand, onClose }: Brow
         </div>
       )}
 
-      {showExternalHint && (
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
-          <span className="flex min-w-0 items-center gap-1.5 truncate">
-            <Info className="size-3 shrink-0" />
-            Some external sites block embedding (X-Frame-Options / CSP).
-          </span>
-          <a
-            href={currentUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:opacity-80"
-          >
-            Open externally
-          </a>
-        </div>
-      )}
+      {mode === 'live' ? (
+        <div className="flex min-h-0 flex-1 flex-col bg-neutral-950">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[11px] text-muted-foreground">
+            <span className="flex min-w-0 items-center gap-1.5 truncate">
+              <Radio className={cn('size-3 shrink-0', liveRunning ? 'text-emerald-500' : 'text-muted-foreground')} />
+              {liveRunning
+                ? `Live (view-only)${liveUrl ? ` — ${liveUrl}` : ''}`
+                : 'Live headless Chromium stopped'}
+            </span>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {liveRunning ? (
+                <Button variant="outline" size="xs" onClick={() => void handleStopLive()}>
+                  <Square className="size-2.5" />
+                  Stop
+                </Button>
+              ) : (
+                <Button
+                  variant="default"
+                  size="xs"
+                  disabled={liveStarting}
+                  onClick={() => void handleStartLive()}
+                >
+                  {liveStarting ? 'Starting...' : 'Start Live'}
+                </Button>
+              )}
+            </div>
+          </div>
 
-      {/* Viewport */}
-      {currentUrl ? (
-        <div
-          className={cn(
-            'flex min-h-0 flex-1 flex-col overflow-auto',
-            frameWidth ? 'items-center bg-muted/40 p-4' : 'bg-white',
+          {liveError && (
+            <div className="shrink-0 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+              {liveError}
+            </div>
           )}
-        >
-          <iframe
-            key={`${currentUrl}-${reloadKey}`}
-            src={currentUrl}
-            title="LiteCode Built-in Browser"
-            onLoad={() => setLoading(false)}
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
-            referrerPolicy="no-referrer-when-downgrade"
-            className={cn(
-              'h-full min-h-[320px] border-0 bg-white',
-              frameWidth ? 'shrink-0 rounded-lg border border-border shadow-md' : 'w-full flex-1',
-            )}
-            style={frameWidth ? { width: frameWidth, maxWidth: '100%' } : undefined}
-          />
+
+          {liveRunning ? (
+            liveFrame ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-2">
+                <img
+                  src={liveFrame}
+                  alt="Live headless browser stream"
+                  className="max-h-full max-w-full rounded border border-border/60 bg-white object-contain shadow-md"
+                />
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
+                <Radio className="size-5 animate-pulse text-emerald-500" />
+                <p>Waiting for frames from headless Chromium...</p>
+                <p className="max-w-sm text-[11px]">
+                  Navigate via the URL bar above, or start a <span className="font-medium text-foreground">new chat session</span> so the agent connects to this live browser automatically.
+                </p>
+              </div>
+            )
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="flex size-11 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
+                <Radio className="size-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-sm font-medium text-foreground">Live Browser (View-Only)</h2>
+                <p className="max-w-sm text-xs text-muted-foreground">
+                  Runs one headless Chromium instance inside LiteCode and streams it here via CDP.
+                  Start a new chat session after launching so Playwright/Chrome DevTools MCP attaches to it.
+                </p>
+              </div>
+              <Button size="sm" disabled={liveStarting} onClick={() => void handleStartLive()}>
+                {liveStarting ? 'Starting Chromium...' : 'Start Live View'}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-6 overflow-y-auto px-6 py-10 text-center">
-          <div className="space-y-1.5">
-            <div className="mx-auto flex size-11 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
-              <Globe className="size-5" />
+        <>
+          {showExternalHint && (
+            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1 text-[11px] text-muted-foreground">
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <Info className="size-3 shrink-0" />
+                Some external sites block embedding (X-Frame-Options / CSP).
+              </span>
+              <a
+                href={currentUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 font-medium text-foreground underline underline-offset-2 hover:opacity-80"
+              >
+                Open externally
+              </a>
             </div>
-            <h2 className="text-sm font-medium text-foreground">Built-in Browser</h2>
-            <p className="max-w-xs text-xs text-muted-foreground">
-              Preview local dev servers or docs right beside your session. Type a port like{' '}
-              <code className="font-mono text-foreground">3000</code> or any URL above.
-            </p>
-          </div>
+          )}
 
-          <div className="w-full max-w-sm space-y-3">
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                Quick localhost
-              </p>
-              <div className="flex flex-wrap justify-center gap-1.5">
-                {DEFAULT_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => navigate(preset)}
-                    className="cursor-pointer rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-foreground transition-colors hover:bg-accent"
-                  >
-                    {preset.replace(/^http:\/\//, '')}
-                  </button>
-                ))}
-              </div>
+          {/* Viewport */}
+          {currentUrl ? (
+            <div
+              className={cn(
+                'flex min-h-0 flex-1 flex-col overflow-auto',
+                frameWidth ? 'items-center bg-muted/40 p-4' : 'bg-white',
+              )}
+            >
+              <iframe
+                key={`${currentUrl}-${reloadKey}`}
+                src={currentUrl}
+                title="LiteCode Built-in Browser"
+                onLoad={() => setLoading(false)}
+                sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"
+                referrerPolicy="no-referrer-when-downgrade"
+                className={cn(
+                  'h-full min-h-[320px] border-0 bg-white',
+                  frameWidth ? 'shrink-0 rounded-lg border border-border shadow-md' : 'w-full flex-1',
+                )}
+                style={frameWidth ? { width: frameWidth, maxWidth: '100%' } : undefined}
+              />
             </div>
-
-            {recents.length > 0 && (
-              <div className="space-y-1.5 pt-2">
-                <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-                  Recent
-                </p>
-                <div className="flex flex-col gap-1">
-                  {recents.map((url) => (
-                    <button
-                      key={url}
-                      type="button"
-                      onClick={() => navigate(url)}
-                      className="flex cursor-pointer items-center gap-2 truncate rounded-md border border-transparent px-2.5 py-1.5 text-left font-mono text-[11.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground"
-                    >
-                      <Globe className="size-3 shrink-0" />
-                      <span className="truncate">{url}</span>
-                    </button>
-                  ))}
+          ) : (
+            <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-6 overflow-y-auto px-6 py-10 text-center">
+              <div className="space-y-1.5">
+                <div className="mx-auto flex size-11 items-center justify-center rounded-xl border border-border bg-card text-muted-foreground">
+                  <Globe className="size-5" />
                 </div>
+                <h2 className="text-sm font-medium text-foreground">Built-in Browser</h2>
+                <p className="max-w-xs text-xs text-muted-foreground">
+                  Preview local dev servers or docs right beside your session. Type a port like{' '}
+                  <code className="font-mono text-foreground">3000</code> or any URL above.
+                </p>
               </div>
-            )}
-          </div>
-        </div>
+
+              <div className="w-full max-w-sm space-y-3">
+                <div className="space-y-1.5">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                    Quick localhost
+                  </p>
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    {DEFAULT_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => navigate(preset)}
+                        className="cursor-pointer rounded-md border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-foreground transition-colors hover:bg-accent"
+                      >
+                        {preset.replace(/^http:\/\//, '')}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {recents.length > 0 && (
+                  <div className="space-y-1.5 pt-2">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                      Recent
+                    </p>
+                    <div className="flex flex-col gap-1">
+                      {recents.map((url) => (
+                        <button
+                          key={url}
+                          type="button"
+                          onClick={() => navigate(url)}
+                          className="flex cursor-pointer items-center gap-2 truncate rounded-md border border-transparent px-2.5 py-1.5 text-left font-mono text-[11.5px] text-muted-foreground transition-colors hover:border-border hover:bg-card hover:text-foreground"
+                        >
+                          <Globe className="size-3 shrink-0" />
+                          <span className="truncate">{url}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </>
       )}
     </section>
   );

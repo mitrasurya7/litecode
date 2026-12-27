@@ -4,6 +4,7 @@ import type {
   ACPStatus,
   BtwMessage,
   CreateMCPServerRequest,
+  BrowserMCPDepsStatus,
   CreateSessionRequest,
   CreateSkillRequest,
   CreateSubagentRequest,
@@ -462,6 +463,28 @@ export const api = {
     }),
   deleteMCPServer: (id: string) =>
     request<void>(`/api/mcp-servers/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getBrowserMCPDeps: () =>
+    request<BrowserMCPDepsStatus>('/api/mcp-servers/browser-deps'),
+  installPlaywrightChromium: () =>
+    request<BrowserMCPDepsStatus>('/api/mcp-servers/browser-deps/install', { method: 'POST' }),
+  getLiveBrowserStatus: () =>
+    request<import('./types/api').LiveBrowserStatus>('/api/browser/live/status'),
+  startLiveBrowser: (url?: string) =>
+    request<import('./types/api').LiveBrowserStatus>('/api/browser/live/start', {
+      method: 'POST',
+      body: JSON.stringify(url ? { url } : {}),
+    }),
+  stopLiveBrowser: () =>
+    request<import('./types/api').LiveBrowserStatus>('/api/browser/live/stop', { method: 'POST' }),
+  navigateLiveBrowser: (url: string) =>
+    request<import('./types/api').LiveBrowserStatus>('/api/browser/live/navigate', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  liveBrowserStreamUrl: () => {
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${proto}//${window.location.host}/api/browser/live/stream`;
+  },
   getVoiceStatus: () => request<VoiceStatus>('/api/voice/status'),
   downloadVoiceModel: (model: 'base' | 'small' | 'large-v3-turbo') =>
     request<VoiceStatus>('/api/voice/download-model', {

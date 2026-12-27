@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -240,4 +244,119 @@ func (s *Server) handleDeleteMCPServer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+type browserMCPDepsStatus struct {
+	NPXInstalled                bool   `json:"npx_installed"`
+	NPXPath                     string `json:"npx_path,omitempty"`
+	ChromeInstalled             bool   `json:"chrome_installed"`
+	ChromePath                  string `json:"chrome_path,omitempty"`
+	PlaywrightChromiumInstalled bool   `json:"playwright_chromium_installed"`
+	Installing                  bool   `json:"installing"`
+	InstallError                string `json:"install_error,omitempty"`
+}
+
+var globalPlaywrightInstall struct {
+	mu         sync.Mutex
+	installing bool
+	errMsg     string
+}
+
+func findSystemChrome() string {
+	for _, bin := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser"} {
+		if p, err := pty.LookupCLI(bin); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func hasPlaywrightChromium() bool {
+	dir := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH"))
+	if dir == "" {
+		cacheDir, err := os.UserCacheDir()
+		if err != nil {
+			return false
+		}
+		dir = filepath.Join(cacheDir, "ms-playwright")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), "chromium-") {
+			return true
+		}
+	}
+	return false
+}
+
+func currentBrowserMCPDeps() browserMCPDepsStatus {
+	st := browserMCPDepsStatus{
+		PlaywrightChromiumInstalled: hasPlaywrightChromium(),
+	}
+	if p, err := pty.LookupCLI("npx"); err == nil {
+		st.NPXInstalled = true
+		st.NPXPath = p
+	}
+	if p := findSystemChrome(); p != "" {
+		st.ChromeInstalled = true
+		st.ChromePath = p
+	}
+	globalPlaywrightInstall.mu.Lock()
+	st.Installing = globalPlaywrightInstall.installing
+	st.InstallError = globalPlaywrightInstall.errMsg
+	globalPlaywrightInstall.mu.Unlock()
+	return st
+}
+
+func (s *Server) handleBrowserMCPDeps(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, currentBrowserMCPDeps())
+}
+
+func (s *Server) handleInstallPlaywrightChromium(w http.ResponseWriter, r *http.Request) {
+	npxPath, err := pty.LookupCLI("npx")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "npx is not installed (install Node.js first)")
+		return
+	}
+
+	globalPlaywrightInstall.mu.Lock()
+	if globalPlaywrightInstall.installing {
+		globalPlaywrightInstall.mu.Unlock()
+		writeJSON(w, http.StatusAccepted, currentBrowserMCPDeps())
+		return
+	}
+	globalPlaywrightInstall.installing = true
+	globalPlaywrightInstall.errMsg = ""
+	globalPlaywrightInstall.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, npxPath, "-y", "playwright", "install", "chromium")
+		cmd.Env = pty.EnrichPATH(os.Environ())
+		out, err := cmd.CombinedOutput()
+
+		var errMsg string
+		if err != nil {
+			tail := strings.TrimSpace(string(out))
+			if len(tail) > 400 {
+				tail = tail[len(tail)-400:]
+			}
+			if tail != "" {
+				errMsg = tail
+			} else {
+				errMsg = err.Error()
+			}
+		}
+
+		globalPlaywrightInstall.mu.Lock()
+		globalPlaywrightInstall.installing = false
+		globalPlaywrightInstall.errMsg = errMsg
+		globalPlaywrightInstall.mu.Unlock()
+	}()
+
+	writeJSON(w, http.StatusAccepted, currentBrowserMCPDeps())
 }

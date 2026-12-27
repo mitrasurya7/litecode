@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -103,5 +105,44 @@ func TestMCPServersCRUDAndMasking(t *testing.T) {
 	srv.router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 on delete, got %d", rec.Code)
+	}
+}
+
+func TestBrowserMCPDepsEndpoint(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	srv := New(store, pty.NewManager(), nil)
+
+	browsersDir := t.TempDir()
+	t.Setenv("PLAYWRIGHT_BROWSERS_PATH", browsersDir)
+
+	req := newLocalRequest(http.MethodGet, "/api/mcp-servers/browser-deps", nil)
+	rec := httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var st browserMCPDepsStatus
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if st.PlaywrightChromiumInstalled {
+		t.Fatalf("expected playwright_chromium_installed=false on empty dir")
+	}
+
+	if err := os.Mkdir(filepath.Join(browsersDir, "chromium-1234"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	req = newLocalRequest(http.MethodGet, "/api/mcp-servers/browser-deps", nil)
+	rec = httptest.NewRecorder()
+	srv.router.ServeHTTP(rec, req)
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !st.PlaywrightChromiumInstalled {
+		t.Fatalf("expected playwright_chromium_installed=true after chromium dir created")
 	}
 }
