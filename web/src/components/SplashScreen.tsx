@@ -4,9 +4,10 @@ import { LiteCodeLogo } from './LiteCodeLogo';
 
 interface SplashScreenProps {
   ready: boolean;
+  onDone?: () => void;
 }
 
-export function SplashScreen({ ready }: SplashScreenProps) {
+export function SplashScreen({ ready, onDone }: SplashScreenProps) {
   const [minElapsed, setMinElapsed] = useState(false);
   const [mounted, setMounted] = useState(true);
 
@@ -19,9 +20,12 @@ export function SplashScreen({ ready }: SplashScreenProps) {
 
   useEffect(() => {
     if (!leaving) return;
-    const t = window.setTimeout(() => setMounted(false), 360);
+    const t = window.setTimeout(() => {
+      setMounted(false);
+      onDone?.();
+    }, 360);
     return () => window.clearTimeout(t);
-  }, [leaving]);
+  }, [leaving, onDone]);
 
   if (!mounted) return null;
 

@@ -73,6 +73,29 @@ const MIN_SPLIT_PCT = 25;
 const MAX_SPLIT_PCT = 80;
 const MIN_PANE_PX = 260;
 
+const DEFAULT_DRAWER_HEIGHT_PX = 224;
+const DRAWER_STORAGE_KEY = 'litecode:terminal-drawer-height';
+const MIN_DRAWER_HEIGHT_PX = 120;
+const MAX_DRAWER_HEIGHT_PX = 720;
+
+function loadDrawerHeight(): number {
+  try {
+    const raw = Number(localStorage.getItem(DRAWER_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_DRAWER_HEIGHT_PX && raw <= MAX_DRAWER_HEIGHT_PX) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_DRAWER_HEIGHT_PX;
+}
+
+function saveDrawerHeight(px: number): void {
+  try {
+    localStorage.setItem(DRAWER_STORAGE_KEY, String(Math.round(px)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 function loadSplitPct(): number {
   try {
     const raw = Number(localStorage.getItem(SPLIT_STORAGE_KEY));
@@ -184,6 +207,106 @@ function SplitResizeHandle({
         }
       }}
       className="relative w-px shrink-0 cursor-col-resize bg-border transition-colors before:absolute before:inset-y-0 before:-left-1.5 before:-right-1.5 before:z-20 before:content-[''] hover:bg-primary/60 active:bg-primary focus-visible:bg-primary focus-visible:outline-none"
+    />
+  );
+}
+
+function DrawerResizeHandle({
+  value,
+  onChange,
+  onCommit,
+}: {
+  value: number;
+  onChange: (px: number) => void;
+  onCommit: (px: number) => void;
+}) {
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => cleanupRef.current?.(), []);
+
+  const clampHeight = (px: number, containerHeight?: number) => {
+    const maxPx = containerHeight
+      ? Math.max(MIN_DRAWER_HEIGHT_PX, Math.min(MAX_DRAWER_HEIGHT_PX, Math.floor(containerHeight * 0.75)))
+      : MAX_DRAWER_HEIGHT_PX;
+    return Math.min(maxPx, Math.max(MIN_DRAWER_HEIGHT_PX, Math.round(px)));
+  };
+
+  const startDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const container = e.currentTarget.parentElement?.parentElement;
+    if (!container) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    let lastPx = value;
+    let active = true;
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      lastPx = clampHeight(rect.bottom - ev.clientY, rect.height);
+      onChange(lastPx);
+    };
+
+    const cleanup = () => {
+      if (!active) return;
+      active = false;
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      cleanupRef.current = null;
+    };
+
+    const onUp = (ev: globalThis.PointerEvent) => {
+      try {
+        el.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore if already released
+      }
+      cleanup();
+      onCommit(lastPx);
+    };
+
+    cleanupRef.current = cleanup;
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  };
+
+  const step = (next: number) => {
+    const clamped = clampHeight(next);
+    onChange(clamped);
+    onCommit(clamped);
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Resize terminal drawer"
+      aria-valuemin={MIN_DRAWER_HEIGHT_PX}
+      aria-valuemax={MAX_DRAWER_HEIGHT_PX}
+      aria-valuenow={Math.round(value)}
+      tabIndex={0}
+      title="Drag to resize (double-click to reset)"
+      onPointerDown={startDrag}
+      onDoubleClick={() => step(DEFAULT_DRAWER_HEIGHT_PX)}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          step(value + 24);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          step(value - 24);
+        }
+      }}
+      className="relative h-px shrink-0 cursor-row-resize bg-border transition-colors before:absolute before:inset-x-0 before:-top-1.5 before:-bottom-1.5 before:z-20 before:content-[''] hover:bg-primary/60 active:bg-primary focus-visible:bg-primary focus-visible:outline-none"
     />
   );
 }
@@ -343,6 +466,7 @@ export function App() {
     }
   }, []);
   const [splitPct, setSplitPct] = useState<number>(loadSplitPct);
+  const [drawerHeight, setDrawerHeight] = useState<number>(loadDrawerHeight);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -386,6 +510,8 @@ export function App() {
   const [skillsDir, setSkillsDir] = useState('');
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [bootReady, setBootReady] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
+  const handleSplashDone = useCallback(() => setSplashDone(true), []);
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
   const prevWorkingRef = useRef<Map<string, boolean>>(new Map());
@@ -956,7 +1082,13 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <>
+      <div
+        className={cn(
+          'flex h-screen w-screen overflow-hidden bg-background text-foreground',
+          !splashDone && 'invisible',
+        )}
+      >
       <div
         aria-hidden={!sidebarOpen}
         className={cn(
@@ -1471,7 +1603,12 @@ export function App() {
         )}
 
         {selectedSession && isAcpSession(selectedSession) && drawerOpen && drawerShells.length > 0 && (
-          <div className="flex h-56 shrink-0 flex-col border-t border-border">
+          <div style={{ height: drawerHeight }} className="flex max-h-[75%] shrink-0 flex-col">
+            <DrawerResizeHandle
+              value={drawerHeight}
+              onChange={setDrawerHeight}
+              onCommit={saveDrawerHeight}
+            />
             <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2 text-[11px] text-muted-foreground">
               <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Session terminals">
                 {drawerShells.map((tab, idx) => {
@@ -1890,8 +2027,9 @@ export function App() {
         </div>
       )}
       <ContextMenu />
-      <SplashScreen ready={bootReady} />
-    </div>
+      </div>
+      <SplashScreen ready={bootReady} onDone={handleSplashDone} />
+    </>
   );
 }
 

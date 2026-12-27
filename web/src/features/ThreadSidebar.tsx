@@ -73,6 +73,19 @@ const dotClass: Record<SessionStatus, string> = {
 
 const MOD_KEY = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl ';
 
+const PROJECT_ORDER_KEY = 'litecode:project-order';
+
+function loadProjectOrder(): string[] {
+  try {
+    const raw = localStorage.getItem(PROJECT_ORDER_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
 interface Group {
   id: string;
   name: string;
@@ -117,6 +130,9 @@ export function ThreadSidebar({
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [renaming, setRenaming] = useState(false);
+  const [projectOrder, setProjectOrder] = useState<string[]>(loadProjectOrder);
+  const [dragProjectId, setDragProjectId] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<{ id: string; pos: 'above' | 'below' } | null>(null);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -290,6 +306,16 @@ export function ThreadSidebar({
             (s.repo_subpath ?? '').toLowerCase().includes(q)),
       ),
     }));
+    const orderIndex = new Map(projectOrder.map((id, i) => [id, i]));
+    list.sort((a, b) => {
+      const ia = orderIndex.get(a.id);
+      const ib = orderIndex.get(b.id);
+      if (ia !== undefined && ib !== undefined) return ia - ib;
+      if (ia !== undefined) return -1;
+      if (ib !== undefined) return 1;
+      return 0;
+    });
+
     const orphans = sessions.filter(
       (s) => !known.has(s.workspace_id) && isTopLevel(s) && !archivedSet.has(s.id) && subtreeMatches(s),
     );
@@ -303,7 +329,34 @@ export function ThreadSidebar({
       archivedThreads: archived,
       childrenByParent: childMap,
     };
-  }, [workspaces, sessions, query, pinnedSet, archivedSet]);
+  }, [workspaces, sessions, query, pinnedSet, archivedSet, projectOrder]);
+
+  function handleProjectDrop(targetId: string, pos: 'above' | 'below') {
+    if (!dragProjectId || dragProjectId === targetId || targetId === '__orphans') return;
+    const orderIndex = new Map(projectOrder.map((id, i) => [id, i]));
+    const orderedIds = workspaces
+      .map((w) => w.id)
+      .sort((a, b) => {
+        const ia = orderIndex.get(a);
+        const ib = orderIndex.get(b);
+        if (ia !== undefined && ib !== undefined) return ia - ib;
+        if (ia !== undefined) return -1;
+        if (ib !== undefined) return 1;
+        return 0;
+      });
+    const fromIdx = orderedIds.indexOf(dragProjectId);
+    if (fromIdx === -1) return;
+    orderedIds.splice(fromIdx, 1);
+    const toIdx = orderedIds.indexOf(targetId);
+    if (toIdx === -1) return;
+    orderedIds.splice(pos === 'above' ? toIdx : toIdx + 1, 0, dragProjectId);
+    setProjectOrder(orderedIds);
+    try {
+      localStorage.setItem(PROJECT_ORDER_KEY, JSON.stringify(orderedIds));
+    } catch {
+      // ignore storage quota / privacy mode errors
+    }
+  }
 
   function toggle(id: string) {
     setCollapsed((prev) => {
@@ -480,8 +533,50 @@ export function ThreadSidebar({
             {groups.map((g) => {
               const isOpen = !collapsed.has(g.id) || query.trim() !== '';
               const isActiveProject = g.id === selectedWorkspaceId;
+              const isDraggable = g.id !== '__orphans';
+              const isDragging = dragProjectId === g.id;
+              const dropPos = dragOver?.id === g.id && dragProjectId !== g.id ? dragOver.pos : null;
               return (
-                <li key={g.id}>
+                <li
+                  key={g.id}
+                  draggable={isDraggable}
+                  onDragStart={(e) => {
+                    if (!isDraggable) return;
+                    setDragProjectId(g.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', g.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!isDraggable || !dragProjectId || dragProjectId === g.id) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos = e.clientY < rect.top + rect.height / 2 ? 'above' : 'below';
+                    setDragOver((prev) => (prev?.id === g.id && prev.pos === pos ? prev : { id: g.id, pos }));
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                      setDragOver((prev) => (prev?.id === g.id ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!isDraggable || !dragProjectId) return;
+                    e.preventDefault();
+                    handleProjectDrop(g.id, dragOver?.id === g.id ? dragOver.pos : 'below');
+                    setDragProjectId(null);
+                    setDragOver(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragProjectId(null);
+                    setDragOver(null);
+                  }}
+                  className={cn(
+                    'relative',
+                    isDragging && 'opacity-50',
+                    dropPos === 'above' && 'before:absolute before:inset-x-1 before:top-0 before:h-0.5 before:rounded-full before:bg-primary',
+                    dropPos === 'below' && 'after:absolute after:inset-x-1 after:bottom-0 after:h-0.5 after:rounded-full after:bg-primary',
+                  )}
+                >
                   <div
                     className={cn(
                       'group/project flex h-7 items-center gap-1 rounded-md pl-1 pr-1 text-[13px] hover:bg-sidebar-accent',
