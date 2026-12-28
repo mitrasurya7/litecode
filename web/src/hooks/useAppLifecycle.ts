@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 
 const INITIAL_RETRY_MS = 500;
 const MAX_RETRY_MS = 3000;
@@ -6,9 +6,13 @@ const MAX_RETRY_MS = 3000;
 /**
  * Maintains a lightweight WebSocket connection to /api/lifecycle so the Go
  * backend can detect when all GUI browser windows have been closed and exit
- * cleanly without leaving orphan processes behind.
+ * cleanly without leaving orphan processes behind. Also forwards desktop
+ * close-confirmation prompts so the UI can show a themed modal.
  */
-export function useAppLifecycle() {
+export function useAppLifecycle(onCloseConfirm?: (count: number) => void) {
+  const onCloseConfirmRef = useRef(onCloseConfirm);
+  onCloseConfirmRef.current = onCloseConfirm;
+
   useEffect(() => {
     let disposed = false;
     let unloading = false;
@@ -36,6 +40,19 @@ export function useAppLifecycle() {
 
         socket.onopen = () => {
           retryDelay = INITIAL_RETRY_MS;
+        };
+
+        socket.onmessage = (event) => {
+          if (typeof event.data !== 'string') return;
+          try {
+            const msg = JSON.parse(event.data) as { type?: string; count?: number };
+            if (msg.type === 'close_confirm') {
+              const count = typeof msg.count === 'number' && msg.count > 0 ? msg.count : 1;
+              onCloseConfirmRef.current?.(count);
+            }
+          } catch {
+            // ignore malformed lifecycle messages
+          }
         };
 
         socket.onerror = () => {

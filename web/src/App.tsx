@@ -43,7 +43,7 @@ import { DiffViewer } from './features/DiffViewer';
 import { FileViewer } from './features/FileViewer';
 import { InspectorPanel } from './features/InspectorPanel';
 import { NewThreadComposer } from './features/NewThreadComposer';
-import { SettingsDialog } from './features/SettingsDialog';
+import { SettingsDialog, type SettingsSection } from './features/SettingsDialog';
 import { SkillsModal } from './features/SkillsModal';
 import { SubagentModal } from './features/SubagentModal';
 import { TerminalPanel } from './features/TerminalPanel';
@@ -62,6 +62,7 @@ import {
   type ShellInfo,
   type Skill,
   type SkillTemplate,
+  type UpdateStatus,
   type Workspace,
 } from './types/api';
 
@@ -72,6 +73,29 @@ const SPLIT_STORAGE_KEY = 'litecode:split-pane-pct';
 const MIN_SPLIT_PCT = 25;
 const MAX_SPLIT_PCT = 80;
 const MIN_PANE_PX = 260;
+
+const DEFAULT_DRAWER_HEIGHT_PX = 224;
+const DRAWER_STORAGE_KEY = 'litecode:terminal-drawer-height';
+const MIN_DRAWER_HEIGHT_PX = 120;
+const MAX_DRAWER_HEIGHT_PX = 720;
+
+function loadDrawerHeight(): number {
+  try {
+    const raw = Number(localStorage.getItem(DRAWER_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= MIN_DRAWER_HEIGHT_PX && raw <= MAX_DRAWER_HEIGHT_PX) return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_DRAWER_HEIGHT_PX;
+}
+
+function saveDrawerHeight(px: number): void {
+  try {
+    localStorage.setItem(DRAWER_STORAGE_KEY, String(Math.round(px)));
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function loadSplitPct(): number {
   try {
@@ -188,6 +212,106 @@ function SplitResizeHandle({
   );
 }
 
+function DrawerResizeHandle({
+  value,
+  onChange,
+  onCommit,
+}: {
+  value: number;
+  onChange: (px: number) => void;
+  onCommit: (px: number) => void;
+}) {
+  const cleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => cleanupRef.current?.(), []);
+
+  const clampHeight = (px: number, containerHeight?: number) => {
+    const maxPx = containerHeight
+      ? Math.max(MIN_DRAWER_HEIGHT_PX, Math.min(MAX_DRAWER_HEIGHT_PX, Math.floor(containerHeight * 0.75)))
+      : MAX_DRAWER_HEIGHT_PX;
+    return Math.min(maxPx, Math.max(MIN_DRAWER_HEIGHT_PX, Math.round(px)));
+  };
+
+  const startDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const container = e.currentTarget.parentElement?.parentElement;
+    if (!container) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    let lastPx = value;
+    let active = true;
+
+    const onMove = (ev: globalThis.PointerEvent) => {
+      const rect = container.getBoundingClientRect();
+      if (rect.height <= 0) return;
+      lastPx = clampHeight(rect.bottom - ev.clientY, rect.height);
+      onChange(lastPx);
+    };
+
+    const cleanup = () => {
+      if (!active) return;
+      active = false;
+      el.removeEventListener('pointermove', onMove);
+      el.removeEventListener('pointerup', onUp);
+      el.removeEventListener('pointercancel', onUp);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+      cleanupRef.current = null;
+    };
+
+    const onUp = (ev: globalThis.PointerEvent) => {
+      try {
+        el.releasePointerCapture(ev.pointerId);
+      } catch {
+        // ignore if already released
+      }
+      cleanup();
+      onCommit(lastPx);
+    };
+
+    cleanupRef.current = cleanup;
+    el.addEventListener('pointermove', onMove);
+    el.addEventListener('pointerup', onUp);
+    el.addEventListener('pointercancel', onUp);
+  };
+
+  const step = (next: number) => {
+    const clamped = clampHeight(next);
+    onChange(clamped);
+    onCommit(clamped);
+  };
+
+  return (
+    <div
+      role="separator"
+      aria-orientation="horizontal"
+      aria-label="Resize terminal drawer"
+      aria-valuemin={MIN_DRAWER_HEIGHT_PX}
+      aria-valuemax={MAX_DRAWER_HEIGHT_PX}
+      aria-valuenow={Math.round(value)}
+      tabIndex={0}
+      title="Drag to resize (double-click to reset)"
+      onPointerDown={startDrag}
+      onDoubleClick={() => step(DEFAULT_DRAWER_HEIGHT_PX)}
+      onKeyDown={(e) => {
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          step(value + 24);
+        } else if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          step(value - 24);
+        }
+      }}
+      className="relative h-px shrink-0 cursor-row-resize bg-border transition-colors before:absolute before:inset-x-0 before:-top-1.5 before:-bottom-1.5 before:z-20 before:content-[''] hover:bg-primary/60 active:bg-primary focus-visible:bg-primary focus-visible:outline-none"
+    />
+  );
+}
+
 function isAcpSession(session: Session): boolean {
   return /\bacp\b|\bapp-server\b|\bstream-json\b|^openai-api:/.test(session.agent_command);
 }
@@ -203,7 +327,13 @@ function isSessionWorking(session: Session, workingSessionIds: Record<string, bo
 }
 
 export function App() {
-  useAppLifecycle();
+  const [closeConfirmCount, setCloseConfirmCount] = useState<number | null>(null);
+  const [quitting, setQuitting] = useState(false);
+  const quittingRef = useRef(false);
+  const handleCloseConfirm = useCallback((count: number) => {
+    setCloseConfirmCount(count);
+  }, []);
+  useAppLifecycle(handleCloseConfirm);
   const { prefs, update: updatePrefs, toggleId } = usePrefs();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
@@ -343,6 +473,7 @@ export function App() {
     }
   }, []);
   const [splitPct, setSplitPct] = useState<number>(loadSplitPct);
+  const [drawerHeight, setDrawerHeight] = useState<number>(loadDrawerHeight);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -367,7 +498,12 @@ export function App() {
   const [prTitle, setPrTitle] = useState('');
   const [generatingPRTitle, setGeneratingPRTitle] = useState(false);
   const [prError, setPrError] = useState<string | null>(null);
-  const [ghStatus, setGhStatus] = useState<{ installed: boolean; authenticated: boolean } | null>(null);
+  const [ghStatus, setGhStatus] = useState<{
+    installed: boolean;
+    authenticated: boolean;
+    provider?: 'github' | 'gitlab';
+    cli?: 'gh' | 'glab';
+  } | null>(null);
   const [jumpToTurn, setJumpToTurn] = useState<{ turn: number; nonce: number } | null>(null);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
@@ -380,12 +516,18 @@ export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [restartingUpdate, setRestartingUpdate] = useState(false);
+  const autoStagedVersionRef = useRef<string | null>(null);
   const [showSkillsModal, setShowSkillsModal] = useState(false);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [skillTemplates, setSkillTemplates] = useState<SkillTemplate[]>([]);
   const [skillsDir, setSkillsDir] = useState('');
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [bootReady, setBootReady] = useState(false);
+  const [splashDone, setSplashDone] = useState(false);
+  const handleSplashDone = useCallback(() => setSplashDone(true), []);
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
   const prevWorkingRef = useRef<Map<string, boolean>>(new Map());
@@ -471,10 +613,123 @@ export function App() {
     void loadACPStatus();
   }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
 
+  // Check for application updates silently in the background after startup.
+  useEffect(() => {
+    let cancelled = false;
+    const check = () => {
+      void api
+        .getUpdateStatus(false)
+        .then((res) => {
+          if (!cancelled) setUpdateStatus(res);
+        })
+        .catch(() => {});
+    };
+    const bootTimer = window.setTimeout(check, 1500);
+    const interval = window.setInterval(check, 6 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(bootTimer);
+      window.clearInterval(interval);
+    };
+  }, []);
+
+  // Automatically download & stage updates in the background when enabled and writable.
+  useEffect(() => {
+    if (
+      !prefs.autoUpdate ||
+      !updateStatus?.update_available ||
+      !updateStatus.can_self_update ||
+      updateStatus.requires_elevation ||
+      updateStatus.pending_restart_version
+    ) {
+      return;
+    }
+    const target = updateStatus.latest_version ?? '';
+    if (!target || autoStagedVersionRef.current === target) return;
+    autoStagedVersionRef.current = target;
+
+    let cancelled = false;
+    void api
+      .applyUpdate(false)
+      .then(async (res) => {
+        if (cancelled || !res.updated) return;
+        try {
+          const fresh = await api.getUpdateStatus(false);
+          if (!cancelled) setUpdateStatus(fresh);
+        } catch {
+          if (!cancelled) {
+            setUpdateStatus((prev) =>
+              prev ? { ...prev, pending_restart_version: res.version } : prev,
+            );
+          }
+        }
+        if (!cancelled) {
+          notifyDone(
+            'Update ready',
+            `LiteCode v${res.version} is installed — restart anytime to apply.`,
+            'success',
+          );
+        }
+      })
+      .catch(() => {
+        // Allow retry on next update check cycle.
+        if (autoStagedVersionRef.current === target) {
+          autoStagedVersionRef.current = null;
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [prefs.autoUpdate, updateStatus, notifyDone]);
+
+  const handleRestartStagedUpdate = useCallback(async () => {
+    if (restartingUpdate) return;
+    const workingCount = sessions.filter(
+      (s) =>
+        isSessionWorking(s, workingSessionIds) ||
+        (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
+    ).length;
+    if (workingCount > 0) {
+      setSettingsSection('about');
+      setShowSettings(true);
+      return;
+    }
+    setRestartingUpdate(true);
+    try {
+      const res = await api.applyUpdate(true);
+      if (!res.restarting) {
+        setRestartingUpdate(false);
+        return;
+      }
+      quittingRef.current = true;
+      const targetVersion = res.version;
+      const startedAt = Date.now();
+      let sawDisconnect = false;
+      while (Date.now() - startedAt < 30000) {
+        await new Promise((r) => window.setTimeout(r, 600));
+        try {
+          const health = await api.getHealth();
+          if (health.status === 'ok' && (health.version === targetVersion || sawDisconnect)) {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          sawDisconnect = true;
+        }
+      }
+      window.location.reload();
+    } catch (err) {
+      quittingRef.current = false;
+      setRestartingUpdate(false);
+      setError(err instanceof Error ? err.message : 'Failed to restart for update');
+    }
+  }, [restartingUpdate, sessions, workingSessionIds]);
   // Poll session states lightly only while any session is actively working or
   // waiting on an approval, so idle/finished threads don't keep polling.
   const hasWorkingSession = sessions.some(
-    (s) => isSessionWorking(s, workingSessionIds) || (s.pending_approval_count ?? 0) > 0,
+    (s) =>
+      isSessionWorking(s, workingSessionIds) ||
+      (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
   );
   useEffect(() => {
     if (!hasWorkingSession) return;
@@ -483,6 +738,32 @@ export function App() {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [hasWorkingSession, loadAllSessions]);
+
+  // Warn before closing or reloading the window while any session is working
+  // or awaiting approval (closing the app window triggers backend auto-exit).
+  useEffect(() => {
+    if (!hasWorkingSession) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (quittingRef.current) return;
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasWorkingSession]);
+
+  async function confirmQuitApp() {
+    quittingRef.current = true;
+    setQuitting(true);
+    try {
+      await api.quitApp();
+    } catch (err) {
+      quittingRef.current = false;
+      setQuitting(false);
+      setCloseConfirmCount(null);
+      setError(err instanceof Error ? err.message : 'Failed to close LiteCode');
+    }
+  }
 
   // Update browser tab title and notify on session completion/error/approval transitions.
   useEffect(() => {
@@ -894,7 +1175,7 @@ export function App() {
     setGhStatus(null);
     setPrDialogOpen(true);
     void api
-      .getGHStatus()
+      .getGHStatus(selectedSession.id)
       .then((res) => setGhStatus(res))
       .catch(() => {});
   }
@@ -956,7 +1237,13 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <>
+      <div
+        className={cn(
+          'flex h-screen w-screen overflow-hidden bg-background text-foreground',
+          !splashDone && 'invisible',
+        )}
+      >
       <div
         aria-hidden={!sidebarOpen}
         className={cn(
@@ -971,6 +1258,7 @@ export function App() {
           selectedSessionId={selectedSessionId}
           selectedWorkspaceId={activeWorkspaceId}
           acpStatus={acpStatus}
+          updateStatus={updateStatus}
           pinnedIds={prefs.pinnedIds}
           archivedIds={prefs.archivedIds}
           onTogglePin={(id) => toggleId('pinnedIds', id)}
@@ -1000,7 +1288,16 @@ export function App() {
             void loadSkills();
           }}
           activeSkillsCount={activeSkillsCount}
-          onOpenSettings={() => setShowSettings(true)}
+          onOpenSettings={() => {
+            setSettingsSection('general');
+            setShowSettings(true);
+          }}
+          onOpenUpdate={() => {
+            setSettingsSection('about');
+            setShowSettings(true);
+          }}
+          onRestartUpdate={() => void handleRestartStagedUpdate()}
+          restartingUpdate={restartingUpdate}
           onCollapse={() => setSidebarOpen(false)}
         />
       </div>
@@ -1114,7 +1411,7 @@ export function App() {
                       size="sm"
                       disabled={creatingPR}
                       onClick={() => void handleCreatePR()}
-                      title="Commit, push & open a GitHub PR"
+                      title="Commit, push & open a GitHub PR or GitLab MR"
                       className="hidden xl:inline-flex"
                     >
                       <GitPullRequestArrow className="size-3.5" />
@@ -1471,7 +1768,12 @@ export function App() {
         )}
 
         {selectedSession && isAcpSession(selectedSession) && drawerOpen && drawerShells.length > 0 && (
-          <div className="flex h-56 shrink-0 flex-col border-t border-border">
+          <div style={{ height: drawerHeight }} className="flex max-h-[75%] shrink-0 flex-col">
+            <DrawerResizeHandle
+              value={drawerHeight}
+              onChange={setDrawerHeight}
+              onCommit={saveDrawerHeight}
+            />
             <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2 text-[11px] text-muted-foreground">
               <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Session terminals">
                 {drawerShells.map((tab, idx) => {
@@ -1668,6 +1970,19 @@ export function App() {
           skills={skills}
           skillsDir={skillsDir}
           prefs={prefs}
+          initialSection={settingsSection}
+          updateStatus={updateStatus}
+          activeWorkingCount={
+            sessions.filter(
+              (s) =>
+                isSessionWorking(s, workingSessionIds) ||
+                (s.pending_approval_count ?? (s.pending_approval ? 1 : 0)) > 0,
+            ).length
+          }
+          onUpdateStatusChange={setUpdateStatus}
+          onBeforeRestart={() => {
+            quittingRef.current = true;
+          }}
           onUpdatePrefs={updatePrefs}
           onClose={() => setShowSettings(false)}
           onOpenAccount={() => {
@@ -1715,6 +2030,36 @@ export function App() {
           onSpawn={handleSpawnSubagent}
         />
       )}
+      {closeConfirmCount !== null && (
+        <Dialog
+          title="Close LiteCode?"
+          description={`${closeConfirmCount} ${closeConfirmCount > 1 ? 'sessions are' : 'session is'} still working or waiting for approval. Closing LiteCode will stop active processes.`}
+          onClose={() => {
+            if (!quitting) setCloseConfirmCount(null);
+          }}
+          compact
+          className="max-w-[380px]"
+        >
+          <div className="flex justify-end gap-2 px-5 pt-3 pb-4">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={quitting}
+              onClick={() => setCloseConfirmCount(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={quitting}
+              className="bg-red-600 text-white shadow-xs hover:bg-red-500"
+              onClick={() => void confirmQuitApp()}
+            >
+              {quitting ? 'Closing…' : 'Close LiteCode'}
+            </Button>
+          </div>
+        </Dialog>
+      )}
       {deleteTargetId && (() => {
         const target = sessions.find((s) => s.id === deleteTargetId);
         const targetIsResearch = isResearchWorkspace(target?.workspace_id);
@@ -1754,10 +2099,15 @@ export function App() {
           </Dialog>
         );
       })()}
-      {prDialogOpen && selectedSession && (
+      {prDialogOpen && selectedSession && (() => {
+        const isGitLab = ghStatus?.provider === 'gitlab';
+        const cliName = isGitLab ? 'glab' : 'gh';
+        const providerName = isGitLab ? 'GitLab' : 'GitHub';
+        const reqKind = isGitLab ? 'MR' : 'PR';
+        return (
         <Dialog
-          title="Create Pull Request"
-          description={`Commit changes, push ${selectedSession.branch_name}, and open a GitHub PR via gh CLI.`}
+          title={isGitLab ? 'Create Merge Request' : 'Create Pull Request'}
+          description={`Commit changes, push ${selectedSession.branch_name}, and open a ${providerName} ${reqKind} via ${cliName} CLI.`}
           onClose={() => !creatingPR && !generatingPRTitle && setPrDialogOpen(false)}
           className="max-w-md"
         >
@@ -1770,18 +2120,20 @@ export function App() {
           >
             {ghStatus && !ghStatus.installed && (
               <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <p className="font-medium">GitHub CLI (gh) belum terinstall di PATH.</p>
+                <p className="font-medium">{providerName} CLI ({cliName}) belum terinstall di PATH.</p>
                 <p className="text-amber-200/80">Install lalu login terlebih dahulu:</p>
                 <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
-                  sudo apt install -y gh &amp;&amp; gh auth login
+                  {isGitLab
+                    ? 'sudo apt install -y glab && glab auth login'
+                    : 'sudo apt install -y gh && gh auth login'}
                 </code>
               </div>
             )}
             {ghStatus && ghStatus.installed && !ghStatus.authenticated && (
               <div className="space-y-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <p className="font-medium">GitHub CLI (gh) belum login.</p>
+                <p className="font-medium">{providerName} CLI ({cliName}) belum login.</p>
                 <code className="block rounded bg-background/60 px-2 py-1 font-mono text-[10.5px] text-foreground">
-                  gh auth login
+                  {cliName} auth login
                 </code>
               </div>
             )}
@@ -1793,7 +2145,7 @@ export function App() {
                   value={prTitle}
                   disabled={generatingPRTitle || creatingPR}
                   onChange={(e) => setPrTitle(e.target.value)}
-                  placeholder="Pull request title"
+                  placeholder={isGitLab ? 'Merge request title' : 'Pull request title'}
                   className="min-w-0 flex-1"
                 />
                 <Button
@@ -1802,7 +2154,7 @@ export function App() {
                   size="sm"
                   disabled={generatingPRTitle || creatingPR}
                   onClick={() => void generatePRTitle()}
-                  title="Generate commit & PR title with AI"
+                  title={`Generate commit & ${reqKind} title with AI`}
                   className="shrink-0 gap-1.5 px-2.5"
                 >
                   {generatingPRTitle ? (
@@ -1832,12 +2184,13 @@ export function App() {
                   (ghStatus !== null && (!ghStatus.installed || !ghStatus.authenticated))
                 }
               >
-                {creatingPR ? 'Creating…' : 'Create PR'}
+                {creatingPR ? 'Creating…' : `Create ${reqKind}`}
               </Button>
             </div>
           </form>
         </Dialog>
-      )}
+        );
+      })()}
 
       {toast && (
         <div
@@ -1890,8 +2243,9 @@ export function App() {
         </div>
       )}
       <ContextMenu />
-      <SplashScreen ready={bootReady} />
-    </div>
+      </div>
+      <SplashScreen ready={bootReady} onDone={handleSplashDone} />
+    </>
   );
 }
 

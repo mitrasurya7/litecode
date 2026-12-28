@@ -15,7 +15,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -160,6 +159,8 @@ type ACPProcess struct {
 	claude                bool
 	openai                bool
 	openaiCfg             OpenAIProviderConfig
+	openaiMCPServers      []MCPServer
+	openaiMCP             *mcpToolSet
 	openaiModel           string
 	openaiMessages        []openAIMessage
 	openaiTurnCancel      context.CancelFunc
@@ -567,7 +568,7 @@ func (m *ACPManager) buildExecCmd(workDir string, fields []string) *exec.Cmd {
 	}
 	cmd := exec.Command(bin, fields[1:]...)
 	cmd.Dir = workDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	setProcessGroup(cmd)
 	if isOMPCommand(fields) {
 		// omp authenticates via existing local credentials in ~/.omp, so preserve HOME.
 		cmd.Env = EnrichPATH(os.Environ())
@@ -1016,7 +1017,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.1.4",
+			"version": "0.1.8",
 		},
 	}, 20*time.Second)
 	if err != nil {
@@ -2180,20 +2181,24 @@ func (p *ACPProcess) Close() error {
 		if cancel != nil {
 			cancel()
 		}
+		p.mu.Lock()
+		mcpSet := p.openaiMCP
+		p.mu.Unlock()
+		mcpSet.closeAll()
 		close(p.done)
 		return nil
 	}
 
 	_ = p.stdin.Close()
 	if pid > 0 {
-		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		terminateProcessGroup(pid, false)
 	}
 
 	select {
 	case <-p.done:
 	case <-time.After(2 * time.Second):
 		if pid > 0 {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			killProcessGroup(pid)
 		}
 		<-p.done
 	}

@@ -246,6 +246,8 @@ export function NewThreadComposer({
               value={prompt}
               onChange={setPrompt}
               onSubmit={() => void submit()}
+              workspaceId={!isResearch ? selectedWorkspace?.id : undefined}
+              workspaceSubpath={!isResearch ? (activeSubpath || undefined) : undefined}
               skills={skills}
               models={pickerModels}
               onOpenSkills={onOpenSkills}

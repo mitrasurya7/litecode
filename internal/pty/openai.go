@@ -28,8 +28,8 @@ const (
 )
 
 var (
-	attachedImageRe          = regexp.MustCompile(`\[Attached image "([^"]+)":\s*([^\]]+)\]`)
-	allowedOpenAIImageMIME   = map[string]bool{
+	attachedImageRe        = regexp.MustCompile(`\[Attached image "([^"]+)":\s*([^\]]+)\]`)
+	allowedOpenAIImageMIME = map[string]bool{
 		"image/png":  true,
 		"image/jpeg": true,
 		"image/gif":  true,
@@ -431,7 +431,7 @@ func checkContained(absRoot, target string) error {
 	return nil
 }
 
-func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (string, string) {
+func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (any, string) {
 	name := strings.TrimSpace(tc.Function.Name)
 	var args map[string]any
 	if strings.TrimSpace(tc.Function.Arguments) != "" {
@@ -448,6 +448,10 @@ func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (
 			return int(f)
 		}
 		return 0
+	}
+
+	if strings.HasPrefix(name, mcpToolPrefix) {
+		return p.openaiExecuteMCPTool(ctx, name, args)
 	}
 
 	switch name {
@@ -544,7 +548,7 @@ func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (
 			return "error: command is required", "failed"
 		}
 		if p.openaiNeedsApproval(name) {
-			allowed, err := p.openaiRequestPermission(ctx, "run_command", command)
+			allowed, err := p.openaiRequestPermission(ctx, "Run "+command, command)
 			if err != nil {
 				return "error: permission cancelled", "failed"
 			}
@@ -552,7 +556,8 @@ func (p *ACPProcess) openaiExecuteTool(ctx context.Context, tc openAIToolCall) (
 				return "error: user denied run_command", "failed"
 			}
 		}
-		cmd := exec.CommandContext(ctx, "/bin/sh", "-c", command)
+		shell, shellArgs := shellCommand(command)
+		cmd := exec.CommandContext(ctx, shell, shellArgs...)
 		cmd.Dir = p.workDir
 		var out bytes.Buffer
 		cmd.Stdout = &out
@@ -725,6 +730,43 @@ func (p *ACPProcess) openaiStreamChat(ctx context.Context, model string, message
 	return textBuf.String(), calls, usageEv, nil
 }
 
+func formatOpenAIToolTitle(tc openAIToolCall) string {
+	name := strings.TrimSpace(tc.Function.Name)
+	var in struct {
+		Command string `json:"command"`
+		Path    string `json:"path"`
+	}
+	_ = json.Unmarshal([]byte(tc.Function.Arguments), &in)
+
+	switch name {
+	case "run_command":
+		if cmd := strings.TrimSpace(in.Command); cmd != "" {
+			return "Run " + cmd
+		}
+		return "Run command"
+	case "read_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Read " + filepath.Base(p)
+		}
+		return "Read file"
+	case "write_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Write " + filepath.Base(p)
+		}
+		return "Write file"
+	case "edit_file":
+		if p := strings.TrimSpace(in.Path); p != "" {
+			return "Edit " + filepath.Base(p)
+		}
+		return "Edit file"
+	default:
+		if name != "" {
+			return name
+		}
+		return "tool"
+	}
+}
+
 func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	p.mu.Lock()
@@ -762,7 +804,8 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 		copy(msgsCopy, p.openaiMessages)
 		p.mu.Unlock()
 
-		text, calls, usageEv, err := p.openaiStreamChat(ctx, model, msgsCopy, openAIAgentTools, true)
+		tools := append(append([]openAIToolDef{}, openAIAgentTools...), p.openaiMCPTools(ctx)...)
+		text, calls, usageEv, err := p.openaiStreamChat(ctx, model, msgsCopy, tools, true)
 		if usageEv != nil {
 			p.emit(*usageEv)
 		}
@@ -783,10 +826,7 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 		}
 
 		for _, tc := range calls {
-			title := tc.Function.Name
-			if title == "" {
-				title = "tool"
-			}
+			title := formatOpenAIToolTitle(tc)
 			p.emit(ACPEvent{
 				Type:   "tool_call",
 				ID:     tc.ID,
@@ -795,12 +835,27 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 				Text:   tc.Function.Arguments,
 			})
 			result, status := p.openaiExecuteTool(ctx, tc)
+			displayResult := ""
+			if s, ok := result.(string); ok {
+				displayResult = s
+			} else if parts, ok := result.([]openAIContentPart); ok {
+				var summary strings.Builder
+				for _, part := range parts {
+					if part.Type == "text" {
+						summary.WriteString(part.Text)
+						summary.WriteByte('\n')
+					} else if part.Type == "image_url" {
+						summary.WriteString("[image returned]\n")
+					}
+				}
+				displayResult = strings.TrimSpace(summary.String())
+			}
 			p.emit(ACPEvent{
 				Type:   "tool_call_update",
 				ID:     tc.ID,
 				Title:  title,
 				Status: status,
-				Text:   result,
+				Text:   displayResult,
 			})
 			p.mu.Lock()
 			p.openaiMessages = append(p.openaiMessages, openAIMessage{
@@ -840,6 +895,10 @@ func (m *ACPManager) startOpenAISession(sessionID, workDir, command string, opts
 		return nil, fmt.Errorf("acp session %s already running", sessionID)
 	}
 	acpHome := m.acpHome
+	var mcpServers []MCPServer
+	if m.mcpServersProvider != nil {
+		mcpServers = m.mcpServersProvider()
+	}
 
 	var attachmentsDir string
 	if acpHome != "" {
@@ -855,21 +914,22 @@ func (m *ACPManager) startOpenAISession(sessionID, workDir, command string, opts
 		workDir:              workDir,
 		openai:               true,
 		openaiCfg:            cfg,
+		openaiMCPServers:     mcpServers,
 		openaiModel:          model,
 		openaiPendingPerms:   make(map[string]chan bool),
 		openaiHTTPClient:     &http.Client{},
 		openaiAttachmentsDir: attachmentsDir,
-		sessionID:          sessionID,
-		permissionMode:     NormalizePermissionMode(opts.PermissionMode),
-		pending:            make(map[int64]chan rpcResponse),
-		pendingApprovals:   make(map[string]string),
-		subscribers:        make(map[chan ACPEvent]struct{}),
-		done:               make(chan struct{}),
-		onPersist:          m.onPersist,
-		idleTimeout:        m.idleTimeout,
-		lastActive:         time.Now(),
-		onIdleClose:        func() { go func() { _ = m.Stop(sessionID) }() },
-		onBecomeIdle:       func() { m.evictExcessIdle(sessionID, true) },
+		sessionID:            sessionID,
+		permissionMode:       NormalizePermissionMode(opts.PermissionMode),
+		pending:              make(map[int64]chan rpcResponse),
+		pendingApprovals:     make(map[string]string),
+		subscribers:          make(map[chan ACPEvent]struct{}),
+		done:                 make(chan struct{}),
+		onPersist:            m.onPersist,
+		idleTimeout:          m.idleTimeout,
+		lastActive:           time.Now(),
+		onIdleClose:          func() { go func() { _ = m.Stop(sessionID) }() },
+		onBecomeIdle:         func() { m.evictExcessIdle(sessionID, true) },
 	}
 	if len(opts.InitialSkillFingerprints) > 0 {
 		proc.MarkSkillsInjected(opts.InitialSkillFingerprints)
