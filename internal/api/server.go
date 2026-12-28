@@ -46,6 +46,7 @@ type Server struct {
 	listenPort     int
 	lanAccessible  bool
 	tailscaleErr   string
+	mcpToken       string
 
 	quitMu sync.RWMutex
 	quitFn func()
@@ -67,9 +68,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		_ = store.AppendSessionEvent(ctx, sessionID, string(raw))
 	})
 	liveBrowser := newLiveBrowserManager()
-	acpMgr.SetMCPServersProvider(func() []pty.MCPServer {
-		return rewriteBrowserMCPForLive(loadEnabledACPMCPServers(store), liveBrowser.CDPURL())
-	})
+	mcpToken := generateMCPToken()
 	acpMgr.SetCustomProviderResolver(func(id string) (pty.OpenAIProviderConfig, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -93,6 +92,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		liveBrowser: liveBrowser,
 		lifecycle:   newLifecycleTracker(),
 		updater:     newUpdater(),
+		mcpToken:    mcpToken,
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -101,6 +101,13 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 	}
 
 	s.loadPersistedRemoteToken()
+	acpMgr.SetMCPServersProvider(func(sessionID string) []pty.MCPServer {
+		servers := rewriteBrowserMCPForLive(loadEnabledACPMCPServers(store), liveBrowser.CDPURL())
+		if srv, ok := s.litecodeMCPServerConfig(sessionID); ok {
+			servers = append(servers, srv)
+		}
+		return servers
+	})
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -155,6 +162,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/mcp-servers/browser-deps/install", s.handleInstallPlaywrightChromium)
 		r.Patch("/mcp-servers/{id}/toggle", s.handleToggleMCPServer)
 		r.Delete("/mcp-servers/{id}", s.handleDeleteMCPServer)
+		r.Post("/mcp/litecode", s.handleLiteCodeMCP)
 
 		r.Get("/browser/live/status", s.handleLiveBrowserStatus)
 		r.Post("/browser/live/start", s.handleLiveBrowserStart)
@@ -186,6 +194,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/sessions/{id}", s.handleGetSession)
 		r.Get("/sessions/{id}/subagents", s.handleListSubagents)
 		r.Post("/sessions/{id}/subagents", s.handleCreateSubagent)
+		r.Post("/sessions/{id}/prompt", s.handleSendSessionPrompt)
 		r.Post("/sessions/{id}/report-to-parent", s.handleReportToParent)
 		r.Post("/sessions/{id}/btw", s.handleSessionBtw)
 		r.Get("/sessions/{id}/events", s.handleSessionEvents)
@@ -922,7 +931,7 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 	return wsPath
 }
 
-const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. Instead, explain your plan and emit a fenced ```litecode-spawn block so LiteCode can spawn visible isolated child threads for approval:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_spawn_subagent`, `litecode_list_subagents`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
 
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
@@ -2059,26 +2068,30 @@ func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	sess, err := s.store.GetSession(r.Context(), id)
+	if status, err := s.deleteSession(r.Context(), id); err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) deleteSession(ctx context.Context, id string) (int, error) {
+	sess, err := s.store.GetSession(ctx, id)
 	if errors.Is(err, db.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "session not found")
-		return
+		return http.StatusNotFound, errors.New("session not found")
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return http.StatusInternalServerError, err
 	}
 
-	ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
+	ws, err := s.store.GetWorkspace(ctx, sess.WorkspaceID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return http.StatusInternalServerError, err
 	}
 
-	descendants, err := s.store.ListDescendantSessions(r.Context(), sess.ID)
+	descendants, err := s.store.ListDescendantSessions(ctx, sess.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return http.StatusInternalServerError, err
 	}
 	deletingIDs := map[string]bool{sess.ID: true}
 	for _, d := range descendants {
@@ -2090,10 +2103,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		s.stopSessionShells(d.ID)
 		_ = s.acpMgr.Stop(d.ID)
 		dOrigin := sessionOriginRepo(ws.RepoPath, d)
-		if s.ownsWorktree(r.Context(), dOrigin, d, deletingIDs) {
-			if err := git.WorktreeRemove(r.Context(), dOrigin, d.WorktreePath, d.BranchName); err != nil {
-				writeError(w, http.StatusInternalServerError, "cleanup sub-agent worktree: "+err.Error())
-				return
+		if s.ownsWorktree(ctx, dOrigin, d, deletingIDs) {
+			if err := git.WorktreeRemove(ctx, dOrigin, d.WorktreePath, d.BranchName); err != nil {
+				return http.StatusInternalServerError, fmt.Errorf("cleanup sub-agent worktree: %w", err)
 			}
 		}
 	}
@@ -2102,18 +2114,15 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	s.stopSessionShells(sess.ID)
 	_ = s.acpMgr.Stop(sess.ID)
 	originRepo := sessionOriginRepo(ws.RepoPath, sess)
-	if s.ownsWorktree(r.Context(), originRepo, sess, deletingIDs) {
-		if err := git.WorktreeRemove(r.Context(), originRepo, sess.WorktreePath, sess.BranchName); err != nil {
-			writeError(w, http.StatusInternalServerError, "cleanup worktree: "+err.Error())
-			return
+	if s.ownsWorktree(ctx, originRepo, sess, deletingIDs) {
+		if err := git.WorktreeRemove(ctx, originRepo, sess.WorktreePath, sess.BranchName); err != nil {
+			return http.StatusInternalServerError, fmt.Errorf("cleanup worktree: %w", err)
 		}
 	}
-	if err := s.store.DeleteSession(r.Context(), sess.ID); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+	if err := s.store.DeleteSession(ctx, sess.ID); err != nil {
+		return http.StatusInternalServerError, err
 	}
-
-	w.WriteHeader(http.StatusNoContent)
+	return http.StatusNoContent, nil
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {

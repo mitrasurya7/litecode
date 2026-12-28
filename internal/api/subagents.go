@@ -34,6 +34,42 @@ type reportToParentRequest struct {
 	Message string `json:"message,omitempty"`
 }
 
+type sendSessionPromptRequest struct {
+	Prompt string `json:"prompt"`
+}
+
+func (s *Server) handleSendSessionPrompt(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	var req sendSessionPromptRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		writeError(w, http.StatusBadRequest, "prompt is required")
+		return
+	}
+	target, err := s.store.GetSession(r.Context(), sessionID)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	status, err := s.deliverSessionPrompt(r.Context(), target, prompt)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status":     "sent",
+		"session_id": target.ID,
+	})
+}
+
 func (s *Server) handleListSubagents(w http.ResponseWriter, r *http.Request) {
 	parentID := chi.URLParam(r, "id")
 	if _, err := s.store.GetSession(r.Context(), parentID); errors.Is(err, db.ErrNotFound) {
@@ -55,30 +91,34 @@ func (s *Server) handleListSubagents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	parentID := chi.URLParam(r, "id")
-	parent, err := s.store.GetSession(r.Context(), parentID)
-	if errors.Is(err, db.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "parent session not found")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	ws, err := s.store.GetWorkspace(r.Context(), parent.WorkspaceID)
-	if errors.Is(err, db.ErrNotFound) {
-		writeError(w, http.StatusNotFound, "workspace not found")
-		return
-	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
 	var req createSubagentRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	sess, status, err := s.createSubagent(r.Context(), parentID, req)
+	if err != nil {
+		writeError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) createSubagent(ctx context.Context, parentID string, req createSubagentRequest) (db.Session, int, error) {
+	parent, err := s.store.GetSession(ctx, parentID)
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Session{}, http.StatusNotFound, errors.New("parent session not found")
+	}
+	if err != nil {
+		return db.Session{}, http.StatusInternalServerError, err
+	}
+
+	ws, err := s.store.GetWorkspace(ctx, parent.WorkspaceID)
+	if errors.Is(err, db.ErrNotFound) {
+		return db.Session{}, http.StatusNotFound, errors.New("workspace not found")
+	}
+	if err != nil {
+		return db.Session{}, http.StatusInternalServerError, err
 	}
 
 	agentCmd := strings.TrimSpace(req.AgentCommand)
@@ -112,21 +152,19 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	}
 	originRepo, repoSubpath, err := resolveRepoSubpath(ws.RepoPath, targetSubpath)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
-		return
+		return db.Session{}, http.StatusBadRequest, err
 	}
 
 	// Sub-agents default to isolated worktrees on Git repos so parallel child tasks never collide,
 	// and share the target directory automatically on non-Git folders and research threads.
 	isResearch := ws.ID == db.ResearchWorkspaceID
-	isGit := !isResearch && git.ValidateRepo(r.Context(), originRepo) == nil
+	isGit := !isResearch && git.ValidateRepo(ctx, originRepo) == nil
 	useWorktree := isGit
 	if req.UseWorktree != nil {
 		useWorktree = *req.UseWorktree
 	}
 	if useWorktree && !isGit {
-		writeError(w, http.StatusBadRequest, "not a git repository: initialize Git in this folder to use isolated worktrees")
-		return
+		return db.Session{}, http.StatusBadRequest, errors.New("not a git repository: initialize Git in this folder to use isolated worktrees")
 	}
 
 	id := newID()
@@ -139,7 +177,7 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 			worktreePath = parent.WorktreePath
 			branchName = parent.BranchName
 		}
-		if cur, err := git.CurrentBranch(r.Context(), worktreePath); err == nil && cur != "" {
+		if cur, err := git.CurrentBranch(ctx, worktreePath); err == nil && cur != "" {
 			branchName = cur
 		} else if branchName == "" {
 			branchName = "local"
@@ -155,19 +193,18 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 			parent.BranchName != "local" {
 			baseRef = parent.BranchName
 		}
-		if err := git.WorktreeAddFrom(r.Context(), originRepo, worktreePath, branchName, baseRef); err != nil {
-			writeError(w, http.StatusInternalServerError, "create sub-agent worktree: "+err.Error())
-			return
+		if err := git.WorktreeAddFrom(ctx, originRepo, worktreePath, branchName, baseRef); err != nil {
+			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("create sub-agent worktree: %w", err)
 		}
 	}
 
 	cleanupWorktree := func() {
 		if useWorktree {
-			_ = git.WorktreeRemove(r.Context(), originRepo, worktreePath, branchName)
+			_ = git.WorktreeRemove(ctx, originRepo, worktreePath, branchName)
 		}
 	}
 
-	sess, err := s.store.CreateSession(r.Context(), db.Session{
+	sess, err := s.store.CreateSession(ctx, db.Session{
 		ID:              id,
 		WorkspaceID:     ws.ID,
 		ParentSessionID: parent.ID,
@@ -182,19 +219,18 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		cleanupWorktree()
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
+		return db.Session{}, http.StatusInternalServerError, err
 	}
 
-	ctxPrefix := s.buildSubagentContextPrefix(r.Context(), parent, role, req.InheritContext)
+	ctxPrefix := s.buildSubagentContextPrefix(ctx, parent, role, req.InheritContext)
 	if !isResearch {
-		wsPrefix := buildWorkspaceContextPrefix(r.Context(), ws, repoSubpath, worktreePath)
+		wsPrefix := buildWorkspaceContextPrefix(ctx, ws, repoSubpath, worktreePath)
 		ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
 	}
 	var skillFPs map[string]string
 	if prompt != "" {
 		var skillPrefix string
-		skillPrefix, skillFPs = s.buildSkillContextPrefix(r.Context(), worktreePath, prompt, nil, true)
+		skillPrefix, skillFPs = s.buildSkillContextPrefix(ctx, worktreePath, prompt, nil, true)
 		ctxPrefix = combineContextPrefixes(skillPrefix, ctxPrefix)
 	}
 	onExit := s.sessionOnExit(id)
@@ -209,10 +245,9 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 			InitialSkillFingerprints: skillFPs,
 		}
 		if _, err := s.acpMgr.StartWithOptions(id, worktreePath, agentCmd, opts, onExit); err != nil {
-			_ = s.store.DeleteSession(r.Context(), id)
+			_ = s.store.DeleteSession(ctx, id)
 			cleanupWorktree()
-			writeError(w, http.StatusInternalServerError, "start acp sub-agent: "+err.Error())
-			return
+			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("start acp sub-agent: %w", err)
 		}
 	} else {
 		effectivePrompt := prompt
@@ -224,25 +259,23 @@ func (s *Server) handleCreateSubagent(w http.ResponseWriter, r *http.Request) {
 		if p, ok := findProviderByCommand(agentCmd); ok {
 			scopeDir := s.accountScopeDir(p)
 			if err := os.MkdirAll(scopeDir, 0o700); err != nil {
-				_ = s.store.DeleteSession(r.Context(), id)
+				_ = s.store.DeleteSession(ctx, id)
 				cleanupWorktree()
-				writeError(w, http.StatusInternalServerError, "create account scope: "+err.Error())
-				return
+				return db.Session{}, http.StatusInternalServerError, fmt.Errorf("create account scope: %w", err)
 			}
 			_, startErr = s.ptyMgr.StartWithEnv(id, worktreePath, launchCmd, pty.ACPEnv(scopeDir), onExit)
 		} else {
 			_, startErr = s.ptyMgr.Start(id, worktreePath, launchCmd, onExit)
 		}
 		if startErr != nil {
-			_ = s.store.DeleteSession(r.Context(), id)
+			_ = s.store.DeleteSession(ctx, id)
 			cleanupWorktree()
-			writeError(w, http.StatusInternalServerError, "start sub-agent: "+startErr.Error())
-			return
+			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("start sub-agent: %w", startErr)
 		}
 	}
 
-	s.resolveSessionBranch(r.Context(), &sess)
-	writeJSON(w, http.StatusCreated, sess)
+	s.resolveSessionBranch(ctx, &sess)
+	return sess, http.StatusCreated, nil
 }
 
 func (s *Server) buildSubagentContextPrefix(ctx context.Context, parent db.Session, role string, inheritContext bool) string {
@@ -415,40 +448,8 @@ func (s *Server) handleReportToParent(w http.ResponseWriter, r *http.Request) {
 	reportText := report.String()
 
 	// Deliver to parent ACP or PTY process (or resume idle ACP parent).
-	if parentProc, err := s.acpMgr.Get(parent.ID); err == nil {
-		if err := parentProc.Prompt(reportText); err != nil {
-			writeError(w, http.StatusConflict, "deliver to parent: "+err.Error())
-			return
-		}
-	} else if pty.IsACPCommand(parent.AgentCommand) {
-		if _, err := os.Stat(parent.WorktreePath); err != nil {
-			writeError(w, http.StatusGone, "parent worktree no longer exists")
-			return
-		}
-		var ctxPrefix string
-		if rawEvents, err := s.store.ListSessionEvents(r.Context(), parent.ID); err == nil && len(rawEvents) > 0 {
-			ctxPrefix = buildResumeContext(rawEvents, 4000)
-		}
-		if err := s.store.UpdateSessionStatus(r.Context(), parent.ID, "running"); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		opts := pty.ACPStartOptions{
-			InitialPrompt: reportText,
-			ContextPrefix: ctxPrefix,
-		}
-		if _, err := s.acpMgr.StartWithOptions(parent.ID, parent.WorktreePath, parent.AgentCommand, opts, s.sessionOnExit(parent.ID)); err != nil {
-			_ = s.store.UpdateSessionStatus(r.Context(), parent.ID, "error")
-			writeError(w, http.StatusInternalServerError, "resume parent session: "+err.Error())
-			return
-		}
-	} else if parentPTY, err := s.ptyMgr.Get(parent.ID); err == nil {
-		if _, err := parentPTY.Write([]byte(reportText + "\n")); err != nil {
-			writeError(w, http.StatusConflict, "write to parent terminal: "+err.Error())
-			return
-		}
-	} else {
-		writeError(w, http.StatusConflict, "parent session is not running")
+	if status, err := s.deliverSessionPrompt(r.Context(), parent, reportText); err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
 
@@ -457,6 +458,44 @@ func (s *Server) handleReportToParent(w http.ResponseWriter, r *http.Request) {
 		"parent_session_id": parent.ID,
 		"summary":           reportText,
 	})
+}
+
+func (s *Server) deliverSessionPrompt(ctx context.Context, target db.Session, text string) (int, error) {
+	if proc, err := s.acpMgr.Get(target.ID); err == nil {
+		if err := proc.Prompt(text); err != nil {
+			return http.StatusConflict, fmt.Errorf("deliver prompt: %w", err)
+		}
+		return http.StatusOK, nil
+	}
+	if pty.IsACPCommand(target.AgentCommand) {
+		if _, err := os.Stat(target.WorktreePath); err != nil {
+			return http.StatusGone, errors.New("session worktree no longer exists")
+		}
+		var ctxPrefix string
+		if rawEvents, err := s.store.ListSessionEvents(ctx, target.ID); err == nil && len(rawEvents) > 0 {
+			ctxPrefix = buildResumeContext(rawEvents, 4000)
+		}
+		if err := s.store.UpdateSessionStatus(ctx, target.ID, "running"); err != nil {
+			return http.StatusInternalServerError, err
+		}
+		opts := pty.ACPStartOptions{
+			InitialPrompt: text,
+			InitialModel:  target.ModelID,
+			ContextPrefix: ctxPrefix,
+		}
+		if _, err := s.acpMgr.StartWithOptions(target.ID, target.WorktreePath, target.AgentCommand, opts, s.sessionOnExit(target.ID)); err != nil {
+			_ = s.store.UpdateSessionStatus(ctx, target.ID, "error")
+			return http.StatusInternalServerError, fmt.Errorf("resume session: %w", err)
+		}
+		return http.StatusOK, nil
+	}
+	if procPTY, err := s.ptyMgr.Get(target.ID); err == nil {
+		if _, err := procPTY.Write([]byte(text + "\n")); err != nil {
+			return http.StatusConflict, fmt.Errorf("write to terminal: %w", err)
+		}
+		return http.StatusOK, nil
+	}
+	return http.StatusConflict, errors.New("session is not running")
 }
 
 // ownsWorktree returns true when sess has its own isolated worktree that is not

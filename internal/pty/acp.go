@@ -227,7 +227,7 @@ type ACPManager struct {
 	idleTimeout       time.Duration
 	maxIdle           int
 	onPersist              func(sessionID string, ev ACPEvent)
-	mcpServersProvider     func() []MCPServer
+	mcpServersProvider     func(sessionID string) []MCPServer
 	customProviderResolver func(id string) (OpenAIProviderConfig, error)
 	cachedModels           []ACPOption
 	cachedModes          []ACPOption
@@ -257,14 +257,32 @@ func defaultBrowserBin(origHome string) string {
 		filepath.Join(origHome, ".local", "share", "applications", "mimeapps.list"),
 	}
 	desktopMap := map[string]string{
-		"google-chrome.desktop":          "google-chrome",
-		"google-chrome-stable.desktop":   "google-chrome-stable",
-		"chromium.desktop":               "chromium",
-		"chromium-browser.desktop":       "chromium-browser",
-		"brave-browser.desktop":          "brave-browser",
-		"microsoft-edge.desktop":         "microsoft-edge",
-		"vivaldi-stable.desktop":         "vivaldi",
-		"firefox.desktop":                "firefox",
+		"com.google.Chrome.desktop":    "google-chrome",
+		"google-chrome.desktop":        "google-chrome",
+		"google-chrome-stable.desktop": "google-chrome-stable",
+		"chromium.desktop":             "chromium",
+		"chromium-browser.desktop":     "chromium-browser",
+		"brave-browser.desktop":        "brave-browser",
+		"microsoft-edge.desktop":       "microsoft-edge",
+		"vivaldi-stable.desktop":       "vivaldi",
+		"firefox.desktop":              "firefox",
+	}
+	resolve := func(desktop string) string {
+		desktop = strings.TrimSpace(strings.Split(desktop, ";")[0])
+		if bin, ok := desktopMap[desktop]; ok {
+			return bin
+		}
+		// xdg-settings commonly returns IDs such as com.google.Chrome.desktop,
+		// which are not executable names.
+		return ""
+	}
+	find := func(desktop string) string {
+		if bin := resolve(desktop); bin != "" {
+			if p, err := exec.LookPath(bin); err == nil {
+				return p
+			}
+		}
+		return ""
 	}
 	for _, path := range candidates {
 		data, err := os.ReadFile(path)
@@ -281,12 +299,14 @@ func defaultBrowserBin(origHome string) string {
 			if !ok {
 				continue
 			}
-			first := strings.TrimSpace(strings.Split(val, ";")[0])
-			if bin, mapped := desktopMap[first]; mapped {
-				if p, err := exec.LookPath(bin); err == nil {
-					return p
-				}
+			if browser := find(val); browser != "" {
+				return browser
 			}
+		}
+	}
+	if out, err := exec.Command("xdg-settings", "get", "default-web-browser").Output(); err == nil {
+		if browser := find(string(out)); browser != "" {
+			return browser
 		}
 	}
 	return ""
@@ -380,7 +400,7 @@ func (m *ACPManager) SetPersistHandler(fn func(sessionID string, ev ACPEvent)) {
 	m.mu.Unlock()
 }
 
-func (m *ACPManager) SetMCPServersProvider(fn func() []MCPServer) {
+func (m *ACPManager) SetMCPServersProvider(fn func(sessionID string) []MCPServer) {
 	m.mu.Lock()
 	m.mcpServersProvider = fn
 	m.mu.Unlock()
@@ -607,7 +627,7 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 	m.mu.RUnlock()
 	var mcpServers []MCPServer
 	if mcpProvider != nil && !IsCodexAppServerCommand(command) && !IsClaudeStreamCommand(command) {
-		mcpServers = mcpProvider()
+		mcpServers = mcpProvider(sessionID)
 	}
 
 	m.mu.Lock()
@@ -1017,7 +1037,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.1.8",
+			"version": "0.1.9",
 		},
 	}, 20*time.Second)
 	if err != nil {
