@@ -25,7 +25,7 @@ import (
 
 // Version is the semantic version of this LiteCode build. Release builds
 // override it via -ldflags "-X litecode/internal/api.Version=x.y.z".
-var Version = "0.1.8"
+var Version = "0.1.9"
 
 const (
 	defaultReleaseAPIURL = "https://api.github.com/repos/mitrasurya7/litecode/releases/latest"
