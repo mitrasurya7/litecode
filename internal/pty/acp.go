@@ -160,6 +160,8 @@ type ACPProcess struct {
 	claude                bool
 	openai                bool
 	openaiCfg             OpenAIProviderConfig
+	openaiMCPServers      []MCPServer
+	openaiMCP             *mcpToolSet
 	openaiModel           string
 	openaiMessages        []openAIMessage
 	openaiTurnCancel      context.CancelFunc
@@ -2180,6 +2182,10 @@ func (p *ACPProcess) Close() error {
 		if cancel != nil {
 			cancel()
 		}
+		p.mu.Lock()
+		mcpSet := p.openaiMCP
+		p.mu.Unlock()
+		mcpSet.closeAll()
 		close(p.done)
 		return nil
 	}
