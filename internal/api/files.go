@@ -3,6 +3,8 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"io/fs"
@@ -187,7 +189,7 @@ func (s *Server) handleSessionSearchFiles(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	s.respondSearchFiles(w, r, root)
+	s.searchFilesInDir(w, r, root)
 }
 
 func (s *Server) handleWorkspaceSearchFiles(w http.ResponseWriter, r *http.Request) {
@@ -205,13 +207,18 @@ func (s *Server) handleWorkspaceSearchFiles(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.respondSearchFiles(w, r, ws.RepoPath)
+	targetDir, _, err := resolveRepoSubpath(ws.RepoPath, r.URL.Query().Get("subpath"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.searchFilesInDir(w, r, targetDir)
 }
 
-func (s *Server) respondSearchFiles(w http.ResponseWriter, r *http.Request, root string) {
+func (s *Server) searchFilesInDir(w http.ResponseWriter, r *http.Request, root string) {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "worktree not found")
+		writeError(w, http.StatusNotFound, "directory not found")
 		return
 	}
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
@@ -224,30 +231,13 @@ func (s *Server) respondSearchFiles(w http.ResponseWriter, r *http.Request, root
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if path != resolvedRoot && (skippedSearchDirs[name] || skippedNames[name]) {
-				return filepath.SkipDir
-			}
 			if path == resolvedRoot {
 				return nil
 			}
-			rel, err := filepath.Rel(resolvedRoot, path)
-			if err != nil {
-				return nil
+			if skippedSearchDirs[name] || skippedNames[name] {
+				return filepath.SkipDir
 			}
-			slash := filepath.ToSlash(rel) + "/"
-			if q == "" || strings.Contains(strings.ToLower(slash), q) {
-				entries = append(entries, fileEntry{
-					Name:  name,
-					Path:  slash,
-					IsDir: true,
-				})
-				if len(entries) >= 200 {
-					return fs.SkipAll
-				}
-			}
-			return nil
-		}
-		if skippedNames[name] {
+		} else if skippedNames[name] {
 			return nil
 		}
 		rel, err := filepath.Rel(resolvedRoot, path)
@@ -255,17 +245,22 @@ func (s *Server) respondSearchFiles(w http.ResponseWriter, r *http.Request, root
 			return nil
 		}
 		slash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			slash += "/"
+		}
 		if q != "" && !strings.Contains(strings.ToLower(slash), q) {
 			return nil
 		}
 		var size int64
-		if info, err := d.Info(); err == nil {
-			size = info.Size()
+		if !d.IsDir() {
+			if info, err := d.Info(); err == nil {
+				size = info.Size()
+			}
 		}
 		entries = append(entries, fileEntry{
 			Name:  name,
 			Path:  slash,
-			IsDir: false,
+			IsDir: d.IsDir(),
 			Size:  size,
 		})
 		if len(entries) >= 200 {
@@ -566,6 +561,7 @@ func (s *Server) saveAttachment(data []byte, origName string) (map[string]any, i
 	if name == "." || name == "" {
 		name = filename
 	}
+	sum := sha256.Sum256(data)
 	return map[string]any{
 		"id":        id,
 		"name":      name,
@@ -574,6 +570,7 @@ func (s *Server) saveAttachment(data []byte, origName string) (map[string]any, i
 		"size":      len(data),
 		"mime_type": mimeType,
 		"url":       "/api/attachments/" + filename,
+		"sha256":    hex.EncodeToString(sum[:]),
 	}, http.StatusCreated, ""
 }
 

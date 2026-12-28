@@ -1,0 +1,90 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.7] - 2026-12-28
+
+### Added
+
+- One-click **Update & Restart** button for system `.deb` / `/usr/local/bin` installations on Linux via graphical Polkit (`pkexec`) authentication.
+- **Automatic updates** preference (enabled by default) that silently downloads, verifies SHA-256, and stages updates in the background for user-writable installs with a one-click **Restart** button in the sidebar and Settings.
+- Main-branch automated release pipeline (`.github/workflows/release.yml`) that tags and publishes GitHub Releases with curated `CHANGELOG.md` notes whenever a new `VERSION` lands on `main`.
+
+### Fixed
+
+- Failed chat turns now show a **Retry** button that resends the last message.
+- External links (`target="_blank"` and `window.open`, including **Changelog** and release notes links) now open in the system default browser inside the Linux WebKit2GTK desktop app.
+- Release notes in **Settings → About** now render formatted Markdown and clickable bare URLs instead of raw text.
+- Smooth single-instance D-Bus lock handoff when restarting the Linux desktop app after an update.
+
+## [0.1.6] - 2026-12-28
+
+### Added
+
+- Self-updater backend (`GET /api/update/status`, `POST /api/update/apply`, `-update` and `-version` CLI flags) with SHA-256 `checksums.txt` verification, atomic cross-platform binary replacement, and graceful process restart.
+- Web UI background update detection with a sidebar **Update** notification badge and a **Settings → About** one-click **Update & Restart** flow.
+- GitHub Actions `Release` workflow (`.github/workflows/release.yml`) that builds Linux, macOS, Windows, and `.deb` artifacts with `checksums.txt`.
+- GitLab Merge Request creation and status integration via the `glab` CLI.
+
+## [0.1.5] - 2026-12-28
+
+### Added
+
+- Desktop close-confirmation modal (`OnBeforeClose` via `/api/lifecycle` and `POST /api/app/quit`) and browser `beforeunload` guard when sessions are actively working or awaiting approval.
+- Inline image reference chips (`imageN`), compact attachment thumbnails, and SHA-256 duplicate pasted-image detection in the composer and sent messages.
+- `@folder` mention search in active threads and `@file` / `@folder` search in the New Thread composer.
+- Drag-and-drop project reordering in the sidebar and a resizable bottom terminal drawer.
+- Markdown blockquote (`> ...`) parsing and rendering in chat messages.
+- Windows runtime and cross-build support: process group creation/termination (`taskkill`), `COMSPEC` shell execution, `.exe`/`.cmd`/`.bat` CLI and Whisper binary discovery, case-insensitive `PATH` enrichment, and native PowerShell folder picker dialog.
+- `CONTRIBUTING.md`, `CHANGELOG.md`, and GitHub issue/PR templates (`.github/`).
+- Application icon and UI preview screenshot in `README.md`.
+
+### Fixed
+
+- Failed chat turns now show a **Retry** button that resends the last message.
+
+- Provider authentication detection now verifies real local credentials and cleanly resets cached state on logout.
+- OpenAI-compatible tool call and permission prompt titles now include the command or target file basename.
+- Active session model lists now merge with cached `providerModels` instead of overwriting them.
+- Splash screen scrollbar flicker and GitHub Markdown issue template extensions (`.md`).
+
+## [0.1.4] - 2026-12-27
+
+### Added
+
+- Remote Bearer-token pairing, Tailscale Serve integration, and Flutter Android companion app (`mobile/`).
+- OpenAI-compatible provider runtime with custom provider editor, model cache, vision attachments, and custom question input.
+- Embedded live browser preview and MCP UI integration.
+- Resizable split panes, wrapped composer toolbar, and Inter / JetBrains Mono typography.
+- Desktop single-instance lock, application icon, MIT `LICENSE`, and GitHub Actions CI workflow.
+
+### Fixed
+
+- Failed chat turns now show a **Retry** button that resends the last message.
+
+- Concurrent WebSocket write race on ACP session streams.
+
+## [0.1.3] - 2026-12-26
+
+### Added
+
+- Standalone Research workspace mode (no Git repository required), inline file editing, GFM tables, and Mermaid diagram rendering.
+- Multi-shell terminal tabs with shell picker and MCP server configuration for ACP sessions.
+- Optional local voice input/output (Whisper STT and Piper TTS) and persisted application settings.
+- `-install-autostart` flag to configure a Linux `systemd` user service.
+
+### Fixed
+
+- Failed chat turns now show a **Retry** button that resends the last message.
+
+- Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
+
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...HEAD
+[0.1.6]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...v0.1.6
+[0.1.5]: https://github.com/mitrasurya7/litecode/compare/v0.1.4...v0.1.5
+[0.1.4]: https://github.com/mitrasurya7/litecode/releases/tag/v0.1.4

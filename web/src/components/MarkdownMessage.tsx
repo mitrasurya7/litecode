@@ -69,7 +69,7 @@ function renderInline(
 ): ReactNode[] {
   const nodes: ReactNode[] = [];
   const tokenRe =
-    /(\[[^\]]+\]\s*\((?:file:\/\/|https?:\/\/)[^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g;
+    /(\[[^\]]+\]\s*\((?:file:\/\/|https?:\/\/)[^)]+\)|\[[^\]]+\]\([^)]+\)|`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|https?:\/\/[^\s<>"'`]+)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let idx = 0;
@@ -151,6 +151,39 @@ function renderInline(
           {renderInline(tok.slice(1, -1), k, onOpenFile, basePaths)}
         </em>,
       );
+    } else if (tok.startsWith('https://') || tok.startsWith('http://')) {
+      let url = tok;
+      let trailing = '';
+      while (url.length > 0) {
+        const last = url[url.length - 1];
+        if (/[.,;:!?]/.test(last)) {
+          trailing = last + trailing;
+          url = url.slice(0, -1);
+          continue;
+        }
+        if (last === ')') {
+          const opens = (url.match(/\(/g) ?? []).length;
+          const closes = (url.match(/\)/g) ?? []).length;
+          if (closes > opens) {
+            trailing = ')' + trailing;
+            url = url.slice(0, -1);
+            continue;
+          }
+        }
+        break;
+      }
+      nodes.push(
+        <a
+          key={k}
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          className="break-all text-info underline decoration-info/50 underline-offset-2 hover:decoration-info"
+        >
+          {url}
+        </a>,
+      );
+      if (trailing) nodes.push(trailing);
     }
     lastIndex = tokenRe.lastIndex;
   }
@@ -167,6 +200,7 @@ type Block =
   | { kind: 'code'; lang: string; content: string; closed: boolean }
   | { kind: 'heading'; level: number; text: string }
   | { kind: 'hr' }
+  | { kind: 'blockquote'; text: string }
   | { kind: 'table'; headers: string[]; aligns: TableAlign[]; rows: string[][] }
   | { kind: 'ul'; items: { text: string; indent: number }[] }
   | { kind: 'ol'; items: string[] }
@@ -290,6 +324,17 @@ function parseBlocks(raw: string): Block[] {
       continue;
     }
 
+    // Blockquote (> ...)
+    if (/^\s*>\s?/.test(line)) {
+      const qLines: string[] = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      blocks.push({ kind: 'blockquote', text: qLines.join('\n') });
+      continue;
+    }
+
     // Unordered list (supports 2-space nesting and wrapped link destinations)
     if (/^\s*[-*]\s+/.test(line)) {
       const items: { text: string; indent: number }[] = [];
@@ -356,6 +401,7 @@ function parseBlocks(raw: string): Block[] {
       !/^\s*```/.test(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !HR_RE.test(lines[i]) &&
+      !/^\s*>\s?/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
       !/^\s*\d+\.\s+/.test(lines[i]) &&
       !parseTableHeader(lines, i)
@@ -455,6 +501,16 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
         }
         if (b.kind === 'hr') {
           return <hr key={k} className="my-2 border-t border-border/70" />;
+        }
+        if (b.kind === 'blockquote') {
+          return (
+            <blockquote
+              key={k}
+              className="whitespace-pre-wrap border-l-2 border-border pl-3.5 text-muted-foreground"
+            >
+              {renderInline(b.text, k, onOpenFile, basePaths)}
+            </blockquote>
+          );
         }
         if (b.kind === 'table') {
           const alignClass = (a: TableAlign) =>

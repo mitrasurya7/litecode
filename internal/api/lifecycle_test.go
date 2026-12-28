@@ -168,3 +168,60 @@ func TestLifecycleCloseCancelsPendingExitAndHealthIdentifiesService(t *testing.T
 	case <-time.After(220 * time.Millisecond):
 	}
 }
+
+func TestLifecycleCloseConfirmAndQuitEndpoint(t *testing.T) {
+	apiSrv, httpSrv, wsURL := newLifecycleTestServer(t)
+
+	if apiSrv.RequestCloseConfirm(2) {
+		t.Fatal("expected RequestCloseConfirm to return false with no connected clients")
+	}
+
+	conn := dialLifecycle(t, wsURL)
+	if !apiSrv.RequestCloseConfirm(3) {
+		t.Fatal("expected RequestCloseConfirm to deliver to connected local client")
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	_, raw, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read close_confirm: %v", err)
+	}
+	var msg struct {
+		Type  string `json:"type"`
+		Count int    `json:"count"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal close_confirm: %v", err)
+	}
+	if msg.Type != "close_confirm" || msg.Count != 3 {
+		t.Fatalf("unexpected close_confirm payload: %+v", msg)
+	}
+
+	// Without a quit handler (headless server), POST /api/app/quit returns 404.
+	resp, err := http.Post(httpSrv.URL+"/api/app/quit", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/app/quit: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 when quit handler unset, got %d", resp.StatusCode)
+	}
+
+	quitCalled := make(chan struct{}, 1)
+	apiSrv.SetQuitHandler(func() {
+		quitCalled <- struct{}{}
+	})
+	resp, err = http.Post(httpSrv.URL+"/api/app/quit", "application/json", nil)
+	if err != nil {
+		t.Fatalf("POST /api/app/quit with handler: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 when quit handler set, got %d", resp.StatusCode)
+	}
+	select {
+	case <-quitCalled:
+	case <-time.After(time.Second):
+		t.Fatal("expected quit handler to be invoked")
+	}
+}

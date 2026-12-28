@@ -6,6 +6,7 @@ export type ThemeMode = 'dark' | 'light' | 'system';
 
 export interface LiteCodePrefs {
   theme: ThemeMode;
+  autoUpdate: boolean;
   confirmDelete: boolean;
   notificationSound: boolean;
   defaultModelId: string;
@@ -33,6 +34,7 @@ const STORAGE_KEY = 'litecode:prefs';
 
 const DEFAULT_PREFS: LiteCodePrefs = {
   theme: 'dark',
+  autoUpdate: true,
   confirmDelete: true,
   notificationSound: true,
   defaultModelId: '',
@@ -77,6 +79,7 @@ function normalizePrefs(parsed: Partial<LiteCodePrefs> | null | undefined): Lite
   return {
     ...DEFAULT_PREFS,
     ...parsed,
+    autoUpdate: parsed.autoUpdate !== undefined ? Boolean(parsed.autoUpdate) : DEFAULT_PREFS.autoUpdate,
     defaultPermissionMode: VALID_PERMISSION_MODES.includes(
       parsed.defaultPermissionMode as PermissionMode,
     )

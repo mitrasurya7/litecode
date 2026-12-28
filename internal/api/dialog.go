@@ -32,6 +32,12 @@ func pickFolder(ctx context.Context) (path string, cancelled bool, err error) {
 		} else {
 			return "", false, errNoFolderDialog
 		}
+	case "windows":
+		script := "Add-Type -AssemblyName System.Windows.Forms; " +
+			"$d = New-Object System.Windows.Forms.FolderBrowserDialog; " +
+			"$d.Description = 'Select Git Repository'; " +
+			"if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }"
+		cmd = exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-STA", "-Command", script)
 	default:
 		return "", false, errNoFolderDialog
 	}

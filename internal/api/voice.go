@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -104,7 +105,11 @@ func findWhisperBinary() (string, bool) {
 		}
 	}
 	dir := voiceModelDir()
-	for _, name := range []string{"whisper-cli", "whisper-cpp"} {
+	names := []string{"whisper-cli", "whisper-cpp"}
+	if runtime.GOOS == "windows" {
+		names = []string{"whisper-cli.exe", "whisper-cpp.exe", "whisper-cli", "whisper-cpp"}
+	}
+	for _, name := range names {
 		p := filepath.Join(dir, name)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p, true
