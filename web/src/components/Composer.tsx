@@ -18,6 +18,7 @@ import { useVoiceInput } from '../hooks/useVoiceInput';
 import { FileIcon, FolderIcon } from './FileIcon';
 import { ProviderMark, type PickerModel } from './ModelPickerPopover';
 import { cn } from '../lib/utils';
+import { MentionInlineOverlay, hasPathMentions } from './MentionText';
 import type { FileEntry, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
 import { Button } from './ui/button';
 import { Separator } from './ui/input';
@@ -113,6 +114,8 @@ interface ComposerProps {
   placeholder: string;
   /** Enables @file search against the active session worktree. */
   sessionId?: string;
+  /** Fallback workspace ID for @file search before a session is created. */
+  workspaceId?: string;
   /** Installed global & workspace skills for @mention autocomplete and active badge. */
   skills?: Skill[];
   /** Available AI models for @mention switching / sub-agent delegation. */
@@ -150,6 +153,7 @@ export function Composer({
   onSubmit,
   placeholder,
   sessionId,
+  workspaceId,
   skills = [],
   models = [],
   delegatesSubagent = false,
@@ -171,6 +175,7 @@ export function Composer({
   className,
 }: ComposerProps) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [cursor, setCursor] = useState(0);
   const [dismissedAt, setDismissedAt] = useState<number | null>(null);
@@ -189,9 +194,9 @@ export function Composer({
     return t;
   }, [value, cursor, disabled, dismissedAt]);
 
-  // Fetch worktree files for @ mentions when inside an active session.
+  // Fetch worktree/workspace files for @ mentions.
   useEffect(() => {
-    if (!trigger || trigger.kind !== 'at' || !sessionId) {
+    if (!trigger || trigger.kind !== 'at' || (!sessionId && !workspaceId)) {
       setFileResults([]);
       setSearchingFiles(false);
       return;
@@ -199,8 +204,10 @@ export function Composer({
     let cancelled = false;
     setSearchingFiles(true);
     const timer = window.setTimeout(() => {
-      void api
-        .searchSessionFiles(sessionId, trigger.query)
+      const req = sessionId
+        ? api.searchSessionFiles(sessionId, trigger.query)
+        : api.searchWorkspaceFiles(workspaceId!, trigger.query);
+      void req
         .then((res) => {
           if (!cancelled) setFileResults(res.entries ?? []);
         })
@@ -215,7 +222,7 @@ export function Composer({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [trigger?.kind, trigger?.query, sessionId]);
+  }, [trigger?.kind, trigger?.query, sessionId, workspaceId]);
 
   const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
 
@@ -506,6 +513,8 @@ export function Composer({
     [value, models],
   );
 
+  const showMentionOverlay = useMemo(() => hasPathMentions(value), [value]);
+
   return (
     <div className={cn('relative', className)}>
       {trigger && (suggestions.length > 0 || searchingFiles) && (
@@ -619,25 +628,47 @@ export function Composer({
             {voice.error && <span className="text-[11px] text-destructive">{voice.error}</span>}
           </div>
         )}
-        <textarea
-          ref={textareaRef}
-          rows={rows}
-          value={value}
-          disabled={disabled}
-          onPaste={handlePaste}
-          onChange={(e) => {
-            onChange(e.target.value);
-            setCursor(e.target.selectionStart ?? e.target.value.length);
-            setDismissedAt(null);
-          }}
-          onClick={syncCursor}
-          onKeyUp={(e) => {
-            if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) syncCursor();
-          }}
-          onKeyDown={handleKeyDown}
-          placeholder={placeholder}
-          className="block max-h-60 min-h-12 w-full resize-none bg-transparent px-3.5 pt-3 text-sm leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
-        />
+        <div className="relative">
+          {showMentionOverlay && (
+            <div
+              ref={overlayRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 overflow-hidden whitespace-pre-wrap break-words px-3.5 pt-3 text-sm leading-relaxed text-foreground"
+            >
+              <MentionInlineOverlay text={value} />
+            </div>
+          )}
+          <textarea
+            ref={textareaRef}
+            rows={rows}
+            value={value}
+            disabled={disabled}
+            onPaste={handlePaste}
+            onScroll={(e) => {
+              if (overlayRef.current) {
+                overlayRef.current.scrollTop = e.currentTarget.scrollTop;
+                overlayRef.current.scrollLeft = e.currentTarget.scrollLeft;
+              }
+            }}
+            onChange={(e) => {
+              onChange(e.target.value);
+              setCursor(e.target.selectionStart ?? e.target.value.length);
+              setDismissedAt(null);
+            }}
+            onClick={syncCursor}
+            onKeyUp={(e) => {
+              if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) syncCursor();
+            }}
+            onKeyDown={handleKeyDown}
+            placeholder={placeholder}
+            className={cn(
+              'relative block max-h-60 min-h-12 w-full resize-none bg-transparent px-3.5 pt-3 text-sm leading-relaxed outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed',
+              showMentionOverlay
+                ? 'text-transparent caret-foreground selection:bg-foreground/20 selection:text-transparent'
+                : 'text-foreground',
+            )}
+          />
+        </div>
         <div className="flex min-w-0 flex-wrap items-center gap-1 px-2 pb-2 pt-1">
           <input
             ref={fileInputRef}

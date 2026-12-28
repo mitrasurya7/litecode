@@ -424,6 +424,10 @@ export const api = {
     request<SessionFilesResponse>(
       `/api/sessions/${encodeURIComponent(id)}/search-files?q=${encodeURIComponent(query)}`,
     ),
+  searchWorkspaceFiles: (id: string, query: string) =>
+    request<SessionFilesResponse>(
+      `/api/workspaces/${encodeURIComponent(id)}/search-files?q=${encodeURIComponent(query)}`,
+    ),
   readSessionFile: (id: string, path: string) =>
     request<SessionFileResponse>(
       `/api/sessions/${encodeURIComponent(id)}/file?path=${encodeURIComponent(path)}`,

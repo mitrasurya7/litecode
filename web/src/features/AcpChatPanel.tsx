@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { MentionText } from '../components/MentionText';
 import {
   ArrowLeftRight,
   Brain,
@@ -1433,7 +1434,7 @@ export function AcpChatPanel({
                             <div className="whitespace-pre-wrap">{quotedUser.body}</div>
                           </>
                         ) : (
-                          <div className="whitespace-pre-wrap">{userText}</div>
+                          <MentionText text={userText} />
                         )}
                       </div>
                     )}

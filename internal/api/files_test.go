@@ -177,6 +177,18 @@ func TestSessionFilesAndFileSecurity(t *testing.T) {
 		t.Fatalf("expected [src/hello.go], got %+v", searchResp.Entries)
 	}
 
+	// 7b. Workspace search-files works before a session exists (including directories).
+	resp, err = http.Get(srv.URL + "/api/workspaces/" + ws.ID + "/search-files?q=src")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET workspace search-files: status=%v err=%v", resp.StatusCode, err)
+	}
+	var wsSearchResp sessionFilesResponse
+	_ = json.NewDecoder(resp.Body).Decode(&wsSearchResp)
+	resp.Body.Close()
+	if len(wsSearchResp.Entries) == 0 || wsSearchResp.Entries[0].Path != "src/" || !wsSearchResp.Entries[0].IsDir {
+		t.Fatalf("expected src/ dir first, got %+v", wsSearchResp.Entries)
+	}
+
 	// 8. Update existing file succeeds and persists content.
 	putJSON := func(path, content string) *http.Response {
 		body, _ := json.Marshal(map[string]string{"path": path, "content": content})

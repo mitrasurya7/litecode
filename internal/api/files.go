@@ -187,6 +187,28 @@ func (s *Server) handleSessionSearchFiles(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	s.respondSearchFiles(w, r, root)
+}
+
+func (s *Server) handleWorkspaceSearchFiles(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == db.ResearchWorkspaceID {
+		writeJSON(w, http.StatusOK, sessionFilesResponse{Path: "", Entries: []fileEntry{}})
+		return
+	}
+	ws, err := s.store.GetWorkspace(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.respondSearchFiles(w, r, ws.RepoPath)
+}
+
+func (s *Server) respondSearchFiles(w http.ResponseWriter, r *http.Request, root string) {
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "worktree not found")
@@ -202,8 +224,26 @@ func (s *Server) handleSessionSearchFiles(w http.ResponseWriter, r *http.Request
 		}
 		name := d.Name()
 		if d.IsDir() {
-			if path != resolvedRoot && skippedSearchDirs[name] {
+			if path != resolvedRoot && (skippedSearchDirs[name] || skippedNames[name]) {
 				return filepath.SkipDir
+			}
+			if path == resolvedRoot {
+				return nil
+			}
+			rel, err := filepath.Rel(resolvedRoot, path)
+			if err != nil {
+				return nil
+			}
+			slash := filepath.ToSlash(rel) + "/"
+			if q == "" || strings.Contains(strings.ToLower(slash), q) {
+				entries = append(entries, fileEntry{
+					Name:  name,
+					Path:  slash,
+					IsDir: true,
+				})
+				if len(entries) >= 200 {
+					return fs.SkipAll
+				}
 			}
 			return nil
 		}
