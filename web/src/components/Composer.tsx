@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type Keyboar
 import {
   ArrowUp,
   AtSign,
+  Bot,
   Clock,
   ListChecks,
   Loader2,
@@ -16,15 +17,45 @@ import {
 import { api } from '../api';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { FileIcon, FolderIcon } from './FileIcon';
-import { splitPathMentions } from './MentionText';
-import { ProviderMark, type PickerModel } from './ModelPickerPopover';
+import { buildModelMentionMap, splitMentions } from './MentionText';
+import { ProviderMark, providerIconSrc, type PickerModel } from './ModelPickerPopover';
 import { cn } from '../lib/utils';
-import type { FileEntry, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
+import type { FileEntry, Session, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
 import { Button } from './ui/button';
 import { Separator } from './ui/input';
 
 export function modelMentionToken(model: PickerModel): string {
   return model.id.trim().replace(/\s+/g, '-');
+}
+
+function slugifyMention(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function subagentLabel(sub: Session): string {
+  return sub.role?.trim() || sub.title?.trim() || sub.id;
+}
+
+export function parseDelegatedSubagent(
+  rawPrompt: string,
+  subagents: Session[],
+): { subagent: Session; rest: string } | null {
+  if (subagents.length === 0) return null;
+  const m = /^\s*@([^\s]+)(?:\s+([\s\S]*))?$/.exec(rawPrompt);
+  if (!m) return null;
+  const token = m[1].toLowerCase();
+  const target = subagents.find(
+    (s) =>
+      s.id.toLowerCase() === token ||
+      (s.role ? slugifyMention(s.role) === token : false) ||
+      (s.title ? slugifyMention(s.title) === token : false),
+  );
+  if (!target) return null;
+  return { subagent: target, rest: (m[2] ?? '').trim() };
 }
 
 export function parseDelegatedModel(
@@ -208,11 +239,94 @@ function createMentionChip(raw: string, isDir: boolean): HTMLSpanElement {
   return chip;
 }
 
-function appendTextWithBreaks(frag: DocumentFragment, chunk: string) {
+function createModelMentionChip(raw: string, model: PickerModel): HTMLSpanElement {
+  const chip = document.createElement('span');
+  chip.contentEditable = 'false';
+  chip.dataset.mentionToken = raw;
+  chip.title = model.group ? `${model.group}: ${model.name}` : model.name;
+  chip.className =
+    'mx-0.5 inline-flex select-none items-center gap-1 rounded bg-muted/60 px-1.5 py-px align-baseline text-[13px] font-medium leading-snug text-foreground';
+
+  const iconSrc = model.provider === 'terminal' ? undefined : providerIconSrc(model.mark);
+  if (model.provider === 'terminal') {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '13');
+    svg.setAttribute('height', '13');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'shrink-0 text-muted-foreground');
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute('d', 'm7 11 2-2-2-2');
+    const l = document.createElementNS(SVG_NS, 'path');
+    l.setAttribute('d', 'M11 13h4');
+    const r = document.createElementNS(SVG_NS, 'rect');
+    r.setAttribute('width', '18');
+    r.setAttribute('height', '18');
+    r.setAttribute('x', '3');
+    r.setAttribute('y', '3');
+    r.setAttribute('rx', '2');
+    r.setAttribute('ry', '2');
+    svg.append(p, l, r);
+    chip.append(svg);
+  } else if (iconSrc) {
+    const img = document.createElement('img');
+    img.src = iconSrc;
+    img.alt = '';
+    img.setAttribute('aria-hidden', 'true');
+    img.draggable = false;
+    img.className = cn(
+      'size-3.5 shrink-0 select-none object-contain',
+      model.mark === 'Cx' && 'dark:invert',
+      model.mark === 'Om' && 'rounded-[3px]',
+    );
+    chip.append(img);
+  } else if (model.mark === 'Oc') {
+    const svg = document.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 240 300');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('class', 'size-3.5 shrink-0');
+    const p1 = document.createElementNS(SVG_NS, 'path');
+    p1.setAttribute('d', 'M180 240H60V120H180V240Z');
+    p1.setAttribute('fill', '#4B4B4B');
+    const p2 = document.createElementNS(SVG_NS, 'path');
+    p2.setAttribute('d', 'M180 60H60V240H180V60ZM240 300H0V0H240V300Z');
+    p2.setAttribute('fill', '#EEEEEE');
+    svg.append(p1, p2);
+    chip.append(svg);
+  } else {
+    const badge = document.createElement('span');
+    badge.className =
+      'inline-flex size-3.5 shrink-0 items-center justify-center rounded-[3px] bg-foreground/90 text-[8px] font-bold leading-none text-background';
+    badge.textContent = (model.mark || 'AI').slice(0, 2);
+    chip.append(badge);
+  }
+
+  const label = document.createElement('span');
+  label.textContent = raw;
+
+  chip.append(label);
+  return chip;
+}
+
+function appendTextWithBreaks(
+  frag: DocumentFragment,
+  chunk: string,
+  modelMap?: ReadonlyMap<string, PickerModel>,
+) {
   if (!chunk) return;
-  for (const part of splitPathMentions(chunk)) {
+  for (const part of splitMentions(chunk, modelMap)) {
     if (typeof part !== 'string') {
-      frag.append(createMentionChip(part.raw, part.isDir));
+      if ('model' in part) {
+        frag.append(createModelMentionChip(part.raw, part.model));
+      } else {
+        frag.append(createMentionChip(part.raw, part.isDir));
+      }
       continue;
     }
     const lines = part.split('\n');
@@ -227,18 +341,23 @@ function appendTextWithBreaks(frag: DocumentFragment, chunk: string) {
   }
 }
 
-function buildEditorDom(el: HTMLElement, text: string, activeIndices: ReadonlySet<number>) {
+function buildEditorDom(
+  el: HTMLElement,
+  text: string,
+  activeIndices: ReadonlySet<number>,
+  modelMap?: ReadonlyMap<string, PickerModel>,
+) {
   const frag = document.createDocumentFragment();
   if (text) {
     let lastIdx = 0;
     for (const m of text.matchAll(IMAGE_TOKEN_RE)) {
       const idx = Number(m[1]);
       if (!activeIndices.has(idx) || m.index === undefined) continue;
-      if (m.index > lastIdx) appendTextWithBreaks(frag, text.slice(lastIdx, m.index));
+      if (m.index > lastIdx) appendTextWithBreaks(frag, text.slice(lastIdx, m.index), modelMap);
       frag.append(createImageChip(m[0]));
       lastIdx = m.index + m[0].length;
     }
-    if (lastIdx < text.length) appendTextWithBreaks(frag, text.slice(lastIdx));
+    if (lastIdx < text.length) appendTextWithBreaks(frag, text.slice(lastIdx), modelMap);
     if (text.endsWith('\n')) {
       const sentinel = document.createElement('br');
       sentinel.dataset.sentinel = 'true';
@@ -494,7 +613,7 @@ interface Suggestion {
   label: string;
   hint: string;
   insert: string;
-  kind: 'command' | 'skill' | 'model' | 'file';
+  kind: 'command' | 'skill' | 'subagent' | 'model' | 'file';
   badge?: string;
   provider?: PickerModel['provider'];
   mark?: string;
@@ -560,6 +679,8 @@ interface ComposerProps {
   skills?: Skill[];
   /** Available AI models for @mention switching / sub-agent delegation. */
   models?: PickerModel[];
+  /** Existing child sub-agents for @id / @name follow-up routing. */
+  subagents?: Session[];
   /** Show a subtle delegation hint badge when the prompt starts with @model. */
   delegatesSubagent?: boolean;
   /** Opens the Skills manager modal. */
@@ -597,6 +718,7 @@ export function Composer({
   workspaceSubpath,
   skills = [],
   models = [],
+  subagents = [],
   delegatesSubagent = false,
   onOpenSkills,
   attachments = [],
@@ -701,6 +823,25 @@ export function Composer({
       if (installedIds.has(id)) return false;
       return !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q);
     });
+    const subagentItems: Suggestion[] = subagents
+      .filter((s) => {
+        if (!q) return true;
+        return (
+          s.id.toLowerCase().includes(q) ||
+          (s.role?.toLowerCase().includes(q) ?? false) ||
+          (s.title?.toLowerCase().includes(q) ?? false) ||
+          (s.role ? slugifyMention(s.role).includes(q) : false) ||
+          (s.title ? slugifyMention(s.title).includes(q) : false)
+        );
+      })
+      .map((s) => ({
+        key: `subagent:${s.id}`,
+        label: `@${s.id}`,
+        hint: `${subagentLabel(s)} · sub-agent`,
+        insert: `@${s.id} `,
+        kind: 'subagent',
+        badge: s.is_working ? 'Working' : s.status,
+      }));
     const modelItems: Suggestion[] = models
       .filter((m) => m.installed !== false)
       .filter((m) => {
@@ -718,7 +859,7 @@ export function Composer({
       .map((m) => ({
         key: `model:${m.id}`,
         label: `@${modelMentionToken(m)}`,
-        hint: delegatesSubagent ? `${m.name} · delegate` : m.name,
+        hint: delegatesSubagent ? `${m.name} · new` : m.name,
         insert: `@${modelMentionToken(m)} `,
         kind: 'model',
         badge: m.group || m.providerId || 'Model',
@@ -732,8 +873,8 @@ export function Composer({
       insert: `@${f.path} `,
       kind: 'file',
     }));
-    return [...modelItems, ...dynamicSkills, ...contextItems, ...files];
-  }, [trigger, fileResults, skills, models, delegatesSubagent]);
+    return [...subagentItems, ...modelItems, ...dynamicSkills, ...contextItems, ...files];
+  }, [trigger, fileResults, skills, models, subagents, delegatesSubagent]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -780,13 +921,18 @@ export function Composer({
     return set;
   }
 
+  const modelMap = useMemo(() => buildModelMentionMap(models), [models]);
+  const modelsKey = useMemo(() => models.map((m) => m.id).join(','), [models]);
+  const domModelsKeyRef = useRef(modelsKey);
+
   function syncEditorDom(nextVal: string, caretOffset?: number, focus = false) {
     const el = editorRef.current;
     if (!el) return;
     const indices = currentActiveIndices();
-    buildEditorDom(el, nextVal, indices);
+    buildEditorDom(el, nextVal, indices, modelMap);
     domValueRef.current = nextVal;
     domActiveKeyRef.current = Array.from(indices).sort((a, b) => a - b).join(',');
+    domModelsKeyRef.current = modelsKey;
     if (caretOffset !== undefined && (focus || document.activeElement === el)) {
       if (focus) el.focus();
       setCaretOffset(el, Math.max(0, Math.min(caretOffset, nextVal.length)));
@@ -804,18 +950,25 @@ export function Composer({
 
   useEffect(() => {
     if (composingRef.current) return;
-    if (domValueRef.current === value && domActiveKeyRef.current === activeKey) return;
+    if (
+      domValueRef.current === value &&
+      domActiveKeyRef.current === activeKey &&
+      domModelsKeyRef.current === modelsKey
+    ) {
+      return;
+    }
     const el = editorRef.current;
     if (!el) return;
     const wasFocused = document.activeElement === el;
     const caret = wasFocused ? (getSelectionOffsets(el)?.start ?? selectionRef.current.start) : undefined;
-    buildEditorDom(el, value, activeIndices);
+    buildEditorDom(el, value, activeIndices, modelMap);
     domValueRef.current = value;
     domActiveKeyRef.current = activeKey;
+    domModelsKeyRef.current = modelsKey;
     if (wasFocused && caret !== undefined) {
       setCaretOffset(el, Math.max(0, Math.min(caret, value.length)));
     }
-  }, [value, activeKey, activeIndices]);
+  }, [value, activeKey, activeIndices, modelMap, modelsKey]);
 
   useEffect(() => {
     if (!focusNonce) return;
@@ -1252,9 +1405,16 @@ export function Composer({
   };
 
   const isBtwDraft = /^\s*\/btw(?:\s|$)/i.test(value);
+  const delegatedSubagentDraft = useMemo(
+    () => (subagents.length > 0 ? parseDelegatedSubagent(value, subagents) : null),
+    [value, subagents],
+  );
   const delegatedDraft = useMemo(
-    () => (models.length > 0 ? parseDelegatedModel(value, models) : null),
-    [value, models],
+    () =>
+      !delegatedSubagentDraft && models.length > 0
+        ? parseDelegatedModel(value, models)
+        : null,
+    [value, models, delegatedSubagentDraft],
   );
 
   return (
@@ -1269,9 +1429,11 @@ export function Composer({
             <span>
               {trigger.kind === 'slash'
                 ? 'Commands'
-                : models.length > 0
-                  ? 'Models, Skills & Files'
-                  : 'Skills & Files'}
+                : subagents.length > 0
+                  ? 'Sub-agents, Models, Skills & Files'
+                  : models.length > 0
+                    ? 'Models, Skills & Files'
+                    : 'Skills & Files'}
             </span>
             {searchingFiles && <Loader2 className="size-3 animate-spin" />}
           </div>
@@ -1295,6 +1457,8 @@ export function Composer({
               >
                 {s.kind === 'command' ? (
                   <Terminal className="size-3.5 shrink-0 text-violet-300" />
+                ) : s.kind === 'subagent' ? (
+                  <Bot className="size-3.5 shrink-0 text-emerald-400" />
                 ) : s.kind === 'model' ? (
                   <ProviderMark provider={s.provider} mark={s.mark} className="size-3.5" />
                 ) : s.kind === 'skill' ? (
@@ -1497,13 +1661,30 @@ export function Composer({
                 /btw sidechat
               </span>
             )}
-            {!isBtwDraft && delegatedDraft && (
-              <span className="hidden max-w-[180px] truncate rounded-md border border-border bg-secondary/70 px-1.5 py-0.5 text-[10px] font-medium text-foreground sm:inline-flex">
-                {delegatesSubagent
-                  ? delegatedDraft.rest
-                    ? `→ ${delegatedDraft.model.name}`
-                    : `switch → ${delegatedDraft.model.name}`
-                  : `model: ${delegatedDraft.model.name}`}
+            {!isBtwDraft && delegatedSubagentDraft && (
+              <span className="hidden max-w-[200px] items-center gap-1 truncate rounded-md border border-emerald-500/35 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300 sm:inline-flex">
+                <Bot className="size-3 shrink-0" />
+                <span className="truncate">
+                  {delegatedSubagentDraft.rest
+                    ? `→ ${subagentLabel(delegatedSubagentDraft.subagent)}`
+                    : `open → ${subagentLabel(delegatedSubagentDraft.subagent)}`}
+                </span>
+              </span>
+            )}
+            {!isBtwDraft && !delegatedSubagentDraft && delegatedDraft && (
+              <span className="hidden max-w-[180px] items-center gap-1 truncate rounded-md border border-border bg-secondary/70 px-1.5 py-0.5 text-[10px] font-medium text-foreground sm:inline-flex">
+                <ProviderMark
+                  provider={delegatedDraft.model.provider}
+                  mark={delegatedDraft.model.mark}
+                  className="size-3"
+                />
+                <span className="truncate">
+                  {delegatesSubagent
+                    ? delegatedDraft.rest
+                      ? `→ ${delegatedDraft.model.name}`
+                      : `switch → ${delegatedDraft.model.name}`
+                    : `model: ${delegatedDraft.model.name}`}
+                </span>
               </span>
             )}
             {toolbarRight}
@@ -1536,7 +1717,7 @@ export function Composer({
                 )}
               </Button>
             )}
-            {busy && !isBtwDraft && !delegatedDraft ? (
+            {busy && !isBtwDraft && !delegatedSubagentDraft && !delegatedDraft ? (
               <>
                 {effectiveCanSubmit && onSubmitImmediate && (
                   <Button

@@ -36,6 +36,7 @@ import {
   formatPromptWithAttachments,
   parseAttachmentIndex,
   parseDelegatedModel,
+  parseDelegatedSubagent,
 } from '../components/Composer';
 import { MarkdownMessage } from '../components/MarkdownMessage';
 import {
@@ -88,6 +89,8 @@ interface AcpChatPanelProps {
   onSessionUpdated?: (session: Session) => void;
   onRefreshModels?: () => void;
   onSpawnProposedSubagents?: (requests: CreateSubagentRequest[]) => Promise<void>;
+  subagents?: Session[];
+  onOpenSubagent?: (sessionId: string) => void;
   onOpenFile?: (path: string) => void;
   onBrowserCommand?: (cmd: BrowserPanelAction) => void;
   onWorkingChange?: (working: boolean) => void;
@@ -346,6 +349,8 @@ export function AcpChatPanel({
   onSessionUpdated,
   onRefreshModels,
   onSpawnProposedSubagents,
+  subagents = [],
+  onOpenSubagent,
   onOpenFile,
   onBrowserCommand,
   onWorkingChange,
@@ -907,6 +912,28 @@ export function AcpChatPanel({
     rawPrompt: string,
     prevAttachments: UploadedAttachment[],
   ): Promise<boolean> {
+    const subMatch = parseDelegatedSubagent(rawPrompt, subagents);
+    if (subMatch) {
+      const { subagent: target, rest } = subMatch;
+      if (!rest && prevAttachments.length === 0) {
+        setPrompt('');
+        onOpenSubagent?.(target.id);
+        return true;
+      }
+      const fullTask = formatPromptWithAttachments(rest, prevAttachments);
+      setPrompt('');
+      setAttachments([]);
+      try {
+        await api.sendSessionPrompt(target.id, fullTask);
+        onOpenSubagent?.(target.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to send prompt to sub-agent';
+        const seq = ++seqRef.current;
+        setItems((prev) => [...prev, { kind: 'error', key: `delegate-err-${seq}`, text: msg }]);
+      }
+      return true;
+    }
+
     const delegated = parseDelegatedModel(rawPrompt, pickerModels);
     if (!delegated) return false;
     const { model: target, rest } = delegated;
@@ -1510,7 +1537,7 @@ export function AcpChatPanel({
                               })}
                             </div>
                           ) : (
-                            <MentionText text={userText} />
+                            <MentionText text={userText} models={pickerModels} />
                           )
                         )}
                       </div>
@@ -1819,6 +1846,7 @@ export function AcpChatPanel({
             sessionId={session.id}
             skills={skills}
             models={pickerModels}
+            subagents={subagents}
             delegatesSubagent={Boolean(onSpawnProposedSubagents)}
             onOpenSkills={onOpenSkills}
             attachments={attachments}

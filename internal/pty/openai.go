@@ -897,7 +897,7 @@ func (m *ACPManager) startOpenAISession(sessionID, workDir, command string, opts
 	acpHome := m.acpHome
 	var mcpServers []MCPServer
 	if m.mcpServersProvider != nil {
-		mcpServers = m.mcpServersProvider()
+		mcpServers = m.mcpServersProvider(sessionID)
 	}
 
 	var attachmentsDir string

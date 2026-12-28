@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-28
+
+### Added
+
+- Built-in LiteCode MCP endpoint (`POST /api/mcp/litecode`) exposing `litecode_browser` for agent-driven live browser automation and inspection.
+
+### Fixed
+
+- Headless Chromium hangs during `Page.navigate` on Linux by launching with `--password-store=basic` and `--use-mock-keychain`.
+- Unbounded CDP WebSocket waits by enforcing read/write deadlines, default timeouts, and context-driven connection cancellation in `callCDP` and `litecode_browser` MCP calls.
+
 ## [0.1.8] - 2026-12-28
 
 ### Added
@@ -96,7 +107,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.9...HEAD
+[0.1.9]: https://github.com/mitrasurya7/litecode/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/mitrasurya7/litecode/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...v0.1.6

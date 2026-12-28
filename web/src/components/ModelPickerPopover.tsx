@@ -259,6 +259,15 @@ export function AntigravityMark({ className }: { className?: string }) {
   );
 }
 
+/** Returns the bundled PNG icon URL for a known provider mark, if any. */
+export function providerIconSrc(mark?: string): string | undefined {
+  if (!mark) return antigravityIcon;
+  if (mark === 'Cl') return claudeIcon;
+  if (mark === 'Cx') return codexIcon;
+  if (mark === 'Om') return ompIcon;
+  return undefined;
+}
+
 export function ProviderMark({
   provider,
   mark,
@@ -271,12 +280,11 @@ export function ProviderMark({
   if (provider === 'terminal') {
     return <SquareTerminal className={cn('size-3.5 shrink-0 text-muted-foreground', className)} />;
   }
-  if (!mark) return <AntigravityMark className={className} />;
-  if (mark === 'Cl' || mark === 'Cx' || mark === 'Om') {
-    const src = mark === 'Cl' ? claudeIcon : mark === 'Cx' ? codexIcon : ompIcon;
+  const iconSrc = providerIconSrc(mark);
+  if (iconSrc) {
     return (
       <img
-        src={src}
+        src={iconSrc}
         alt=""
         aria-hidden="true"
         draggable={false}
