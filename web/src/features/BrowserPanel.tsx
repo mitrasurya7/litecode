@@ -137,6 +137,7 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveFrame, setLiveFrame] = useState<string | null>(null);
   const [liveUrl, setLiveUrl] = useState<string>('');
+  const liveWsRef = useRef<WebSocket | null>(null);
   const lastCommandIdRef = useRef(0);
 
   const currentUrl = historyIndex >= 0 ? (history[historyIndex] ?? '') : '';
@@ -170,8 +171,16 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
   }, [mode]);
 
   useEffect(() => {
-    if (mode !== 'live' || !liveRunning) return;
+    if (mode !== 'live' || !liveRunning) {
+      liveWsRef.current = null;
+      return;
+    }
     const ws = new WebSocket(api.liveBrowserStreamUrl());
+    liveWsRef.current = ws;
+    ws.onopen = () => {
+      const dims = viewport === 'mobile' ? { width: 390, height: 800 } : viewport === 'tablet' ? { width: 768, height: 800 } : { width: 1280, height: 800 };
+      ws.send(JSON.stringify({ type: 'viewport', ...dims }));
+    };
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as {
@@ -200,9 +209,36 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
       setLiveError('Lost connection to live browser stream.');
     };
     return () => {
+      if (liveWsRef.current === ws) {
+        liveWsRef.current = null;
+      }
       ws.close();
     };
   }, [mode, liveRunning]);
+
+  useEffect(() => {
+    const ws = liveWsRef.current;
+    if (mode !== 'live' || !liveRunning || !ws || ws.readyState !== WebSocket.OPEN) return;
+    const dims = viewport === 'mobile' ? { width: 390, height: 800 } : viewport === 'tablet' ? { width: 768, height: 800 } : { width: 1280, height: 800 };
+    ws.send(JSON.stringify({ type: 'viewport', ...dims }));
+  }, [mode, liveRunning, viewport]);
+
+  function sendLiveInput(payload: Record<string, unknown>) {
+    const ws = liveWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  function mapLiveCoords(e: React.MouseEvent<HTMLImageElement>) {
+    const img = e.currentTarget;
+    const rect = img.getBoundingClientRect();
+    const w = img.naturalWidth || 1280;
+    const h = img.naturalHeight || 800;
+    const x = Math.max(0, Math.min(w, ((e.clientX - rect.left) / (rect.width || 1)) * w));
+    const y = Math.max(0, Math.min(h, ((e.clientY - rect.top) / (rect.height || 1)) * h));
+    return { x, y };
+  }
 
   async function handleStartLive(targetUrl?: string) {
     setLiveStarting(true);
@@ -467,7 +503,7 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
             <span className="flex min-w-0 items-center gap-1.5 truncate">
               <Radio className={cn('size-3 shrink-0', liveRunning ? 'text-emerald-500' : 'text-muted-foreground')} />
               {liveRunning
-                ? `Live (view-only)${liveUrl ? ` — ${liveUrl}` : ''}`
+                ? `Live (interactive)${liveUrl ? ` — ${liveUrl}` : ''}`
                 : 'Live headless Chromium stopped'}
             </span>
             <div className="flex shrink-0 items-center gap-1.5">
@@ -501,7 +537,32 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
                 <img
                   src={liveFrame}
                   alt="Live headless browser stream"
-                  className="max-h-full max-w-full rounded border border-border/60 bg-white object-contain shadow-md"
+                  tabIndex={0}
+                  draggable={false}
+                  onMouseDown={(e) => {
+                    e.currentTarget.focus();
+                    const { x, y } = mapLiveCoords(e);
+                    sendLiveInput({ type: 'mouse', event_type: 'mousePressed', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
+                  }}
+                  onMouseUp={(e) => {
+                    const { x, y } = mapLiveCoords(e);
+                    sendLiveInput({ type: 'mouse', event_type: 'mouseReleased', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
+                  }}
+                  onWheel={(e) => {
+                    const { x, y } = mapLiveCoords(e);
+                    sendLiveInput({ type: 'wheel', x, y, delta_x: e.deltaX, delta_y: e.deltaY });
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.altKey) return;
+                    if (e.key.length === 1) {
+                      e.preventDefault();
+                      sendLiveInput({ type: 'text', text: e.key });
+                    } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete'].includes(e.key)) {
+                      e.preventDefault();
+                      sendLiveInput({ type: 'key', key: e.key });
+                    }
+                  }}
+                  className="max-h-full max-w-full cursor-pointer rounded border border-border/60 bg-white object-contain shadow-md outline-none focus:ring-2 focus:ring-primary/50"
                 />
               </div>
             ) : (
@@ -519,7 +580,7 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
                 <Radio className="size-5" />
               </div>
               <div className="space-y-1">
-                <h2 className="text-sm font-medium text-foreground">Live Browser (View-Only)</h2>
+                <h2 className="text-sm font-medium text-foreground">Live Browser</h2>
                 <p className="max-w-sm text-xs text-muted-foreground">
                   Runs one headless Chromium instance inside LiteCode and streams it here via CDP.
                   Start a new chat session after launching so Playwright/Chrome DevTools MCP attaches to it.

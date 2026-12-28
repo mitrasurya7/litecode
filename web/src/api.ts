@@ -312,6 +312,14 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  sendSessionPrompt: (sessionId: string, prompt: string) =>
+    request<{ status: string; session_id: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/prompt`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ prompt }),
+      },
+    ),
   reportToParent: (subagentId: string, message?: string) =>
     request<ReportToParentResponse>(
       `/api/sessions/${encodeURIComponent(subagentId)}/report-to-parent`,

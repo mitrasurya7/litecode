@@ -1597,6 +1597,12 @@ export function App() {
                       await handleSpawnSubagent(selectedSession.id, requests[i], i === 0 && requests.length === 1);
                     }
                   }}
+                  subagents={subagentsOfSelected}
+                  onOpenSubagent={(id) => {
+                    setSelectedSessionId(id);
+                    setSelectedFilePath(null);
+                    setActiveTab('main');
+                  }}
                   onOpenFile={(path) => {
                     setBrowserOpen(false);
                     setBrowserExpanded(false);
