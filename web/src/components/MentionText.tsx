@@ -27,13 +27,6 @@ export function splitPathMentions(text: string): Array<string | PathMention> {
   return parts;
 }
 
-export function hasPathMentions(text: string): boolean {
-  for (const m of text.matchAll(PATH_MENTION_RE)) {
-    if (isPathLike(m[1])) return true;
-  }
-  return false;
-}
-
 function MentionBadge({ path, isDir }: { path: string; isDir: boolean }) {
   const Icon = isDir ? Folder : FileText;
   return (
@@ -60,35 +53,5 @@ export function MentionText({ text }: { text: string }) {
         ),
       )}
     </div>
-  );
-}
-
-/**
- * Textarea mirror overlay that swaps the `@` glyph visually for a Folder/File
- * icon without changing character advance width, keeping caret and selection aligned.
- */
-export function MentionInlineOverlay({ text }: { text: string }) {
-  const parts = splitPathMentions(text);
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (typeof part === 'string') return <span key={i}>{part}</span>;
-        const Icon = part.isDir ? Folder : FileText;
-        return (
-          <span key={`${part.raw}-${i}`} className="rounded-sm bg-muted/70">
-            <span className="relative inline-block">
-              <span className="invisible">@</span>
-              <Icon
-                className={`pointer-events-none absolute left-1/2 top-1/2 size-3.5 -translate-x-1/2 -translate-y-1/2 ${
-                  part.isDir ? 'text-amber-400' : 'text-sky-400'
-                }`}
-              />
-            </span>
-            <span>{part.path}</span>
-          </span>
-        );
-      })}
-      {text.endsWith('\n') ? ' ' : null}
-    </>
   );
 }

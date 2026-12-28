@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-28
+
+### Added
+
+- MCP client tool support for OpenAI-compatible (`openai-api`) sessions.
+- Workspace `@file` and `@folder` mentions with inline icon chips in the composer, badges in sent messages, and keyboard navigation auto-scroll in the suggestion listbox.
+- CLI self-update command hint for `litecode-desktop -update` in **Settings → About**.
+
+### Changed
+
+- Removed unused `hasPathMentions` and `MentionInlineOverlay` helpers from `MentionText.tsx`.
+
 ## [0.1.7] - 2026-12-28
 
 ### Added
@@ -84,7 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/mitrasurya7/litecode/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/mitrasurya7/litecode/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/mitrasurya7/litecode/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/mitrasurya7/litecode/releases/tag/v0.1.4

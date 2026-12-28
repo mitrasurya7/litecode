@@ -464,7 +464,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.1.7';
+  const currentVersion = status?.current_version || '0.1.8';
 
   return (
     <div className="space-y-4 text-[13px]">
@@ -661,9 +661,10 @@ function AboutSection({
       <div className="space-y-1.5 border-t border-border pt-3 text-xs text-muted-foreground">
         <div className="font-medium text-foreground">CLI Self-Update</div>
         <p className="text-[11px]">
-          You can also update a standalone CLI installation anytime from your terminal:
+          You can also update a standalone CLI or desktop installation anytime from your terminal:
         </p>
         <CopyCommand command="litecode -update" />
+        <CopyCommand command="litecode-desktop -update" />
       </div>
     </div>
   );

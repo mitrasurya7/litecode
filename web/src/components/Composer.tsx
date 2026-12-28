@@ -16,6 +16,7 @@ import {
 import { api } from '../api';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { FileIcon, FolderIcon } from './FileIcon';
+import { splitPathMentions } from './MentionText';
 import { ProviderMark, type PickerModel } from './ModelPickerPopover';
 import { cn } from '../lib/utils';
 import type { FileEntry, Skill, UploadedAttachment, VoiceLanguage } from '../types/api';
@@ -155,16 +156,74 @@ function createImageChip(token: string): HTMLSpanElement {
   return chip;
 }
 
+function getChipToken(el: HTMLElement): string | undefined {
+  return el.dataset.imageToken || el.dataset.mentionToken;
+}
+
+function createMentionChip(raw: string, isDir: boolean): HTMLSpanElement {
+  const chip = document.createElement('span');
+  chip.contentEditable = 'false';
+  chip.dataset.mentionToken = raw;
+  chip.title = isDir ? `Folder: ${raw.slice(1)}` : `File: ${raw.slice(1)}`;
+  chip.className =
+    'mx-0.5 inline-flex select-none items-center gap-1 rounded bg-muted/60 px-1.5 py-px align-baseline text-[13px] font-medium leading-snug text-foreground';
+
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', '13');
+  svg.setAttribute('height', '13');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', isDir ? 'shrink-0 text-amber-400' : 'shrink-0 text-sky-400');
+
+  if (isDir) {
+    const p = document.createElementNS(SVG_NS, 'path');
+    p.setAttribute(
+      'd',
+      'M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z',
+    );
+    svg.append(p);
+  } else {
+    const p1 = document.createElementNS(SVG_NS, 'path');
+    p1.setAttribute('d', 'M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z');
+    const p2 = document.createElementNS(SVG_NS, 'path');
+    p2.setAttribute('d', 'M14 2v4a2 2 0 0 0 2 2h4');
+    const l1 = document.createElementNS(SVG_NS, 'path');
+    l1.setAttribute('d', 'M10 9H8');
+    const l2 = document.createElementNS(SVG_NS, 'path');
+    l2.setAttribute('d', 'M16 13H8');
+    const l3 = document.createElementNS(SVG_NS, 'path');
+    l3.setAttribute('d', 'M16 17H8');
+    svg.append(p1, p2, l1, l2, l3);
+  }
+
+  const label = document.createElement('span');
+  label.textContent = raw;
+
+  chip.append(svg, label);
+  return chip;
+}
+
 function appendTextWithBreaks(frag: DocumentFragment, chunk: string) {
   if (!chunk) return;
-  const lines = chunk.split('\n');
-  for (let i = 0; i < lines.length; i++) {
-    if (i > 0) {
-      const br = document.createElement('br');
-      br.dataset.newline = 'true';
-      frag.append(br);
+  for (const part of splitPathMentions(chunk)) {
+    if (typeof part !== 'string') {
+      frag.append(createMentionChip(part.raw, part.isDir));
+      continue;
     }
-    if (lines[i]) frag.append(document.createTextNode(lines[i]));
+    const lines = part.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        const br = document.createElement('br');
+        br.dataset.newline = 'true';
+        frag.append(br);
+      }
+      if (lines[i]) frag.append(document.createTextNode(lines[i]));
+    }
   }
 }
 
@@ -208,7 +267,8 @@ function serializeNode(node: Node, root: HTMLElement): string {
   }
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
   const el = node as HTMLElement;
-  if (el.dataset.imageToken) return el.dataset.imageToken;
+  const chipToken = getChipToken(el);
+  if (chipToken) return chipToken;
   if (el.tagName === 'BR') {
     if (el.dataset.sentinel === 'true' || isBogusTrailingBr(el, root)) return '';
     return '\n';
@@ -260,8 +320,9 @@ function domPointToTextOffset(root: HTMLElement, targetNode: Node, targetOffset:
         count += normalizeEditorText((node as Text).data.slice(0, targetOffset)).length;
       } else if (node.nodeType === Node.ELEMENT_NODE) {
         const el = node as HTMLElement;
-        if (el.dataset.imageToken) {
-          count += targetOffset > 0 ? el.dataset.imageToken.length : 0;
+        const chipToken = getChipToken(el);
+        if (chipToken) {
+          count += targetOffset > 0 ? chipToken.length : 0;
         } else {
           const limit = Math.min(targetOffset, el.childNodes.length);
           for (let i = 0; i < limit; i++) {
@@ -288,12 +349,13 @@ function domPointToTextOffset(root: HTMLElement, targetNode: Node, targetOffset:
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
-    if (el.dataset.imageToken) {
+    const chipToken = getChipToken(el);
+    if (chipToken) {
       if (el.contains(targetNode)) {
-        count += el.dataset.imageToken.length;
+        count += chipToken.length;
         found = true;
       } else {
-        count += el.dataset.imageToken.length;
+        count += chipToken.length;
       }
       return;
     }
@@ -360,8 +422,9 @@ function setCaretOffset(el: HTMLElement, targetOffset: number) {
         count += len;
       } else if (child.nodeType === Node.ELEMENT_NODE) {
         const childEl = child as HTMLElement;
-        if (childEl.dataset.imageToken) {
-          const len = childEl.dataset.imageToken.length;
+        const chipToken = getChipToken(childEl);
+        if (chipToken) {
+          const len = chipToken.length;
           if (targetOffset <= count) {
             place(parent, i);
             return;
@@ -554,6 +617,7 @@ export function Composer({
 }: ComposerProps) {
   const editorRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const listboxRef = useRef<HTMLDivElement | null>(null);
   const domValueRef = useRef<string | null>(null);
   const domActiveKeyRef = useRef<string>('');
   const composingRef = useRef(false);
@@ -674,6 +738,13 @@ export function Composer({
   useEffect(() => {
     setActiveIdx(0);
   }, [trigger?.kind, trigger?.query]);
+
+  useEffect(() => {
+    if (!trigger || suggestions.length === 0) return;
+    listboxRef.current
+      ?.querySelector<HTMLElement>('[aria-selected="true"]')
+      ?.scrollIntoView({ block: 'nearest' });
+  }, [activeIdx, trigger, suggestions.length]);
 
   const activeIndices = useMemo(() => {
     const set = new Set<number>(pendingIndices);
@@ -1190,6 +1261,7 @@ export function Composer({
     <div className={cn('relative', className)}>
       {trigger && (suggestions.length > 0 || searchingFiles) && (
         <div
+          ref={listboxRef}
           role="listbox"
           className="absolute bottom-full left-0 z-50 mb-2 max-h-64 w-full max-w-[460px] overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg"
         >
