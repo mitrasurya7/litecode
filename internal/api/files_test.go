@@ -46,7 +46,7 @@ func TestSessionFilesAndFileSecurity(t *testing.T) {
 	sessBody, _ := json.Marshal(map[string]string{
 		"workspace_id":  ws.ID,
 		"title":         "files test",
-		"agent_command": "sleep 1",
+		"agent_command": testSleepCmd(1),
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
 	if err != nil || resp.StatusCode != http.StatusCreated {

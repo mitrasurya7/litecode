@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -154,9 +155,13 @@ func sqliteHasAnyRow(dbPath string, tables ...string) bool {
 	if _, err := os.Stat(dbPath); err != nil {
 		return false
 	}
+	slashPath := filepath.ToSlash(dbPath)
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
 	u := url.URL{
 		Scheme:   "file",
-		Path:     filepath.ToSlash(dbPath),
+		Path:     slashPath,
 		RawQuery: "mode=ro&_pragma=busy_timeout(500)",
 	}
 	conn, err := sql.Open("sqlite", u.String())
@@ -529,7 +534,14 @@ func detectShells() []ShellInfo {
 			candidates = append(candidates, line)
 		}
 	}
-	for _, fallback := range []string{"bash", "zsh", "fish", "sh"} {
+	fallbacks := []string{"bash", "zsh", "fish", "sh"}
+	if runtime.GOOS == "windows" {
+		if comspec := strings.TrimSpace(os.Getenv("COMSPEC")); comspec != "" {
+			candidates = append(candidates, comspec)
+		}
+		fallbacks = []string{"pwsh", "powershell", "cmd"}
+	}
+	for _, fallback := range fallbacks {
 		if p, err := exec.LookPath(fallback); err == nil {
 			candidates = append(candidates, p)
 		}
@@ -544,7 +556,7 @@ func detectShells() []ShellInfo {
 			continue
 		}
 		info, err := os.Stat(c)
-		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+		if err != nil || info.IsDir() || (runtime.GOOS != "windows" && info.Mode()&0o111 == 0) {
 			continue
 		}
 		seen[base] = true

@@ -55,6 +55,7 @@ func TestWrapSandboxedCommand_Bubblewrap(t *testing.T) {
 	extra := t.TempDir()
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	sshDir := filepath.Join(fakeHome, ".ssh")
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {

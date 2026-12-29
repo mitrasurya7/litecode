@@ -49,7 +49,7 @@ func TestSubagentLifecycleMergeToParentAndCascadeCleanup(t *testing.T) {
 	parentReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "Parent feature",
-		"agent_command": "sleep 10",
+		"agent_command": testSleepCmd(10),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(parentReq))
@@ -66,7 +66,7 @@ func TestSubagentLifecycleMergeToParentAndCascadeCleanup(t *testing.T) {
 	subReq, _ := json.Marshal(map[string]any{
 		"role":          "Implementer",
 		"title":         "Add subagent file",
-		"agent_command": "echo 'from subagent' > sub.txt && sleep 10",
+		"agent_command": "echo from subagent> sub.txt && " + testSleepCmd(10),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(subReq))
@@ -142,7 +142,7 @@ func TestSubagentLifecycleMergeToParentAndCascadeCleanup(t *testing.T) {
 	// 6. Spawn a second sub-agent and verify deleting parent cascades and removes child worktree.
 	sub2Req, _ := json.Marshal(map[string]any{
 		"role":          "Reviewer",
-		"agent_command": "sleep 10",
+		"agent_command": testSleepCmd(10),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(sub2Req))
@@ -219,7 +219,7 @@ func TestMultiRepoSubfolderWorktreeAndSubagentSpawn(t *testing.T) {
 	rootReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "Plan cross-repo feature",
-		"agent_command": "sleep 10",
+		"agent_command": testSleepCmd(10),
 		"use_worktree":  false,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(rootReq))
@@ -235,7 +235,7 @@ func TestMultiRepoSubfolderWorktreeAndSubagentSpawn(t *testing.T) {
 		"role":          "web",
 		"repo_subpath":  "web",
 		"title":         "Update web UI",
-		"agent_command": "echo 'hello web' > ui.txt && sleep 10",
+		"agent_command": "echo hello web> ui.txt && " + testSleepCmd(10),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions/"+rootSess.ID+"/subagents", "application/json", bytes.NewReader(subReq))
@@ -282,7 +282,7 @@ func TestMultiRepoSubfolderWorktreeAndSubagentSpawn(t *testing.T) {
 	badReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"repo_subpath":  "../outside",
-		"agent_command": "sleep 1",
+		"agent_command": testSleepCmd(1),
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(badReq))
 	if err != nil || resp.StatusCode != http.StatusBadRequest {

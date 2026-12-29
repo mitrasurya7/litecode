@@ -107,7 +107,7 @@ func TestLiteCodeMCPServerLifecycleAndAuth(t *testing.T) {
 	parentReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "Parent ACP",
-		"agent_command": "sleep 10",
+		"agent_command": testSleepCmd(10),
 		"use_worktree":  true,
 	})
 	pResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(parentReq))
@@ -124,7 +124,7 @@ func TestLiteCodeMCPServerLifecycleAndAuth(t *testing.T) {
 		"arguments": map[string]any{
 			"title":         "Child via MCP",
 			"role":          "Tester",
-			"agent_command": "sleep 10",
+			"agent_command": testSleepCmd(10),
 			"prompt":        "Run tests",
 			"use_worktree":  true,
 		},

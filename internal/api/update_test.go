@@ -284,7 +284,7 @@ func TestUpdateApplySuccessChecksumMismatchAndLocalOnly(t *testing.T) {
 		t.Fatalf("binary content = %q, want %q", string(updatedBytes), string(newPayload))
 	}
 	st, err := os.Stat(fakeExe)
-	if err != nil || st.Mode().Perm()&0o111 == 0 {
+	if err != nil || (runtime.GOOS != "windows" && st.Mode().Perm()&0o111 == 0) {
 		t.Fatalf("updated binary lost executable permission: %v", st.Mode())
 	}
 

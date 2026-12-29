@@ -22,6 +22,9 @@ func initTestRepo(t *testing.T) string {
 	if _, err := run(ctx, dir, "config", "user.name", "LiteCode Test"); err != nil {
 		t.Fatalf("git config name: %v", err)
 	}
+	if _, err := run(ctx, dir, "config", "core.autocrlf", "false"); err != nil {
+		t.Fatalf("git config autocrlf: %v", err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatalf("write README: %v", err)
 	}

@@ -12,8 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-
-	creackpty "github.com/creack/pty"
 )
 
 const (
@@ -41,7 +39,9 @@ type Process struct {
 	command   string
 	createdAt time.Time
 	cmd       *exec.Cmd
-	ptmx      *os.File
+	reader    io.ReadCloser
+	writer    io.WriteCloser
+	resize    func(rows, cols uint16) error
 
 	mu          sync.Mutex
 	scrollback  []byte
@@ -173,10 +173,10 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 	}
 	cmd.Env = append(EnrichPATH(baseEnv), "TERM=xterm-256color")
 
-	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{Rows: 24, Cols: 80})
+	reader, writer, resize, err := startProcess(cmd)
 	if err != nil {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("start pty: %w", err)
+		return nil, err
 	}
 
 	proc := &Process{
@@ -184,7 +184,9 @@ func (m *Manager) StartWithEnv(sessionID, workDir, command string, env []string,
 		command:     command,
 		createdAt:   time.Now(),
 		cmd:         cmd,
-		ptmx:        ptmx,
+		reader:      reader,
+		writer:      writer,
+		resize:      resize,
 		subscribers: make(map[chan []byte]struct{}),
 		done:        make(chan struct{}),
 	}
@@ -301,7 +303,7 @@ func (m *Manager) readLoop(p *Process, onExit ExitHandler) {
 
 	buf := make([]byte, 4096)
 	for {
-		n, err := p.ptmx.Read(buf)
+		n, err := p.reader.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
@@ -339,7 +341,12 @@ func (m *Manager) readLoop(p *Process, onExit ExitHandler) {
 		close(ch)
 		delete(p.subscribers, ch)
 	}
-	_ = p.ptmx.Close()
+	if p.writer != nil {
+		_ = p.writer.Close()
+	}
+	if p.reader != nil {
+		_ = p.reader.Close()
+	}
 	p.mu.Unlock()
 
 	now := time.Now()
@@ -407,9 +414,9 @@ func (p *Process) Write(data []byte) (int, error) {
 		p.mu.Unlock()
 		return 0, os.ErrClosed
 	}
-	ptmx := p.ptmx
+	writer := p.writer
 	p.mu.Unlock()
-	return ptmx.Write(data)
+	return writer.Write(data)
 }
 
 func (p *Process) Resize(rows, cols uint16) error {
@@ -421,9 +428,12 @@ func (p *Process) Resize(rows, cols uint16) error {
 		p.mu.Unlock()
 		return os.ErrClosed
 	}
-	ptmx := p.ptmx
+	resize := p.resize
 	p.mu.Unlock()
-	return creackpty.Setsize(ptmx, &creackpty.Winsize{Rows: rows, Cols: cols})
+	if resize == nil {
+		return nil
+	}
+	return resize(rows, cols)
 }
 
 func (p *Process) Close() error {
@@ -433,7 +443,8 @@ func (p *Process) Close() error {
 	if p.cmd != nil && p.cmd.Process != nil {
 		pid = p.cmd.Process.Pid
 	}
-	ptmx := p.ptmx
+	writer := p.writer
+	reader := p.reader
 	p.mu.Unlock()
 
 	if alreadyClosed {
@@ -444,8 +455,11 @@ func (p *Process) Close() error {
 		// Signal the session process group so interactive shells exit promptly.
 		terminateProcessGroup(pid, true)
 	}
-	if ptmx != nil {
-		_ = ptmx.Close()
+	if writer != nil {
+		_ = writer.Close()
+	}
+	if reader != nil {
+		_ = reader.Close()
 	}
 
 	select {

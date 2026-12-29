@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -76,7 +77,7 @@ func TestEncryptionAtRestAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db dir: %v", err)
 	}
-	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+	if perm := dirInfo.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o700 {
 		t.Fatalf("expected dir perm 0700, got %04o", perm)
 	}
 
@@ -85,7 +86,7 @@ func TestEncryptionAtRestAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat master.key: %v", err)
 	}
-	if perm := keyInfo.Mode().Perm(); perm != 0o600 {
+	if perm := keyInfo.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("expected master.key perm 0600, got %04o", perm)
 	}
 
@@ -93,7 +94,7 @@ func TestEncryptionAtRestAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat db file: %v", err)
 	}
-	if perm := dbInfo.Mode().Perm(); perm != 0o600 {
+	if perm := dbInfo.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("expected db perm 0600, got %04o", perm)
 	}
 
@@ -242,7 +243,7 @@ PRAGMA user_version = 1;
 	if err != nil {
 		t.Fatalf("expected backup file %s: %v", bakPath, err)
 	}
-	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
+	if perm := bakInfo.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("expected backup perm 0600, got %04o", perm)
 	}
 
@@ -333,7 +334,7 @@ PRAGMA user_version = 0;
 	if err != nil {
 		t.Fatalf("expected backup file %s for existing v0 db: %v", bakPath, err)
 	}
-	if perm := bakInfo.Mode().Perm(); perm != 0o600 {
+	if perm := bakInfo.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
 		t.Fatalf("expected backup perm 0600, got %04o", perm)
 	}
 

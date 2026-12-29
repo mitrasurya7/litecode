@@ -3,10 +3,25 @@
 package pty
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"syscall"
+
+	creackpty "github.com/creack/pty"
 )
+
+func startProcess(cmd *exec.Cmd) (io.ReadCloser, io.WriteCloser, func(rows, cols uint16) error, error) {
+	ptmx, err := creackpty.StartWithSize(cmd, &creackpty.Winsize{Rows: 24, Cols: 80})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("start pty: %w", err)
+	}
+	resize := func(rows, cols uint16) error {
+		return creackpty.Setsize(ptmx, &creackpty.Winsize{Rows: rows, Cols: cols})
+	}
+	return ptmx, ptmx, resize, nil
+}
 
 func setProcessGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

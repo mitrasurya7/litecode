@@ -1,14 +1,15 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,30 +17,38 @@ import (
 	"litecode/internal/pty"
 )
 
-func writeMockACPScript(t *testing.T, reply string) string {
-	t.Helper()
-	script := filepath.Join(t.TempDir(), "mock-acp.sh")
-	body := `#!/bin/sh
-while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
-      ;;
-    *'"method":"session/new"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"btw-sess-1"}}\n' "$id"
-      ;;
-    *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"btw-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"` + reply + `"}}}}\n'
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
-      ;;
-  esac
-done
-`
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatalf("write mock acp script: %v", err)
+func TestMockACPHelper(t *testing.T) {
+	reply := os.Getenv("LITECODE_MOCK_ACP_REPLY")
+	if reply == "" {
+		return
 	}
-	return script
+	sc := bufio.NewScanner(os.Stdin)
+	for sc.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(sc.Bytes(), &req) != nil {
+			continue
+		}
+		switch req.Method {
+		case "initialize":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}`+"\n", req.ID)
+		case "session/new":
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"btw-sess-1"}}`+"\n", req.ID)
+		case "session/prompt":
+			chunk, _ := json.Marshal(reply)
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"btw-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%s}}}}`+"\n", chunk)
+			fmt.Fprintf(os.Stdout, `{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}`+"\n", req.ID)
+		}
+	}
+	os.Exit(0)
+}
+
+func mockACPCommand(t *testing.T, reply string) string {
+	t.Helper()
+	t.Setenv("LITECODE_MOCK_ACP_REPLY", reply)
+	return os.Args[0] + " -test.run=^TestMockACPHelper$ -- acp"
 }
 
 func TestSessionBtwJSONAndSSEWithoutPollutingMainHistory(t *testing.T) {
@@ -58,7 +67,7 @@ func TestSessionBtwJSONAndSSEWithoutPollutingMainHistory(t *testing.T) {
 	defer srv.Close()
 
 	repoDir := initRepo(t)
-	mockACP := writeMockACPScript(t, "Quick sidechat answer.")
+	mockACP := mockACPCommand(t, "Quick sidechat answer.")
 
 	ctx := context.Background()
 	ws, err := store.CreateWorkspace(ctx, db.Workspace{ID: "ws-btw", Name: "demo", RepoPath: repoDir})
@@ -71,7 +80,7 @@ func TestSessionBtwJSONAndSSEWithoutPollutingMainHistory(t *testing.T) {
 		Title:        "Main feature",
 		BranchName:   "main",
 		WorktreePath: repoDir,
-		AgentCommand: mockACP + " acp",
+		AgentCommand: mockACP,
 		Status:       "idle",
 	})
 	if err != nil {

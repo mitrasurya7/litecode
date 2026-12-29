@@ -58,7 +58,7 @@ func TestWorktreeBootstrapAndStatsPrune(t *testing.T) {
 	sessReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "active thread",
-		"agent_command": "sleep 30",
+		"agent_command": testSleepCmd(30),
 		"use_worktree":  true,
 	})
 	resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessReq))

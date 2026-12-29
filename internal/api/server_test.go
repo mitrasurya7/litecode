@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,20 @@ import (
 	"litecode/internal/git"
 	"litecode/internal/pty"
 )
+
+func testSleepCmd(seconds int) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("ping -n %d 127.0.0.1 >nul", seconds+1)
+	}
+	return fmt.Sprintf("sleep %d", seconds)
+}
+
+func testShellCmd() string {
+	if runtime.GOOS == "windows" {
+		return "cmd"
+	}
+	return "sh"
+}
 
 func initRepo(t *testing.T) string {
 	t.Helper()
@@ -33,6 +49,7 @@ func initRepo(t *testing.T) string {
 	runGit("init")
 	runGit("config", "user.email", "test@litecode.local")
 	runGit("config", "user.name", "LiteCode Test")
+	runGit("config", "core.autocrlf", "false")
 	if err := os.WriteFile(filepath.Join(dir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
 		t.Fatalf("write file: %v", err)
 	}
@@ -75,7 +92,7 @@ func TestEndToEndWorkspaceSessionStreamDiffMergeDelete(t *testing.T) {
 	sessReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "update app.txt",
-		"agent_command": "echo 'v2' >> app.txt && echo AGENT_DONE && sleep 5",
+		"agent_command": "echo v2>> app.txt && echo AGENT_DONE && " + testSleepCmd(5),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessReq))
@@ -126,7 +143,7 @@ func TestEndToEndWorkspaceSessionStreamDiffMergeDelete(t *testing.T) {
 	resp.Body.Close()
 
 	merged, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
-	if err != nil || string(merged) != "v1\nv2\n" {
+	if err != nil || strings.ReplaceAll(string(merged), "\r\n", "\n") != "v1\nv2\n" {
 		t.Fatalf("expected merged file v1\\nv2\\n, got %q (err=%v)", string(merged), err)
 	}
 
@@ -170,7 +187,7 @@ func TestMergeWithCleanupRemovesWorktreeAndSession(t *testing.T) {
 	sessBody, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "cleanup test",
-		"agent_command": "echo 'v3' >> app.txt",
+		"agent_command": "echo v3>> app.txt",
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
@@ -195,7 +212,7 @@ func TestMergeWithCleanupRemovesWorktreeAndSession(t *testing.T) {
 	resp.Body.Close()
 
 	merged, err := os.ReadFile(filepath.Join(repoDir, "app.txt"))
-	if err != nil || string(merged) != "v1\nv3\n" {
+	if err != nil || strings.ReplaceAll(string(merged), "\r\n", "\n") != "v1\nv3\n" {
 		t.Fatalf("expected v1\\nv3\\n, got %q (err=%v)", string(merged), err)
 	}
 	if _, err := os.Stat(sess.WorktreePath); !os.IsNotExist(err) {
@@ -254,7 +271,7 @@ func TestParallelSessionsAcrossWorkspaces(t *testing.T) {
 			body, _ := json.Marshal(map[string]any{
 				"workspace_id":  j.wsID,
 				"title":         j.marker,
-				"agent_command": "echo " + j.marker + " && sleep 1",
+				"agent_command": "echo " + j.marker + " && " + testSleepCmd(1),
 				"use_worktree":  true,
 			})
 			resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(body))
@@ -390,7 +407,7 @@ func TestCreateWorkspaceNonGitAndInitGit(t *testing.T) {
 	sessBody, _ := json.Marshal(createSessionRequest{
 		WorkspaceID:  plainWS.ID,
 		Title:        "plain local",
-		AgentCommand: "sh",
+		AgentCommand: testShellCmd(),
 		UseWorktree:  &useWorktreeFalse,
 	})
 	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
@@ -427,7 +444,7 @@ func TestCreateWorkspaceNonGitAndInitGit(t *testing.T) {
 	wtBody, _ := json.Marshal(createSessionRequest{
 		WorkspaceID:  plainWS.ID,
 		Title:        "plain wt",
-		AgentCommand: "sh",
+		AgentCommand: testShellCmd(),
 		UseWorktree:  &useWorktreeTrue,
 	})
 	wtResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(wtBody))
@@ -487,7 +504,7 @@ func TestLocalSessionSkipsWorktreeAndPreservesRepo(t *testing.T) {
 	sessBody, _ := json.Marshal(createSessionRequest{
 		WorkspaceID:  ws.ID,
 		Title:        "local session",
-		AgentCommand: "sh",
+		AgentCommand: testShellCmd(),
 		UseWorktree:  &useWorktree,
 	})
 	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
@@ -567,7 +584,7 @@ func TestMultipleSessionShellsLifecycle(t *testing.T) {
 	sessBody, _ := json.Marshal(createSessionRequest{
 		WorkspaceID:  ws.ID,
 		Title:        "multi shell",
-		AgentCommand: "sh",
+		AgentCommand: testShellCmd(),
 		UseWorktree:  &useWorktree,
 	})
 	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
@@ -684,7 +701,7 @@ func TestResearchSessionWithoutWorkspace(t *testing.T) {
 	// 1. Creating a research session with empty workspace_id succeeds with no projects registered.
 	reqBody, _ := json.Marshal(map[string]any{
 		"title":         "System design brainstorming",
-		"agent_command": "echo RESEARCH_OK && sleep 5",
+		"agent_command": "echo RESEARCH_OK && " + testSleepCmd(5),
 	})
 	resp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(reqBody))
 	if err != nil || resp.StatusCode != http.StatusCreated {
@@ -903,7 +920,7 @@ func TestAppSettingsAndSessionModelEndpoints(t *testing.T) {
 	// POST /api/sessions/{id}/stop terminates a running PTY session and sets status to idle.
 	sleepBody, _ := json.Marshal(map[string]any{
 		"workspace_id":  db.ResearchWorkspaceID,
-		"agent_command": "sleep 30",
+		"agent_command": testSleepCmd(30),
 	})
 	sleepResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sleepBody))
 	if err != nil || sleepResp.StatusCode != http.StatusCreated {

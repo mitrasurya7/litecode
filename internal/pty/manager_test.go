@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -59,7 +60,11 @@ func TestManagerInteractiveWriteAndStop(t *testing.T) {
 	mgr := NewManager()
 	defer mgr.CloseAll()
 
-	proc, err := mgr.Start("s2", t.TempDir(), "cat", nil)
+	cmd := "cat"
+	if runtime.GOOS == "windows" {
+		cmd = `cmd /V:ON /C "set /p line= & echo !line! & ping -n 30 127.0.0.1 >nul"`
+	}
+	proc, err := mgr.Start("s2", t.TempDir(), cmd, nil)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -101,7 +106,11 @@ func TestManagerRecentOutputAfterFastExit(t *testing.T) {
 	defer mgr.CloseAll()
 
 	exited := make(chan struct{})
-	if _, err := mgr.Start("fast-exit", t.TempDir(), "echo missing-npm >&2; exit 127", func(int, error) {
+	fastCmd := "echo missing-npm >&2; exit 127"
+	if runtime.GOOS == "windows" {
+		fastCmd = "echo missing-npm 1>&2 & exit 127"
+	}
+	if _, err := mgr.Start("fast-exit", t.TempDir(), fastCmd, func(int, error) {
 		close(exited)
 	}); err != nil {
 		t.Fatalf("Start: %v", err)
@@ -127,6 +136,7 @@ func TestManagerRecentOutputAfterFastExit(t *testing.T) {
 func TestLookupCLIFindsOlderNVMVersion(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	t.Setenv("PATH", "")
 
 	v20Bin := filepath.Join(home, ".nvm", "versions", "node", "v20.20.0", "bin")
@@ -156,14 +166,18 @@ func TestManagerListAndStopByPrefix(t *testing.T) {
 	defer mgr.CloseAll()
 
 	dir := t.TempDir()
-	if _, err := mgr.Start("shell-s1-a", dir, "cat", nil); err != nil {
+	cmd := "cat"
+	if runtime.GOOS == "windows" {
+		cmd = "ping -n 30 127.0.0.1 >nul"
+	}
+	if _, err := mgr.Start("shell-s1-a", dir, cmd, nil); err != nil {
 		t.Fatalf("Start a: %v", err)
 	}
 	time.Sleep(5 * time.Millisecond)
-	if _, err := mgr.Start("shell-s1-b", dir, "cat", nil); err != nil {
+	if _, err := mgr.Start("shell-s1-b", dir, cmd, nil); err != nil {
 		t.Fatalf("Start b: %v", err)
 	}
-	if _, err := mgr.Start("shell-s2-a", dir, "cat", nil); err != nil {
+	if _, err := mgr.Start("shell-s2-a", dir, cmd, nil); err != nil {
 		t.Fatalf("Start other: %v", err)
 	}
 
@@ -174,8 +188,8 @@ func TestManagerListAndStopByPrefix(t *testing.T) {
 	if got[0].ID != "shell-s1-a" || got[1].ID != "shell-s1-b" {
 		t.Fatalf("expected creation order [shell-s1-a shell-s1-b], got [%s %s]", got[0].ID, got[1].ID)
 	}
-	if got[0].Command != "cat" {
-		t.Fatalf("expected command 'cat', got %q", got[0].Command)
+	if got[0].Command != cmd {
+		t.Fatalf("expected command %q, got %q", cmd, got[0].Command)
 	}
 
 	mgr.StopByPrefix("shell-s1-")
