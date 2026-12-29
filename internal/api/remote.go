@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"litecode/internal/db"
@@ -242,15 +243,18 @@ func isLoopbackRemoteAddr(remoteAddr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func isDirectLocalRequest(r *http.Request) bool {
+func isNonProxiedLoopback(r *http.Request) bool {
 	host := r.Host
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
 	return isLoopbackRemoteAddr(r.RemoteAddr) &&
 		isLoopbackHost(strings.Trim(host, "[]")) &&
-		allowLocalOrigin(r) &&
 		!hasProxyHeaders(r)
+}
+
+func isDirectLocalRequest(r *http.Request) bool {
+	return isNonProxiedLoopback(r) && allowLocalOrigin(r)
 }
 
 func extractBearerToken(r *http.Request) string {
@@ -273,19 +277,167 @@ func (s *Server) validBearerToken(r *http.Request) bool {
 	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
 }
 
-// requestGuard allows direct loopback requests without auth, and allows remote
-// requests (e.g. via Tailscale Serve) only when a valid Bearer token is presented.
+const (
+	maxAuthRateLimitIPs      = 256
+	authRateLimitWindow      = time.Minute
+	maxAuthFailuresPerWindow = 5
+)
+
+type authFailureEntry struct {
+	windowStart time.Time
+	lastSeen    time.Time
+	failures    int
+}
+
+type authRateLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*authFailureEntry
+}
+
+func newAuthRateLimiter() *authRateLimiter {
+	return &authRateLimiter{
+		entries: make(map[string]*authFailureEntry),
+	}
+}
+
+func (l *authRateLimiter) isLimited(ip string, now time.Time) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e, ok := l.entries[ip]
+	if !ok {
+		return false
+	}
+	if now.Sub(e.windowStart) >= authRateLimitWindow {
+		delete(l.entries, ip)
+		return false
+	}
+	return e.failures >= maxAuthFailuresPerWindow
+}
+
+func (l *authRateLimiter) recordFailure(ip string, now time.Time) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if e, ok := l.entries[ip]; ok {
+		if now.Sub(e.windowStart) >= authRateLimitWindow {
+			e.windowStart = now
+			e.failures = 1
+		} else {
+			e.failures++
+		}
+		e.lastSeen = now
+		return
+	}
+
+	if len(l.entries) >= maxAuthRateLimitIPs {
+		for k, e := range l.entries {
+			if now.Sub(e.windowStart) >= authRateLimitWindow {
+				delete(l.entries, k)
+			}
+		}
+	}
+	if len(l.entries) >= maxAuthRateLimitIPs {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, e := range l.entries {
+			if oldestKey == "" || e.lastSeen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastSeen
+			}
+		}
+		if oldestKey != "" {
+			delete(l.entries, oldestKey)
+		}
+	}
+
+	l.entries[ip] = &authFailureEntry{
+		windowStart: now,
+		lastSeen:    now,
+		failures:    1,
+	}
+}
+
+func (l *authRateLimiter) recordSuccess(ip string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	delete(l.entries, ip)
+	l.mu.Unlock()
+}
+
+func extractRemoteClientIP(r *http.Request) string {
+	if isLoopbackRemoteAddr(r.RemoteAddr) {
+		// Tailscale Serve (or another trusted loopback proxy) sets/appends the client IP;
+		// take the rightmost non-empty entry so clients cannot spoof earlier hops.
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate == "" {
+					continue
+				}
+				if ip := net.ParseIP(strings.Trim(candidate, "[]")); ip != nil {
+					return ip.String()
+				}
+				return candidate
+			}
+		}
+	}
+	host := strings.TrimSpace(r.RemoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
+	}
+	if host == "" {
+		return "unknown"
+	}
+	return host
+}
+
+// requestGuard allows direct loopback requests without Bearer auth (enforcing
+// opt-in CSRF + boot-cookie protection when enabled), and allows remote requests
+// (e.g. via Tailscale Serve) only when a valid Bearer token is presented.
 func (s *Server) requestGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if isDirectLocalRequest(r) {
-			next.ServeHTTP(w, r)
-			return
-		}
-		if s.validBearerToken(r) {
+		if isNonProxiedLoopback(r) {
+			if !allowLocalOrigin(r) {
+				writeError(w, http.StatusForbidden, "forbidden: cross-origin request")
+				return
+			}
+			if !s.requireLoopbackCSRF(r) {
+				writeError(w, http.StatusForbidden, "csrf token required")
+				return
+			}
+			if r.Method == http.MethodGet && !strings.HasPrefix(r.URL.Path, "/api/") {
+				s.ensureSPABootCookie(w, r)
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
 		if tok, _ := s.currentRemoteToken(); tok != "" {
+			now := time.Now()
+			clientIP := extractRemoteClientIP(r)
+			if s.authLimiter.isLimited(clientIP, now) {
+				w.Header().Set("Retry-After", "60")
+				writeError(w, http.StatusTooManyRequests, "too many failed authentication attempts")
+				return
+			}
+			if s.validBearerToken(r) {
+				s.authLimiter.recordSuccess(clientIP)
+				next.ServeHTTP(w, r)
+				return
+			}
+			s.authLimiter.recordFailure(clientIP, now)
 			w.Header().Set("WWW-Authenticate", `Bearer realm="litecode"`)
 			writeError(w, http.StatusUnauthorized, "unauthorized: invalid or missing bearer token")
 			return

@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -561,5 +564,160 @@ func TestUpdateElevatedDebInstallViaPkexec(t *testing.T) {
 	}
 	if string(capturedDebBytes) != string(debPayload) {
 		t.Fatalf("dpkg received wrong .deb payload: %q", string(capturedDebBytes))
+	}
+}
+
+func TestVerifyChecksumsSignature(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  litecode-linux-amd64\n")
+	rawSig := ed25519.Sign(priv, data)
+
+	// Raw 64-byte signature.
+	if err := verifyChecksumsSignature(pub, data, rawSig); err != nil {
+		t.Fatalf("raw sig failed: %v", err)
+	}
+	// Hex-encoded with whitespace/comments.
+	hexSig := []byte("# LiteCode release signature\n" + hex.EncodeToString(rawSig) + "\n")
+	if err := verifyChecksumsSignature(pub, data, hexSig); err != nil {
+		t.Fatalf("hex sig failed: %v", err)
+	}
+	// Base64-encoded with whitespace.
+	b64Sig := []byte("  " + base64.StdEncoding.EncodeToString(rawSig) + "\n")
+	if err := verifyChecksumsSignature(pub, data, b64Sig); err != nil {
+		t.Fatalf("base64 sig failed: %v", err)
+	}
+	// Tampered data fails.
+	if err := verifyChecksumsSignature(pub, append(data, 'x'), rawSig); err == nil {
+		t.Fatal("expected tampered data to fail signature verification")
+	}
+	// Wrong key fails.
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if err := verifyChecksumsSignature(otherPub, data, rawSig); err == nil {
+		t.Fatal("expected wrong public key to fail signature verification")
+	}
+	// Malformed signature fails.
+	if err := verifyChecksumsSignature(pub, data, []byte("not-a-signature")); err == nil {
+		t.Fatal("expected malformed signature to fail")
+	}
+}
+
+func TestUpdateApplyEd25519Signed(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	fakeExe := filepath.Join(dir, "litecode")
+	if err := os.WriteFile(fakeExe, []byte("v0.1.5"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	newPayload := []byte("v0.2.0-signed-binary")
+	sum := sha256.Sum256(newPayload)
+	goodHash := hex.EncodeToString(sum[:])
+	checksumsBody := fmt.Sprintf("%s  litecode-linux-amd64\n", goodHash)
+	sigHex := hex.EncodeToString(ed25519.Sign(priv, []byte(checksumsBody)))
+
+	var includeSig atomic.Bool
+	var tamperChecksums atomic.Bool
+	var binDownloads atomic.Int32
+	includeSig.Store(true)
+
+	var ghSrv *httptest.Server
+	ghSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			assets := []ghReleaseAsset{
+				{
+					Name:               "litecode-linux-amd64",
+					Size:               int64(len(newPayload)),
+					BrowserDownloadURL: ghSrv.URL + "/dl/litecode-linux-amd64",
+				},
+				{
+					Name:               "checksums.txt",
+					BrowserDownloadURL: ghSrv.URL + "/dl/checksums.txt",
+				},
+			}
+			if includeSig.Load() {
+				assets = append(assets, ghReleaseAsset{
+					Name:               "checksums.txt.sig",
+					BrowserDownloadURL: ghSrv.URL + "/dl/checksums.txt.sig",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(ghRelease{
+				TagName: "v0.2.0",
+				HTMLURL: ghSrv.URL + "/releases/tag/v0.2.0",
+				Assets:  assets,
+			})
+		case "/dl/checksums.txt":
+			if tamperChecksums.Load() {
+				_, _ = w.Write([]byte(strings.Replace(checksumsBody, goodHash, strings.Repeat("a", 64), 1)))
+				return
+			}
+			_, _ = w.Write([]byte(checksumsBody))
+		case "/dl/checksums.txt.sig":
+			_, _ = w.Write([]byte(sigHex))
+		case "/dl/litecode-linux-amd64":
+			binDownloads.Add(1)
+			_, _ = w.Write(newPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ghSrv.Close()
+
+	u := &updater{
+		apiURL:            ghSrv.URL + "/releases/latest",
+		goos:              "linux",
+		goarch:            "amd64",
+		versionFn:         func() string { return "0.1.5" },
+		exePathFn:         func() (string, error) { return fakeExe, nil },
+		allowInsecureHTTP: true,
+		cacheTTL:          time.Minute,
+		releasePubKey:     pub,
+	}
+
+	// 1. Missing .sig -> Check reports CanSelfUpdate=false, Apply fails before downloading binary.
+	includeSig.Store(false)
+	stNoSig, err := u.Check(context.Background(), true)
+	if err != nil {
+		t.Fatalf("Check without sig: %v", err)
+	}
+	if stNoSig.CanSelfUpdate || !strings.Contains(stNoSig.ReadOnlyReason, "checksums.txt.sig") {
+		t.Fatalf("expected CanSelfUpdate=false due to missing sig, got %+v", stNoSig)
+	}
+	if _, err := u.Apply(context.Background(), false); err == nil || !strings.Contains(err.Error(), "checksums.txt.sig") {
+		t.Fatalf("expected missing sig error, got %v", err)
+	}
+	if binDownloads.Load() != 0 {
+		t.Fatalf("binary should not be downloaded when sig is missing")
+	}
+
+	// 2. Tampered checksums.txt -> Apply fails signature verification before downloading binary.
+	includeSig.Store(true)
+	tamperChecksums.Store(true)
+	if _, err := u.Apply(context.Background(), false); err == nil || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("expected signature verification error, got %v", err)
+	}
+	if binDownloads.Load() != 0 {
+		t.Fatalf("binary should not be downloaded when signature verification fails")
+	}
+
+	// 3. Valid .sig -> Apply succeeds and replaces binary.
+	tamperChecksums.Store(false)
+	res, err := u.Apply(context.Background(), false)
+	if err != nil {
+		t.Fatalf("Apply with valid sig: %v", err)
+	}
+	if !res.Updated || res.Version != "0.2.0" {
+		t.Fatalf("unexpected apply response: %+v", res)
+	}
+	got, _ := os.ReadFile(fakeExe)
+	if string(got) != string(newPayload) {
+		t.Fatalf("binary = %q, want %q", string(got), string(newPayload))
 	}
 }

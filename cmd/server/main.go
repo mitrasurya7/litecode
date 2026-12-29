@@ -30,7 +30,7 @@ const (
 )
 
 func main() {
-	addr := flag.String("addr", ":27480", "HTTP listen address (non-loopback requests require Bearer token; use 127.0.0.1:27480 for loopback-only)")
+	addr := flag.String("addr", "127.0.0.1:27480", "HTTP listen address (default loopback-only; use -addr :27480 to bind all interfaces for LAN access)")
 	dbPath := flag.String("db", defaultDBPath(), "SQLite database path")
 	openApp := flag.Bool("open", false, "Open LiteCode in a maximized standalone browser window (auto-exits when closed)")
 	fullscreen := flag.Bool("fullscreen", false, "Launch in fullscreen mode (implies -open)")
@@ -129,6 +129,9 @@ func main() {
 
 	ptyMgr := pty.NewManager()
 	handler := api.New(store, ptyMgr, web.Handler())
+	if err := handler.EnableLoopbackAuth(filepath.Dir(*dbPath)); err != nil {
+		log.Fatalf("enable loopback auth: %v", err)
+	}
 	if effectiveRemoteToken != "" {
 		handler.SetRemoteToken(effectiveRemoteToken)
 	}
@@ -370,37 +373,55 @@ func runPairingCLI(addr, dbPath, overrideToken, publicURL string) error {
 	// in-memory remote token stays in sync without requiring a restart.
 	if probeURL := buildListenURL(addr, nil); probeURL != "" && isLiteCodeHealthy(probeURL) {
 		client := &http.Client{Timeout: 3 * time.Second}
-		resp, err := client.Get(strings.TrimRight(probeURL, "/") + "/api/remote/pairing")
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var info api.RemotePairingInfo
-				if decErr := json.NewDecoder(resp.Body).Decode(&info); decErr == nil {
-					if !info.Enabled {
-						body := "{}"
-						if publicURL != "" {
-							b, _ := json.Marshal(map[string]string{"url": publicURL})
-							body = string(b)
+		localToken := ""
+		if rawTok, err := os.ReadFile(filepath.Join(filepath.Dir(dbPath), "runtime.token")); err == nil {
+			localToken = strings.TrimSpace(string(rawTok))
+		}
+		getReq, reqErr := http.NewRequest(http.MethodGet, strings.TrimRight(probeURL, "/")+"/api/remote/pairing", nil)
+		if reqErr == nil {
+			if localToken != "" {
+				getReq.Header.Set("X-LiteCode-Local-Token", localToken)
+			}
+			resp, err := client.Do(getReq)
+			if err == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					var info api.RemotePairingInfo
+					if decErr := json.NewDecoder(resp.Body).Decode(&info); decErr == nil {
+						if !info.Enabled {
+							body := "{}"
+							if publicURL != "" {
+								b, _ := json.Marshal(map[string]string{"url": publicURL})
+								body = string(b)
+							}
+							postReq, postReqErr := http.NewRequest(
+								http.MethodPost,
+								strings.TrimRight(probeURL, "/")+"/api/remote/token",
+								strings.NewReader(body),
+							)
+							if postReqErr != nil {
+								return fmt.Errorf("generate remote token: %w", postReqErr)
+							}
+							postReq.Header.Set("Content-Type", "application/json")
+							if localToken != "" {
+								postReq.Header.Set("X-LiteCode-Local-Token", localToken)
+							}
+							postResp, postErr := client.Do(postReq)
+							if postErr != nil {
+								return fmt.Errorf("generate remote token: %w", postErr)
+							}
+							defer postResp.Body.Close()
+							if postResp.StatusCode != http.StatusOK {
+								return fmt.Errorf("generate remote token: server returned %d", postResp.StatusCode)
+							}
+							if err := json.NewDecoder(postResp.Body).Decode(&info); err != nil {
+								return err
+							}
 						}
-						postResp, postErr := client.Post(
-							strings.TrimRight(probeURL, "/")+"/api/remote/token",
-							"application/json",
-							strings.NewReader(body),
-						)
-						if postErr != nil {
-							return fmt.Errorf("generate remote token: %w", postErr)
-						}
-						defer postResp.Body.Close()
-						if postResp.StatusCode != http.StatusOK {
-							return fmt.Errorf("generate remote token: server returned %d", postResp.StatusCode)
-						}
-						if err := json.NewDecoder(postResp.Body).Decode(&info); err != nil {
-							return err
-						}
+						enc := json.NewEncoder(os.Stdout)
+						enc.SetIndent("", "  ")
+						return enc.Encode(info)
 					}
-					enc := json.NewEncoder(os.Stdout)
-					enc.SetIndent("", "  ")
-					return enc.Encode(info)
 				}
 			}
 		}

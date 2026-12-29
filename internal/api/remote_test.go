@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"litecode/internal/db"
 	"litecode/internal/pty"
@@ -230,5 +231,121 @@ func TestRemoteTokenFlagOverride(t *testing.T) {
 	}
 	if info.Source != "flag" || info.Token != "flag-secret-token" || info.URL != "https://my.ts.net" {
 		t.Fatalf("unexpected pairing info: %+v", info)
+	}
+}
+
+func TestRemoteAuthRateLimitingAndEviction(t *testing.T) {
+	srv, _ := newTestRemoteServer(t)
+	srv.SetRemoteToken("super-secret-token")
+
+	// 5 failed attempts from IP A -> 401 Unauthorized.
+	for i := 0; i < maxAuthFailuresPerWindow; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+		req.Host = "laptop.tail1234.ts.net"
+		req.RemoteAddr = "203.0.113.10:12345"
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	// 6th attempt -> 429 Too Many Requests with Retry-After: 60, even with valid token.
+	limitedReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	limitedReq.Host = "laptop.tail1234.ts.net"
+	limitedReq.RemoteAddr = "203.0.113.10:12345"
+	limitedReq.Header.Set("Authorization", "Bearer super-secret-token")
+	limitedRec := httptest.NewRecorder()
+	srv.ServeHTTP(limitedRec, limitedReq)
+	if limitedRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests, got %d", limitedRec.Code)
+	}
+	if limitedRec.Header().Get("Retry-After") != "60" {
+		t.Fatalf("expected Retry-After: 60, got %q", limitedRec.Header().Get("Retry-After"))
+	}
+
+	// Different IP via Tailscale Serve X-Forwarded-For is unaffected.
+	otherReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	otherReq.Host = "127.0.0.1:27480"
+	otherReq.RemoteAddr = "127.0.0.1:54321"
+	otherReq.Header.Set("X-Forwarded-For", "100.64.0.99")
+	otherReq.Header.Set("Authorization", "Bearer super-secret-token")
+	otherRec := httptest.NewRecorder()
+	srv.ServeHTTP(otherRec, otherReq)
+	if otherRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for other IP, got %d", otherRec.Code)
+	}
+
+	// Window expiry unblocks the IP.
+	srv.authLimiter.mu.Lock()
+	srv.authLimiter.entries["203.0.113.10"].windowStart = time.Now().Add(-2 * time.Minute)
+	srv.authLimiter.mu.Unlock()
+
+	unblockedReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	unblockedReq.Host = "laptop.tail1234.ts.net"
+	unblockedReq.RemoteAddr = "203.0.113.10:12345"
+	unblockedReq.Header.Set("Authorization", "Bearer super-secret-token")
+	unblockedRec := httptest.NewRecorder()
+	srv.ServeHTTP(unblockedRec, unblockedReq)
+	if unblockedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after window expiry, got %d", unblockedRec.Code)
+	}
+
+	// Bounded map size: > 256 distinct IPs never exceed maxAuthRateLimitIPs.
+	now := time.Now()
+	for i := 0; i < maxAuthRateLimitIPs+20; i++ {
+		ip := netIPForTest(i)
+		srv.authLimiter.recordFailure(ip, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	srv.authLimiter.mu.Lock()
+	count := len(srv.authLimiter.entries)
+	srv.authLimiter.mu.Unlock()
+	if count > maxAuthRateLimitIPs {
+		t.Fatalf("rate limiter map grew to %d, want <= %d", count, maxAuthRateLimitIPs)
+	}
+}
+
+func netIPForTest(i int) string {
+	return "198.51." + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + "." + string(rune('0'+i%10))
+}
+
+func TestCrossOriginLoopbackDoesNotTriggerRateLimit(t *testing.T) {
+	srv, _ := newTestRemoteServer(t)
+	srv.SetRemoteToken("super-secret-token")
+
+	// Cross-site POSTs to loopback with a remote token enabled must return 403
+	// immediately without incrementing authLimiter for 127.0.0.1.
+	for i := 0; i < maxAuthFailuresPerWindow+2; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/settings", nil)
+		req.Host = "127.0.0.1:27480"
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("Origin", "https://evil.com")
+		req.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("attempt %d: expected 403, got %d", i, rec.Code)
+		}
+	}
+
+	// Subsequent valid Bearer request from 127.0.0.1 must still succeed (not 429).
+	okReq := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	okReq.Host = "laptop.tail1234.ts.net"
+	okReq.RemoteAddr = "127.0.0.1:54321"
+	okReq.Header.Set("Authorization", "Bearer super-secret-token")
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after cross-origin rejections, got %d", okRec.Code)
+	}
+}
+
+func TestExtractRemoteClientIPRightmostXFF(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.10, ")
+	if got := extractRemoteClientIP(req); got != "203.0.113.10" {
+		t.Fatalf("expected rightmost XFF IP 203.0.113.10, got %q", got)
 	}
 }

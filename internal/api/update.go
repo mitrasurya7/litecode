@@ -2,8 +2,11 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,6 +29,11 @@ import (
 // Version is the semantic version of this LiteCode build. Release builds
 // override it via -ldflags "-X litecode/internal/api.Version=x.y.z".
 var Version = "0.1.9"
+
+// ReleasePublicKeyHex is an optional hex-encoded Ed25519 public key used to
+// verify checksums.txt.sig before applying self-updates. Release builds can
+// embed it via -ldflags "-X litecode/internal/api.ReleasePublicKeyHex=<64-hex>".
+var ReleasePublicKeyHex = ""
 
 const (
 	defaultReleaseAPIURL = "https://api.github.com/repos/mitrasurya7/litecode/releases/latest"
@@ -168,6 +176,8 @@ type updater struct {
 	runPrivCmdFn      func(ctx context.Context, name string, args ...string) ([]byte, error)
 	allowInsecureHTTP bool
 	cacheTTL          time.Duration
+	releasePubKey     ed25519.PublicKey
+	releasePubKeyErr  error
 
 	exeOnce sync.Once
 	exeCap  exeCapabilities
@@ -188,7 +198,7 @@ func defaultRunPrivCmd(ctx context.Context, name string, args ...string) ([]byte
 }
 
 func newUpdater() *updater {
-	return &updater{
+	u := &updater{
 		apiURL:       defaultReleaseAPIURL,
 		goos:         runtime.GOOS,
 		goarch:       runtime.GOARCH,
@@ -198,6 +208,15 @@ func newUpdater() *updater {
 		runPrivCmdFn: defaultRunPrivCmd,
 		cacheTTL:     defaultUpdateCache,
 	}
+	if hexKey := strings.TrimSpace(ReleasePublicKeyHex); hexKey != "" {
+		pub, err := hex.DecodeString(hexKey)
+		if err != nil || len(pub) != ed25519.PublicKeySize {
+			u.releasePubKeyErr = errors.New("invalid ReleasePublicKeyHex configuration")
+		} else {
+			u.releasePubKey = ed25519.PublicKey(pub)
+		}
+	}
+	return u
 }
 
 func (u *updater) lookPath(file string) (string, error) {
@@ -439,6 +458,7 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 	var binAsset *ghReleaseAsset
 	var debAsset *ghReleaseAsset
 	var checksumsAsset *ghReleaseAsset
+	var checksumsSigAsset *ghReleaseAsset
 	debSuffix := "_" + u.goarch + ".deb"
 	for i := range rel.Assets {
 		a := &rel.Assets[i]
@@ -447,6 +467,8 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 			binAsset = a
 		case a.Name == "checksums.txt":
 			checksumsAsset = a
+		case a.Name == "checksums.txt.sig":
+			checksumsSigAsset = a
 		case u.goos == "linux" && strings.HasSuffix(a.Name, debSuffix):
 			if debURL := strings.TrimSpace(a.BrowserDownloadURL); u.validateDownloadURL(debURL) == nil {
 				st.DebURL = debURL
@@ -465,6 +487,9 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 	}
 
 	switch {
+	case u.releasePubKeyErr != nil:
+		st.CanSelfUpdate = false
+		st.ReadOnlyReason = u.releasePubKeyErr.Error()
 	case !capInfo.writable && !capInfo.canElevate:
 		st.CanSelfUpdate = false
 		st.ReadOnlyReason = capInfo.reason
@@ -474,6 +499,9 @@ func (u *updater) buildStatus(rel *ghRelease) UpdateStatus {
 	case checksumsAsset == nil:
 		st.CanSelfUpdate = false
 		st.ReadOnlyReason = "Release does not include checksums.txt for SHA-256 verification."
+	case len(u.releasePubKey) == ed25519.PublicKeySize && checksumsSigAsset == nil:
+		st.CanSelfUpdate = false
+		st.ReadOnlyReason = "Release does not include checksums.txt.sig for Ed25519 signature verification."
 	default:
 		st.CanSelfUpdate = true
 		st.RequiresElevation = !capInfo.writable && capInfo.canElevate
@@ -521,7 +549,7 @@ func (u *updater) Check(ctx context.Context, force bool) (UpdateStatus, error) {
 	return st, nil
 }
 
-func (u *updater) fetchChecksums(ctx context.Context, downloadURL string) (map[string]string, error) {
+func (u *updater) fetchURLBytes(ctx context.Context, downloadURL, label string, maxBytes int64) ([]byte, error) {
 	if err := u.validateDownloadURL(downloadURL); err != nil {
 		return nil, err
 	}
@@ -533,13 +561,68 @@ func (u *updater) fetchChecksums(ctx context.Context, downloadURL string) (map[s
 
 	resp, err := u.httpClient(30 * time.Second).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("download checksums.txt: %w", err)
+		return nil, fmt.Errorf("download %s: %w", label, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("checksums.txt returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s returned HTTP %d", label, resp.StatusCode)
 	}
-	return parseChecksums(io.LimitReader(resp.Body, maxChecksumsBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", label, err)
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum allowed size", label)
+	}
+	return data, nil
+}
+
+func verifyChecksumsSignature(pub ed25519.PublicKey, checksumsData, sigData []byte) error {
+	if len(pub) != ed25519.PublicKeySize {
+		return errors.New("invalid Ed25519 public key")
+	}
+	var sig []byte
+	if len(sigData) == ed25519.SignatureSize {
+		sig = sigData
+	} else {
+		var cleaned strings.Builder
+		scanner := bufio.NewScanner(bytes.NewReader(sigData))
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			cleaned.WriteString(line)
+		}
+		if err := scanner.Err(); err != nil {
+			return fmt.Errorf("read checksums signature: %w", err)
+		}
+		s := strings.TrimSpace(cleaned.String())
+		if s == "" {
+			return errors.New("empty checksums signature")
+		}
+		if decoded, err := hex.DecodeString(s); err == nil && len(decoded) == ed25519.SignatureSize {
+			sig = decoded
+		} else if decoded, err := base64.StdEncoding.DecodeString(s); err == nil && len(decoded) == ed25519.SignatureSize {
+			sig = decoded
+		} else if decoded, err := base64.RawStdEncoding.DecodeString(s); err == nil && len(decoded) == ed25519.SignatureSize {
+			sig = decoded
+		} else {
+			return errors.New("invalid Ed25519 signature encoding or length")
+		}
+	}
+	if !ed25519.Verify(pub, checksumsData, sig) {
+		return errors.New("checksums.txt Ed25519 signature verification failed")
+	}
+	return nil
+}
+
+func (u *updater) fetchChecksums(ctx context.Context, downloadURL string) (map[string]string, error) {
+	data, err := u.fetchURLBytes(ctx, downloadURL, "checksums.txt", maxChecksumsBytes)
+	if err != nil {
+		return nil, err
+	}
+	return parseChecksums(bytes.NewReader(data))
 }
 
 func parseChecksums(r io.Reader) (map[string]string, error) {
@@ -584,6 +667,10 @@ func (u *updater) Apply(ctx context.Context, background bool) (UpdateApplyRespon
 		return UpdateApplyResponse{}, errUpdateInProgress
 	}
 	defer u.applying.Store(false)
+
+	if u.releasePubKeyErr != nil {
+		return UpdateApplyResponse{}, u.releasePubKeyErr
+	}
 
 	cur := normalizeVersion(u.versionFn())
 	u.mu.Lock()
@@ -636,6 +723,7 @@ func (u *updater) Apply(ctx context.Context, background bool) (UpdateApplyRespon
 	var binAsset *ghReleaseAsset
 	var debAsset *ghReleaseAsset
 	var checksumsAsset *ghReleaseAsset
+	var checksumsSigAsset *ghReleaseAsset
 	for i := range rel.Assets {
 		a := &rel.Assets[i]
 		switch {
@@ -643,6 +731,8 @@ func (u *updater) Apply(ctx context.Context, background bool) (UpdateApplyRespon
 			binAsset = a
 		case a.Name == "checksums.txt":
 			checksumsAsset = a
+		case a.Name == "checksums.txt.sig":
+			checksumsSigAsset = a
 		case u.goos == "linux" && strings.HasSuffix(a.Name, debSuffix):
 			if u.validateDownloadURL(a.BrowserDownloadURL) == nil {
 				debAsset = a
@@ -661,11 +751,27 @@ func (u *updater) Apply(ctx context.Context, background bool) (UpdateApplyRespon
 	if checksumsAsset == nil {
 		return UpdateApplyResponse{}, fmt.Errorf("release v%s is missing checksums.txt", latest)
 	}
+	if len(u.releasePubKey) == ed25519.PublicKeySize && checksumsSigAsset == nil {
+		return UpdateApplyResponse{}, fmt.Errorf("release v%s is missing checksums.txt.sig", latest)
+	}
 	if targetAsset.Size > maxUpdateAssetBytes {
 		return UpdateApplyResponse{}, fmt.Errorf("release asset %s exceeds maximum allowed size", targetAsset.Name)
 	}
 
-	checksums, err := u.fetchChecksums(ctx, checksumsAsset.BrowserDownloadURL)
+	checksumsData, err := u.fetchURLBytes(ctx, checksumsAsset.BrowserDownloadURL, "checksums.txt", maxChecksumsBytes)
+	if err != nil {
+		return UpdateApplyResponse{}, err
+	}
+	if len(u.releasePubKey) == ed25519.PublicKeySize {
+		sigData, err := u.fetchURLBytes(ctx, checksumsSigAsset.BrowserDownloadURL, "checksums.txt.sig", maxChecksumsBytes)
+		if err != nil {
+			return UpdateApplyResponse{}, err
+		}
+		if err := verifyChecksumsSignature(u.releasePubKey, checksumsData, sigData); err != nil {
+			return UpdateApplyResponse{}, err
+		}
+	}
+	checksums, err := parseChecksums(bytes.NewReader(checksumsData))
 	if err != nil {
 		return UpdateApplyResponse{}, err
 	}
