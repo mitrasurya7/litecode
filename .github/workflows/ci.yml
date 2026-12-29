@@ -8,7 +8,11 @@ on:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,8 +32,26 @@ jobs:
           npm --prefix web ci
           npm --prefix web run build
 
-      - name: Run Go tests
+      - name: Run Go tests (Unix)
+        if: runner.os != 'Windows'
         run: go test -race ./...
 
-      - name: Build server binary
+      - name: Run Go tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./...
+
+      - name: Build server binary (Unix)
+        if: runner.os != 'Windows'
         run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/litecode ./cmd/server
+
+      - name: Build server binary (Windows)
+        if: runner.os == 'Windows'
+        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/litecode.exe ./cmd/server
+        shell: pwsh
+
+      - name: Enforce performance budgets
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          LITECODE_BIN: bin/litecode
+          MAX_STARTUP_MS: 200
+        run: ./scripts/check-budgets.sh
