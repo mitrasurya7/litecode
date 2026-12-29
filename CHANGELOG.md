@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- Loopback CSRF protection, remote auth rate limiting, and Ed25519 signature verification for self-updates.
+- AES-256-GCM secret encryption at rest, versioned SQLite schema migrations, and event log compaction.
+- Safe git staging, checkpoints, merge checks, worktree bootstrap, and orphan worktree garbage collection.
+- OS sandbox wrapper for agent PTY processes, performance budget gate script (`scripts/check-budgets.sh`), and multi-OS CI matrix.
+- Expanded `litecode_browser` MCP actions (`click`, `fill`, `press_key`, `scroll`, `wait_for`, `eval`, `snapshot`, `set_viewport`, `console`, `network`) with serialized CDP execution, viewport clamping, and UTF-8-safe output truncation.
+- Support for selecting `agent_command` and `model_id` in sub-agent spawn proposals and CLI availability checks.
+
+### Fixed
+
+- Release workflow now checks the GitHub Release instead of the git tag before skipping publication.
+- Ordered list numbering in `MarkdownMessage` when items are interrupted by nested sub-bullets (`<ol start={...}>`).
+- Live browser CDP reliability: `Page.navigate` error handling, special key codes, `contenteditable` support, single-WebSocket `wait_for`, visible-element filtering, and clean Chromium shutdown wait.
+
 ## [0.1.9] - 2026-12-28
 
 ### Added
@@ -107,7 +124,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/mitrasurya7/litecode/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/mitrasurya7/litecode/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/mitrasurya7/litecode/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/mitrasurya7/litecode/compare/v0.1.6...v0.1.7

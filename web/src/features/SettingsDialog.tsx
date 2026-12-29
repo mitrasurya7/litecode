@@ -464,7 +464,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.1.9';
+  const currentVersion = status?.current_version || '0.2.0';
 
   return (
     <div className="space-y-4 text-[13px]">
