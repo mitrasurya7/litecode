@@ -264,10 +264,15 @@ func TestStartupWorktreeGCRetentionPolicy(t *testing.T) {
 		t.Fatalf("CreateWorkspace: %v", err)
 	}
 
-	// 1. Old clean completed session -> should be pruned after retention elapses.
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+
+	// 1. Old clean completed session (> 7 days) -> should be pruned.
 	oldCleanWT := filepath.Join(repoDir, ".litecode", "worktrees", "old-clean")
 	if err := git.WorktreeAdd(context.Background(), repoDir, oldCleanWT, "litecode/old-clean"); err != nil {
 		t.Fatalf("WorktreeAdd old-clean: %v", err)
+	}
+	if err := os.Chtimes(oldCleanWT, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes old-clean: %v", err)
 	}
 	if _, err := store.CreateSession(context.Background(), db.Session{
 		ID:           "old-clean",
@@ -277,17 +282,21 @@ func TestStartupWorktreeGCRetentionPolicy(t *testing.T) {
 		WorktreePath: oldCleanWT,
 		AgentCommand: "echo done",
 		Status:       "completed",
+		CreatedAt:    oldTime,
 	}); err != nil {
 		t.Fatalf("CreateSession old-clean: %v", err)
 	}
 
-	// 2. Old dirty completed session -> must NOT be pruned (uncommitted changes).
+	// 2. Old dirty completed session (> 7 days) -> must NOT be pruned (uncommitted changes).
 	oldDirtyWT := filepath.Join(repoDir, ".litecode", "worktrees", "old-dirty")
 	if err := git.WorktreeAdd(context.Background(), repoDir, oldDirtyWT, "litecode/old-dirty"); err != nil {
 		t.Fatalf("WorktreeAdd old-dirty: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(oldDirtyWT, "wip.txt"), []byte("wip\n"), 0o644); err != nil {
 		t.Fatalf("write wip.txt: %v", err)
+	}
+	if err := os.Chtimes(oldDirtyWT, oldTime, oldTime); err != nil {
+		t.Fatalf("Chtimes old-dirty: %v", err)
 	}
 	if _, err := store.CreateSession(context.Background(), db.Session{
 		ID:           "old-dirty",
@@ -297,12 +306,10 @@ func TestStartupWorktreeGCRetentionPolicy(t *testing.T) {
 		WorktreePath: oldDirtyWT,
 		AgentCommand: "echo done",
 		Status:       "completed",
+		CreatedAt:    oldTime,
 	}); err != nil {
 		t.Fatalf("CreateSession old-dirty: %v", err)
 	}
-
-	// Wait so old-clean & old-dirty age past a 50ms retention window.
-	time.Sleep(80 * time.Millisecond)
 
 	// 3. Fresh clean completed session -> must NOT be pruned yet.
 	freshCleanWT := filepath.Join(repoDir, ".litecode", "worktrees", "fresh-clean")
@@ -327,7 +334,7 @@ func TestStartupWorktreeGCRetentionPolicy(t *testing.T) {
 		t.Fatalf("WorktreeAdd orphan-ret: %v", err)
 	}
 
-	orphans, completed, err := apiSrv.RunStartupWorktreeGC(context.Background(), 50*time.Millisecond)
+	orphans, completed, err := apiSrv.RunStartupWorktreeGC(context.Background(), DefaultCompletedWorktreeRetention)
 	if err != nil {
 		t.Fatalf("RunStartupWorktreeGC: %v", err)
 	}

@@ -203,11 +203,20 @@ func (s *Store) CreateSession(ctx context.Context, sess Session) (Session, error
 	if sess.ParentSessionID != "" {
 		parentID = sql.NullString{String: sess.ParentSessionID, Valid: true}
 	}
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.ModelID, sess.Status,
-	)
+	var err error
+	if !sess.CreatedAt.IsZero() {
+		_, err = s.db.ExecContext(ctx,
+			`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.ModelID, sess.Status, sess.CreatedAt.UTC().Format("2006-01-02 15:04:05"),
+		)
+	} else {
+		_, err = s.db.ExecContext(ctx,
+			`INSERT INTO sessions (id, workspace_id, parent_session_id, role, repo_subpath, title, branch_name, worktree_path, agent_command, model_id, status)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			sess.ID, sess.WorkspaceID, parentID, sess.Role, sess.RepoSubpath, sess.Title, sess.BranchName, sess.WorktreePath, sess.AgentCommand, sess.ModelID, sess.Status,
+		)
+	}
 	if err != nil {
 		return Session{}, fmt.Errorf("insert session: %w", err)
 	}

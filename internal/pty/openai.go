@@ -379,6 +379,7 @@ func resolveInWorkDir(workDir, reqPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace root: %w", err)
 	}
+	origAbsRoot := absRoot
 	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
 		absRoot = realRoot
 	}
@@ -390,9 +391,12 @@ func resolveInWorkDir(workDir, reqPath string) (string, error) {
 		candidate = filepath.Clean(filepath.Join(absRoot, reqPath))
 	}
 
-	// Ensure lexical containment before touching the filesystem.
+	// Ensure lexical containment before touching the filesystem (accept either
+	// the original or symlink-resolved root, e.g. /var vs /private/var on macOS).
 	if err := checkContained(absRoot, candidate); err != nil {
-		return "", err
+		if origAbsRoot == absRoot || checkContained(origAbsRoot, candidate) != nil {
+			return "", err
+		}
 	}
 
 	// Also verify symlink containment using the deepest existing ancestor.

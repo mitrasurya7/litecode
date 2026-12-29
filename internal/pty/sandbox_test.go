@@ -117,6 +117,7 @@ func TestWrapSandboxedCommand_MacOSExecAndEscaping(t *testing.T) {
 	worktree := t.TempDir()
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	gnupgDir := filepath.Join(fakeHome, ".gnupg")
 	if err := os.MkdirAll(gnupgDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -143,8 +144,8 @@ func TestWrapSandboxedCommand_MacOSExecAndEscaping(t *testing.T) {
 		"(version 1)",
 		"(allow default)",
 		"(deny file-write*)",
-		`(subpath "` + worktree + `")`,
-		`(deny file-read* (subpath "` + gnupgDir + `"))`,
+		`(subpath "` + escapeSBPLString(worktree) + `")`,
+		`(deny file-read* (subpath "` + escapeSBPLString(gnupgDir) + `")`,
 		"(deny network*)",
 	} {
 		if !strings.Contains(profile, substr) {
@@ -182,6 +183,7 @@ func TestWrapSandboxedCommand_SymlinkedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	realSSH := filepath.Join(base, "real-ssh")
 	if err := os.MkdirAll(realSSH, 0o700); err != nil {
@@ -212,10 +214,10 @@ func TestWrapSandboxedCommand_SymlinkedPaths(t *testing.T) {
 	}
 	profile := sbplArgs[1]
 	for _, want := range []string{
-		`(subpath "` + linkWorktree + `")`,
-		`(subpath "` + resolvedWorktree + `")`,
-		`(subpath "` + linkSSH + `")`,
-		`(subpath "` + resolvedSSH + `")`,
+		`(subpath "` + escapeSBPLString(linkWorktree) + `")`,
+		`(subpath "` + escapeSBPLString(resolvedWorktree) + `")`,
+		`(subpath "` + escapeSBPLString(linkSSH) + `")`,
+		`(subpath "` + escapeSBPLString(resolvedSSH) + `")`,
 	} {
 		if !strings.Contains(profile, want) {
 			t.Errorf("SBPL profile missing %q:\n%s", want, profile)
