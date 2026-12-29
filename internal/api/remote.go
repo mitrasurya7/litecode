@@ -404,13 +404,31 @@ func extractRemoteClientIP(r *http.Request) string {
 	return host
 }
 
+func isTopLevelSPANavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackHost(u.Hostname()) {
+			return false
+		}
+	}
+	secMode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+	secDest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+	return secMode == "navigate" && (secDest == "" || secDest == "document")
+}
+
 // requestGuard allows direct loopback requests without Bearer auth (enforcing
 // opt-in CSRF + boot-cookie protection when enabled), and allows remote requests
 // (e.g. via Tailscale Serve) only when a valid Bearer token is presented.
 func (s *Server) requestGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if isNonProxiedLoopback(r) {
-			if !allowLocalOrigin(r) {
+			if !allowLocalOrigin(r) && !isTopLevelSPANavigation(r) {
 				writeError(w, http.StatusForbidden, "forbidden: cross-origin request")
 				return
 			}

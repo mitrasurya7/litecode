@@ -52,6 +52,54 @@ func TestSecFetchSiteGuard(t *testing.T) {
 	}
 }
 
+func TestTopLevelSPANavigationCrossSiteAllowed(t *testing.T) {
+	store, err := db.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	spa := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("<html>ok</html>"))
+	})
+	srv := New(store, pty.NewManager(), spa)
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		secSite string
+		secMode string
+		secDest string
+		origin  string
+		want    int
+	}{
+		{"wails redirect GET /", http.MethodGet, "/", "cross-site", "navigate", "document", "", http.StatusOK},
+		{"wails redirect HEAD /", http.MethodHead, "/", "cross-site", "navigate", "document", "", http.StatusOK},
+		{"iframe blocked", http.MethodGet, "/", "cross-site", "navigate", "iframe", "", http.StatusForbidden},
+		{"non-navigate blocked", http.MethodGet, "/", "cross-site", "cors", "empty", "", http.StatusForbidden},
+		{"api navigate blocked", http.MethodGet, "/api/health", "cross-site", "navigate", "document", "", http.StatusForbidden},
+		{"POST navigate blocked", http.MethodPost, "/", "cross-site", "navigate", "document", "", http.StatusForbidden},
+		{"evil origin blocked", http.MethodGet, "/", "cross-site", "navigate", "document", "https://evil.example", http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newLocalRequest(tc.method, tc.path, nil)
+			req.Header.Set("Sec-Fetch-Site", tc.secSite)
+			req.Header.Set("Sec-Fetch-Mode", tc.secMode)
+			req.Header.Set("Sec-Fetch-Dest", tc.secDest)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("%s: got %d, want %d (body=%s)", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestCSRFEndpointWithoutEnforcement(t *testing.T) {
 	srv := newTestCSRFServer(t)
 
