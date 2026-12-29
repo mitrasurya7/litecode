@@ -149,6 +149,19 @@ func main() {
 		}
 	}
 
+	// Run orphan & stale completed worktree GC asynchronously so server startup stays fast.
+	gcCtx, gcCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer gcCancel()
+	go func() {
+		defer gcCancel()
+		orphans, completed, err := handler.RunStartupWorktreeGC(gcCtx, api.DefaultCompletedWorktreeRetention)
+		if err != nil {
+			log.Printf("startup worktree GC finished with errors (orphans=%d, completed=%d): %v", orphans, completed, err)
+		} else if orphans > 0 || completed > 0 {
+			log.Printf("startup worktree GC pruned %d orphan and %d stale completed worktree(s)", orphans, completed)
+		}
+	}()
+
 	autoShutdown := make(chan struct{})
 	var shutdownOnce sync.Once
 	triggerAutoShutdown := func() {

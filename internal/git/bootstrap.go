@@ -22,12 +22,13 @@ type BootstrapConfig struct {
 
 // PruneOrphanWorktrees scans <repoPath>/.litecode/worktrees/* and removes worktrees,
 // branches (litecode/<id>, litecode/sub-<id>), and checkpoint refs not in activeSessionIDs.
+// Supports both single-repo workspaces and multi-repo parent folders (sub-repos).
 func PruneOrphanWorktrees(ctx context.Context, repoPath string, activeSessionIDs map[string]bool) ([]string, error) {
 	worktreesDir := filepath.Join(repoPath, ".litecode", "worktrees")
 	entries, err := os.ReadDir(worktreesDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			_, _ = run(ctx, repoPath, "worktree", "prune")
+			pruneWorktreeMetadata(ctx, repoPath)
 			return nil, nil
 		}
 		return nil, err
@@ -47,22 +48,57 @@ func PruneOrphanWorktrees(ctx context.Context, repoPath string, activeSessionIDs
 			continue
 		}
 		wtPath := filepath.Join(worktreesDir, id)
-		if err := WorktreeRemove(ctx, repoPath, wtPath, "litecode/"+id); err != nil && firstErr == nil {
+		origin := resolveWorktreeOriginRepo(wtPath, repoPath)
+		if err := WorktreeRemove(ctx, origin, wtPath, "litecode/"+id); err != nil && firstErr == nil {
 			firstErr = err
 		}
-		if _, err := run(ctx, repoPath, "branch", "-D", "litecode/sub-"+id); err != nil {
+		if _, err := run(ctx, origin, "branch", "-D", "litecode/sub-"+id); err != nil {
 			if !strings.Contains(err.Error(), "not found") && firstErr == nil {
 				firstErr = err
 			}
 		}
-		if err := DeleteSessionCheckpoints(ctx, repoPath, id); err != nil && firstErr == nil {
+		if err := DeleteSessionCheckpoints(ctx, origin, id); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		pruned = append(pruned, id)
 	}
 
-	_, _ = run(ctx, repoPath, "worktree", "prune")
+	pruneWorktreeMetadata(ctx, repoPath)
 	return pruned, firstErr
+}
+
+// resolveWorktreeOriginRepo reads <wtPath>/.git ("gitdir: <origin>/.git/worktrees/<name>")
+// to find the owning repository, falling back to fallbackRepo.
+func resolveWorktreeOriginRepo(wtPath, fallbackRepo string) string {
+	data, err := os.ReadFile(filepath.Join(wtPath, ".git"))
+	if err != nil {
+		return fallbackRepo
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return fallbackRepo
+	}
+	gitdir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitdir == "" {
+		return fallbackRepo
+	}
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Clean(filepath.Join(wtPath, gitdir))
+	}
+	slash := filepath.ToSlash(gitdir)
+	if idx := strings.Index(slash, "/.git/worktrees/"); idx > 0 {
+		return filepath.FromSlash(slash[:idx])
+	}
+	return fallbackRepo
+}
+
+func pruneWorktreeMetadata(ctx context.Context, repoPath string) {
+	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err == nil {
+		_, _ = run(ctx, repoPath, "worktree", "prune")
+	}
+	for _, sub := range DiscoverSubRepos(ctx, repoPath) {
+		_, _ = run(ctx, filepath.Join(repoPath, sub), "worktree", "prune")
+	}
 }
 
 // RunWorktreeBootstrap reads optional <repoPath>/.litecode.json, validates all paths,

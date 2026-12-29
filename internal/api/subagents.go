@@ -205,6 +205,10 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 		if err := git.WorktreeAddFrom(ctx, originRepo, worktreePath, branchName, baseRef); err != nil {
 			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("create sub-agent worktree: %w", err)
 		}
+		if err := git.RunWorktreeBootstrap(ctx, originRepo, worktreePath); err != nil {
+			_ = git.WorktreeRemove(ctx, originRepo, worktreePath, branchName)
+			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("bootstrap sub-agent worktree: %w", err)
+		}
 	}
 
 	cleanupWorktree := func() {

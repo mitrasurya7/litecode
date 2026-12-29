@@ -122,6 +122,22 @@ func Status(ctx context.Context, worktreePath string) (string, error) {
 	return run(ctx, worktreePath, "status", "--porcelain")
 }
 
+// IsWorktreeCleanAndMerged reports whether worktreePath has no uncommitted changes
+// and branchName has no commits ahead of repoPath's HEAD.
+func IsWorktreeCleanAndMerged(ctx context.Context, repoPath, worktreePath, branchName string) bool {
+	status, err := Status(ctx, worktreePath)
+	if err != nil || strings.TrimSpace(status) != "" {
+		return false
+	}
+	if branch := strings.TrimSpace(branchName); branch != "" && branch != "local" && !strings.HasPrefix(branch, "-") {
+		out, err := run(ctx, repoPath, "rev-list", "--count", "HEAD.."+branch)
+		if err == nil && strings.TrimSpace(out) != "0" {
+			return false
+		}
+	}
+	return true
+}
+
 // CurrentBranch returns the active checked-out branch name for dir (or short HEAD SHA if detached).
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	if out, err := run(ctx, dir, "symbolic-ref", "--short", "HEAD"); err == nil {

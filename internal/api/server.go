@@ -58,9 +58,10 @@ type Server struct {
 	quitMu sync.RWMutex
 	quitFn func()
 
-	updater   *updater
-	restartMu sync.RWMutex
-	restartFn func()
+	updater         *updater
+	restartMu       sync.RWMutex
+	restartFn       func()
+	worktreePruneMu sync.Mutex
 }
 
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
@@ -226,6 +227,8 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/sessions/{id}/file/raw", s.handleSessionFileRaw)
 		r.Post("/sessions/{id}/merge", s.handleSessionMerge)
 		r.Delete("/sessions/{id}", s.handleDeleteSession)
+		r.Get("/worktrees/stats", s.handleWorktreeStats)
+		r.Post("/worktrees/prune", s.handleWorktreePrune)
 	})
 
 	if staticHandler != nil {
@@ -1108,6 +1111,11 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		worktreePath = filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
 		if err := git.WorktreeAddFrom(r.Context(), originRepo, worktreePath, branchName, baseRef); err != nil {
 			writeError(w, http.StatusInternalServerError, "create worktree: "+err.Error())
+			return
+		}
+		if err := git.RunWorktreeBootstrap(r.Context(), originRepo, worktreePath); err != nil {
+			_ = git.WorktreeRemove(r.Context(), originRepo, worktreePath, branchName)
+			writeError(w, http.StatusInternalServerError, "bootstrap worktree: "+err.Error())
 			return
 		}
 	}

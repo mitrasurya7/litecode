@@ -425,3 +425,19 @@ export interface UpdateApplyResponse {
   version: string;
   restarting: boolean;
 }
+
+export interface WorktreeStats {
+  total_bytes: number;
+  reclaimable_bytes: number;
+  total_count: number;
+  orphan_count: number;
+  completed_count: number;
+  active_count: number;
+}
+
+export interface WorktreePruneResult {
+  pruned_orphans: number;
+  pruned_completed: number;
+  freed_bytes: number;
+  errors?: string[];
+}

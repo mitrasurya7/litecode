@@ -12,7 +12,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
 
 export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
@@ -321,6 +321,7 @@ export function SettingsDialog({
               <Field label="Auto-prune merged worktrees" hint="Pre-check 'Remove worktree' when merging a diff.">
                 <Toggle checked={prefs.autoPrune} onChange={(v) => onUpdatePrefs({ autoPrune: v })} />
               </Field>
+              <WorktreeCleanupSection />
             </>
           )}
 
@@ -351,6 +352,130 @@ export function SettingsDialog({
         </div>
       </div>
     </Dialog>
+  );
+}
+
+function formatDiskBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let val = bytes / 1024;
+  let i = 0;
+  while (val >= 1024 && i < units.length - 1) {
+    val /= 1024;
+    i++;
+  }
+  return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function WorktreeCleanupSection() {
+  const [stats, setStats] = useState<WorktreeStats | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [pruning, setPruning] = useState(false);
+  const [resultMsg, setResultMsg] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadStats = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      setStats(await api.getWorktreeStats());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to inspect worktrees');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadStats();
+  }, []);
+
+  const handlePrune = async () => {
+    setPruning(true);
+    setError(null);
+    setResultMsg(null);
+    try {
+      const res = await api.pruneWorktrees();
+      const total = res.pruned_orphans + res.pruned_completed;
+      if (total > 0) {
+        setResultMsg(
+          `Cleaned ${total} worktree${total === 1 ? '' : 's'} (${res.pruned_orphans} orphan, ${res.pruned_completed} completed) · freed ${formatDiskBytes(res.freed_bytes)}`,
+        );
+      } else {
+        setResultMsg('No inactive worktrees to clean.');
+      }
+      if (res.errors && res.errors.length > 0) {
+        setError(res.errors.join('; '));
+      }
+      await loadStats();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clean up worktrees');
+    } finally {
+      setPruning(false);
+    }
+  };
+
+  const reclaimableCount = (stats?.orphan_count ?? 0) + (stats?.completed_count ?? 0);
+
+  return (
+    <div className="space-y-3 border-t border-border pt-4">
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium">Worktree storage</div>
+          <div className="text-[11px] text-muted-foreground">
+            Removes orphan worktree folders and completed (merged) sessions. Active sessions are kept.
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => void loadStats()}
+            disabled={loading || pruning}
+            title="Refresh storage usage"
+          >
+            <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            onClick={() => void handlePrune()}
+            disabled={loading || pruning || reclaimableCount === 0}
+          >
+            {pruning ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
+            Clean Up Worktrees
+          </Button>
+        </div>
+      </div>
+
+      {stats && (
+        <div className="rounded-md border border-border bg-muted/30 px-3 py-2 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="text-muted-foreground">Total disk usage</span>
+            <span className="font-mono font-medium">
+              {formatDiskBytes(stats.total_bytes)} ({stats.total_count} worktree{stats.total_count === 1 ? '' : 's'})
+            </span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            <Badge variant={stats.orphan_count > 0 ? 'outline' : 'secondary'}>
+              {stats.orphan_count} orphan
+            </Badge>
+            <Badge variant={stats.completed_count > 0 ? 'outline' : 'secondary'}>
+              {stats.completed_count} completed
+            </Badge>
+            <Badge variant="secondary">{stats.active_count} active</Badge>
+            {stats.reclaimable_bytes > 0 && (
+              <span className="ml-auto font-mono text-[11px] text-muted-foreground">
+                Reclaimable: {formatDiskBytes(stats.reclaimable_bytes)}
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {resultMsg && <div className="text-xs text-emerald-500">{resultMsg}</div>}
+      {error && <div className="text-xs text-destructive">{error}</div>}
+    </div>
   );
 }
 
@@ -464,7 +589,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.2.0';
+  const currentVersion = status?.current_version || '0.2.1';
 
   return (
     <div className="space-y-4 text-[13px]">

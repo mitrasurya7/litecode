@@ -25,6 +25,8 @@ import type {
   VoiceLanguage,
   VoiceStatus,
   Workspace,
+  WorktreePruneResult,
+  WorktreeStats,
 } from './types/api';
 
 let cachedCsrfToken: string | null = null;
@@ -118,6 +120,8 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSettings: () => request<Record<string, unknown>>('/api/settings'),
+  getWorktreeStats: () => request<WorktreeStats>('/api/worktrees/stats'),
+  pruneWorktrees: () => request<WorktreePruneResult>('/api/worktrees/prune', { method: 'POST' }),
   saveSettings: (patch: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/settings', {
       method: 'PUT',
