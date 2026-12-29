@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Worktree bootstrap execution (`.litecode.json` `symlinkDirs`, `copyIgnoredFiles`, `postCreateCommand`) wired into session and sub-agent worktree creation.
 - Worktree storage stats (`GET /api/worktrees/stats`), one-click prune (`POST /api/worktrees/prune`), and **Clean Up Worktrees** controls in **Settings → Worktrees**.
 
+### Fixed
+
+- OpenAI image attachment path resolution on macOS when the working directory resides under a symlinked path (e.g. `/var` → `/private/var`).
+- Cross-OS test stability on macOS and Windows for sandbox profiles and worktree GC retention checks.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added
