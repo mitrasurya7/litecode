@@ -64,7 +64,7 @@ var skippedNames = map[string]bool{
 }
 
 func resolveWorktreePath(root, rel string) (absTarget, cleanRel string, err error) {
-	if filepath.IsAbs(rel) {
+	if filepath.IsAbs(rel) || strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") || filepath.VolumeName(rel) != "" {
 		return "", "", errInvalidPath
 	}
 	clean := filepath.Clean(filepath.FromSlash(rel))

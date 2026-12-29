@@ -92,7 +92,7 @@ func TestEndToEndWorkspaceSessionStreamDiffMergeDelete(t *testing.T) {
 	sessReq, _ := json.Marshal(map[string]any{
 		"workspace_id":  ws.ID,
 		"title":         "update app.txt",
-		"agent_command": "echo v2>> app.txt && echo AGENT_DONE && " + testSleepCmd(5),
+		"agent_command": "(echo v2)>> app.txt && echo AGENT_DONE && " + testSleepCmd(5),
 		"use_worktree":  true,
 	})
 	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessReq))
