@@ -47,6 +47,13 @@ type Server struct {
 	lanAccessible  bool
 	tailscaleErr   string
 	mcpToken       string
+	authLimiter    *authRateLimiter
+
+	csrfMu              sync.RWMutex
+	loopbackAuthEnabled bool
+	bootSecret          string
+	csrfToken           string
+	localRuntimeToken   string
 
 	quitMu sync.RWMutex
 	quitFn func()
@@ -93,6 +100,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		lifecycle:   newLifecycleTracker(),
 		updater:     newUpdater(),
 		mcpToken:    mcpToken,
+		authLimiter: newAuthRateLimiter(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
@@ -119,6 +127,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/update/status", s.handleUpdateStatus)
 		r.Group(func(r chi.Router) {
 			r.Use(localOnly)
+			r.Get("/auth/csrf", s.handleGetCSRF)
 			r.Get("/remote/pairing", s.handleGetRemotePairing)
 			r.Post("/remote/token", s.handleGenerateRemoteToken)
 			r.Delete("/remote/token", s.handleDeleteRemoteToken)
@@ -2148,6 +2157,10 @@ func newID() string {
 }
 
 func allowLocalOrigin(r *http.Request) bool {
+	secSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if secSite != "" && secSite != "same-origin" && secSite != "none" {
+		return false
+	}
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
@@ -2182,8 +2195,8 @@ func localCORS(next http.Handler) http.Handler {
 		origin := r.Header.Get("Origin")
 		if origin != "" && allowLocalOrigin(r) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-LiteCode-CSRF, X-LiteCode-Local-Token, Authorization")
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)

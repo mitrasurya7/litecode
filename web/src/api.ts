@@ -27,10 +27,76 @@ import type {
   Workspace,
 } from './types/api';
 
+let cachedCsrfToken: string | null = null;
+let csrfInflight: Promise<string | null> | null = null;
+
+async function getCsrfToken(forceRefresh = false): Promise<string | null> {
+  if (!forceRefresh && cachedCsrfToken) {
+    return cachedCsrfToken;
+  }
+  if (!forceRefresh && csrfInflight) {
+    return csrfInflight;
+  }
+  const req = (async () => {
+    try {
+      const res = await fetch('/api/auth/csrf', { credentials: 'same-origin' });
+      if (!res.ok) return null;
+      const body = (await res.json()) as { csrf_token?: string };
+      const tok = typeof body.csrf_token === 'string' && body.csrf_token ? body.csrf_token : null;
+      if (tok) cachedCsrfToken = tok;
+      return tok;
+    } catch {
+      return null;
+    } finally {
+      csrfInflight = null;
+    }
+  })();
+  csrfInflight = req;
+  return req;
+}
+
+function isMutatingMethod(method?: string): boolean {
+  const m = (method ?? 'GET').toUpperCase();
+  return m === 'POST' || m === 'PUT' || m === 'PATCH' || m === 'DELETE';
+}
+
+async function fetchWithCSRF(url: string, init?: RequestInit): Promise<Response> {
+  const mutating = isMutatingMethod(init?.method);
+  const buildInit = (token: string | null): RequestInit => {
+    const headers = new Headers(init?.headers);
+    if (mutating && token) {
+      headers.set('X-LiteCode-CSRF', token);
+    }
+    return {
+      credentials: 'same-origin',
+      ...init,
+      headers,
+    };
+  };
+
+  const token = mutating ? await getCsrfToken(false) : null;
+  const res = await fetch(url, buildInit(token));
+  if (mutating && res.status === 403) {
+    try {
+      const body = (await res.clone().json()) as { error?: string };
+      if (body.error === 'csrf token required') {
+        cachedCsrfToken = null;
+        const freshToken = await getCsrfToken(true);
+        if (freshToken) {
+          return fetch(url, buildInit(freshToken));
+        }
+      }
+    } catch {
+      // ignore non-JSON 403 bodies
+    }
+  }
+  return res;
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+  const res = await fetchWithCSRF(url, {
     ...init,
+    headers: { 'Content-Type': 'application/json', ...init?.headers },
   });
 
   if (!res.ok) {
@@ -107,7 +173,7 @@ export const api = {
   uploadAttachment: async (file: File): Promise<UploadedAttachment> => {
     const form = new FormData();
     form.append('file', file);
-    const res = await fetch('/api/attachments', { method: 'POST', body: form });
+    const res = await fetchWithCSRF('/api/attachments', { method: 'POST', body: form });
     if (!res.ok) {
       let msg = `${res.status} ${res.statusText}`;
       try {
@@ -121,7 +187,7 @@ export const api = {
     return (await res.json()) as UploadedAttachment;
   },
   pasteClipboardImage: async (): Promise<UploadedAttachment | null> => {
-    const res = await fetch('/api/clipboard/image', { method: 'POST' });
+    const res = await fetchWithCSRF('/api/clipboard/image', { method: 'POST' });
     if (res.status === 204) return null;
     if (!res.ok) return null;
     return (await res.json()) as UploadedAttachment;
@@ -336,7 +402,7 @@ export const api = {
     onChunk: (chunk: string) => void,
     signal?: AbortSignal,
   ): Promise<string> => {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/btw`, {
+    const res = await fetchWithCSRF(`/api/sessions/${encodeURIComponent(sessionId)}/btw`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -547,7 +613,7 @@ export const api = {
     rate: number,
     signal?: AbortSignal,
   ): Promise<Blob> => {
-    const res = await fetch('/api/voice/tts/speak', {
+    const res = await fetchWithCSRF('/api/voice/tts/speak', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text, lang, rate }),
@@ -569,7 +635,7 @@ export const api = {
     const form = new FormData();
     form.append('audio', audio, 'voice.webm');
     form.append('lang', lang);
-    const res = await fetch('/api/voice/transcribe', { method: 'POST', body: form });
+    const res = await fetchWithCSRF('/api/voice/transcribe', { method: 'POST', body: form });
     if (!res.ok) {
       let msg = `${res.status} ${res.statusText}`;
       try {
