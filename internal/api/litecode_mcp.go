@@ -197,10 +197,10 @@ func litecodeMCPTools() []mcpToolDef {
 					"role":            map[string]any{"type": "string", "description": "Optional role label (e.g. 'Backend', 'Researcher')."},
 					"repo_subpath":    map[string]any{"type": "string", "description": "Optional sub-repository name for multi-repo workspaces."},
 					"use_worktree":    map[string]any{"type": "boolean", "description": "Whether to isolate in a git worktree (defaults to true on git repos)."},
-					"permission_mode": map[string]any{"type": "string", "description": "Optional permission mode: 'default', 'acceptEdits', or 'bypassPermissions'."},
+					"permission_mode": map[string]any{"type": "string", "description": "Optional permission mode: 'approval-required', 'auto-accept-edits', 'auto', or 'full-access'."},
 					"inherit_context": map[string]any{"type": "boolean", "description": "Whether to include a summary of the parent conversation (defaults to true)."},
-					"model_id":        map[string]any{"type": "string", "description": "Optional model override."},
-					"agent_command":   map[string]any{"type": "string", "description": "Optional agent CLI command override."},
+					"model_id":        map[string]any{"type": "string", "description": "Optional model ID override for the target provider."},
+					"agent_command":   map[string]any{"type": "string", "description": "Optional agent CLI command or provider ID override (use launch_cmd or id from litecode_get_context providers to delegate to another provider, e.g. 'agy acp --stdio', 'codex app-server --stdio', 'openai-api:<id>'). Defaults to parent provider."},
 				},
 				"required": []string{"prompt"},
 			},
@@ -292,6 +292,53 @@ type mcpPendingPermissionInfo struct {
 	Options []pty.ACPPermissionOption `json:"options,omitempty"`
 }
 
+type mcpProviderInfo struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	Kind      string   `json:"kind"`
+	LaunchCmd string   `json:"launch_cmd"`
+	Models    []string `json:"models,omitempty"`
+}
+
+func (s *Server) availableMCPProviders(ctx context.Context) []mcpProviderInfo {
+	out := make([]mcpProviderInfo, 0, len(knownProviders))
+	for _, p := range knownProviders {
+		if _, err := pty.LookupCLI(p.cmd); err != nil {
+			continue
+		}
+		out = append(out, mcpProviderInfo{
+			ID:        p.id,
+			Name:      p.name,
+			Kind:      p.kind,
+			LaunchCmd: p.launchCmd,
+		})
+	}
+	if custom, err := s.store.ListCustomProviders(ctx); err == nil {
+		for _, cp := range custom {
+			var models []string
+			if m := strings.TrimSpace(cp.Model); m != "" {
+				models = append(models, m)
+			}
+			if cached, ok := s.getCachedCustomModels(cp.ID); ok {
+				for _, m := range cached {
+					m = strings.TrimSpace(m)
+					if m != "" && m != strings.TrimSpace(cp.Model) {
+						models = append(models, m)
+					}
+				}
+			}
+			out = append(out, mcpProviderInfo{
+				ID:        cp.ID,
+				Name:      cp.Name,
+				Kind:      "openai-api",
+				LaunchCmd: "openai-api:" + cp.ID,
+				Models:    models,
+			})
+		}
+	}
+	return out
+}
+
 func mcpTextContent(v any) []map[string]any {
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
@@ -342,6 +389,7 @@ func (s *Server) execLiteCodeMCPTool(ctx context.Context, callerID, name string,
 			"workspace": ws,
 			"sub_repos": subRepos,
 			"subagents": subStatuses,
+			"providers": s.availableMCPProviders(ctx),
 		}, false
 
 	case "litecode_list_workspaces":
@@ -560,7 +608,7 @@ func (s *Server) execLiteCodeBrowserMCP(ctx context.Context, args map[string]any
 			}
 			return st, false
 		}
-		if err := s.liveBrowser.Navigate(targetURL); err != nil {
+		if err := s.liveBrowser.Navigate(ctx, targetURL); err != nil {
 			return map[string]string{"error": err.Error()}, true
 		}
 		return s.liveBrowser.Status(), false
@@ -645,7 +693,8 @@ func (s *Server) execLiteCodeBrowserMCP(ctx context.Context, args map[string]any
 		if err := s.liveBrowser.SetViewport(ctx, int(w), int(h)); err != nil {
 			return map[string]string{"error": err.Error()}, true
 		}
-		return map[string]any{"viewport": map[string]int{"width": int(w), "height": int(h)}}, false
+		cw, ch := clampViewport(int(w), int(h))
+		return map[string]any{"viewport": map[string]int{"width": cw, "height": ch}}, false
 	case "screenshot":
 		b64, err := s.liveBrowser.Screenshot(ctx)
 		if err != nil {

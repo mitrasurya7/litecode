@@ -128,6 +128,15 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 		if modelID == "" {
 			modelID = parent.ModelID
 		}
+	} else if p, ok := findProvider(agentCmd); ok {
+		agentCmd = p.launchCmd
+	}
+	if !strings.HasPrefix(agentCmd, "openai-api:") {
+		if p, ok := findProviderByCommand(agentCmd); ok {
+			if _, lookErr := pty.LookupCLI(p.cmd); lookErr != nil {
+				return db.Session{}, http.StatusBadRequest, fmt.Errorf("%s CLI was not found on PATH", p.cmd)
+			}
+		}
 	}
 	role := strings.TrimSpace(req.Role)
 	prompt := strings.TrimSpace(req.Prompt)

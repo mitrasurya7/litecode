@@ -203,7 +203,7 @@ type Block =
   | { kind: 'blockquote'; text: string }
   | { kind: 'table'; headers: string[]; aligns: TableAlign[]; rows: string[][] }
   | { kind: 'ul'; items: { text: string; indent: number }[] }
-  | { kind: 'ol'; items: string[] }
+  | { kind: 'ol'; start: number; items: string[] }
   | { kind: 'p'; text: string };
 
 const HR_RE = /^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
@@ -354,13 +354,15 @@ function parseBlocks(raw: string): Block[] {
       continue;
     }
 
-    // Ordered list (supports wrapped link destinations)
+    // Ordered list (supports wrapped link destinations and preserves start index)
     if (/^\s*\d+\.\s+/.test(line)) {
       const items: string[] = [];
+      let start = 1;
       while (i < lines.length) {
-        const m = lines[i].match(/^\s*\d+\.\s+(.*)$/);
+        const m = lines[i].match(/^\s*(\d+)\.\s+(.*)$/);
         if (!m) break;
-        let text = m[1];
+        if (items.length === 0) start = parseInt(m[1], 10);
+        let text = m[2];
         i++;
         if (i < lines.length && /^\s*\((?:file:\/\/|https?:\/\/)[^)]+\)\*{0,2}\s*$/.test(lines[i])) {
           text += lines[i].trim();
@@ -368,7 +370,7 @@ function parseBlocks(raw: string): Block[] {
         }
         items.push(text);
       }
-      blocks.push({ kind: 'ol', items });
+      blocks.push({ kind: 'ol', start, items });
       continue;
     }
 
@@ -576,7 +578,11 @@ export function MarkdownMessage({ text, onOpenFile, basePaths }: MarkdownMessage
         }
         if (b.kind === 'ol') {
           return (
-            <ol key={k} className="list-decimal space-y-1.5 pl-5 marker:text-muted-foreground">
+            <ol
+              key={k}
+              start={b.start}
+              className="list-decimal space-y-1.5 pl-6 marker:text-muted-foreground"
+            >
               {b.items.map((it, j) => (
                 <li key={`${k}-${j}`}>
                   {renderInline(it, `${k}-${j}`, onOpenFile, basePaths)}

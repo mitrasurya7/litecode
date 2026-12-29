@@ -9,6 +9,8 @@ export interface SpawnProposalTask {
   title: string;
   prompt: string;
   role?: string;
+  agent_command?: string;
+  model_id?: string;
 }
 
 const SPAWN_BLOCK_RE = /```litecode-spawn\s*\n([\s\S]*?)```/g;
@@ -37,9 +39,20 @@ export function parseSpawnProposals(
           const title = typeof rec.title === 'string' ? rec.title.trim() : '';
           const prompt = typeof rec.prompt === 'string' ? rec.prompt.trim() : '';
           const role = typeof rec.role === 'string' ? rec.role.trim() : undefined;
+          const agent_command =
+            typeof rec.agent_command === 'string' ? rec.agent_command.trim() || undefined : undefined;
+          const model_id =
+            typeof rec.model_id === 'string' ? rec.model_id.trim() || undefined : undefined;
           if (!prompt) continue;
           if (repo && allowed && !allowed.has(repo)) continue;
-          tasks.push({ repo, title: title || (repo ? `Edit ${repo}` : role || 'Sub-agent'), prompt, role });
+          tasks.push({
+            repo,
+            title: title || (repo ? `Edit ${repo}` : role || 'Sub-agent'),
+            prompt,
+            role,
+            ...(agent_command ? { agent_command } : {}),
+            ...(model_id ? { model_id } : {}),
+          });
           found++;
         }
         return found > 0 ? '' : full;
@@ -84,6 +97,8 @@ export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) 
     try {
       const reqs: CreateSubagentRequest[] = chosen.map((t) => ({
         ...(t.repo ? { repo_subpath: t.repo } : {}),
+        ...(t.agent_command ? { agent_command: t.agent_command } : {}),
+        ...(t.model_id ? { model_id: t.model_id } : {}),
         title: t.title,
         role: t.role || t.repo || t.title,
         prompt: t.prompt,

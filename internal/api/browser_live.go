@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gorilla/websocket"
 
@@ -45,10 +46,21 @@ type browserNetworkError struct {
 	Timestamp  int64  `json:"timestamp"`
 }
 
+type liveCursorEvent struct {
+	X      float64 `json:"x"`
+	Y      float64 `json:"y"`
+	VW     int     `json:"vw"`
+	VH     int     `json:"vh"`
+	Action string  `json:"action"` // "move" | "click" | "fill" | "scroll"
+	Label  string  `json:"label,omitempty"`
+}
+
 type liveBrowserManager struct {
 	startMu       sync.Mutex
+	actionMu      sync.Mutex
 	mu            sync.Mutex
 	cmd           *exec.Cmd
+	exited        chan struct{}
 	profileDir    string
 	cdpPort       string
 	cdpURL        string
@@ -58,10 +70,78 @@ type liveBrowserManager struct {
 	monitorCancel context.CancelFunc
 	consoleLogs   []browserConsoleEntry
 	networkErrors []browserNetworkError
+	cursorX       float64
+	cursorY       float64
+	cursorVW      int
+	cursorVH      int
+	cursorSubs    map[chan liveCursorEvent]struct{}
 }
 
 func newLiveBrowserManager() *liveBrowserManager {
-	return &liveBrowserManager{}
+	return &liveBrowserManager{
+		cursorX:    640,
+		cursorY:    400,
+		cursorVW:   1280,
+		cursorVH:   800,
+		cursorSubs: make(map[chan liveCursorEvent]struct{}),
+	}
+}
+
+func (m *liveBrowserManager) subscribeCursor() (<-chan liveCursorEvent, func()) {
+	ch := make(chan liveCursorEvent, 32)
+	m.mu.Lock()
+	if m.cursorSubs == nil {
+		m.cursorSubs = make(map[chan liveCursorEvent]struct{})
+	}
+	m.cursorSubs[ch] = struct{}{}
+	m.mu.Unlock()
+	unsubscribe := func() {
+		m.mu.Lock()
+		if _, ok := m.cursorSubs[ch]; ok {
+			delete(m.cursorSubs, ch)
+			close(ch)
+		}
+		m.mu.Unlock()
+	}
+	return ch, unsubscribe
+}
+
+func (m *liveBrowserManager) emitCursor(ev liveCursorEvent) {
+	m.mu.Lock()
+	m.cursorX = ev.X
+	m.cursorY = ev.Y
+	if ev.VW > 0 {
+		m.cursorVW = ev.VW
+	}
+	if ev.VH > 0 {
+		m.cursorVH = ev.VH
+	}
+	for ch := range m.cursorSubs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *liveBrowserManager) lastCursorPos() (float64, float64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cursorX, m.cursorY
+}
+
+func (m *liveBrowserManager) lastViewport() (int, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vw, vh := m.cursorVW, m.cursorVH
+	if vw <= 0 {
+		vw = 1280
+	}
+	if vh <= 0 {
+		vh = 800
+	}
+	return vw, vh
 }
 
 func (m *liveBrowserManager) Status() liveBrowserStatus {
@@ -177,19 +257,13 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 
 	m.mu.Lock()
 	if m.cmd != nil && m.cdpURL != "" {
-		st := liveBrowserStatus{
-			Running:    true,
-			CDPURL:     m.cdpURL,
-			CurrentURL: m.currentURL,
-			BinaryPath: m.binaryPath,
-		}
 		m.mu.Unlock()
 		if initialURL != "" && initialURL != "about:blank" {
-			if err := m.Navigate(initialURL); err == nil {
-				st.CurrentURL = initialURL
+			if err := m.Navigate(context.Background(), initialURL); err != nil {
+				return m.Status(), err
 			}
 		}
-		return st, nil
+		return m.Status(), nil
 	}
 	m.lastErr = ""
 	m.consoleLogs = nil
@@ -251,6 +325,7 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 	portCh := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(stderr)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 		for scanner.Scan() {
 			line := scanner.Text()
 			if match := devToolsWSRegex.FindStringSubmatch(line); len(match) >= 3 {
@@ -258,8 +333,10 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 				case portCh <- match[2]:
 				default:
 				}
+				break
 			}
 		}
+		_, _ = io.Copy(io.Discard, stderr)
 	}()
 
 	var port string
@@ -277,9 +354,11 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 
 	cdpURL := "http://127.0.0.1:" + port
 	monCtx, monCancel := context.WithCancel(context.Background())
+	exited := make(chan struct{})
 
 	m.mu.Lock()
 	m.cmd = cmd
+	m.exited = exited
 	m.profileDir = profileDir
 	m.cdpPort = port
 	m.cdpURL = cdpURL
@@ -297,12 +376,14 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 
 	go m.runEventMonitor(monCtx, cdpURL)
 
-	go func(c *exec.Cmd, cancel context.CancelFunc) {
+	go func(c *exec.Cmd, cancel context.CancelFunc, done chan struct{}) {
+		defer close(done)
 		_ = c.Wait()
 		cancel()
 		m.mu.Lock()
 		if m.cmd == c {
 			m.cmd = nil
+			m.exited = nil
 			m.cdpPort = ""
 			m.cdpURL = ""
 			m.currentURL = ""
@@ -310,7 +391,7 @@ func (m *liveBrowserManager) Start(initialURL string) (liveBrowserStatus, error)
 			m.monitorCancel = nil
 		}
 		m.mu.Unlock()
-	}(cmd, monCancel)
+	}(cmd, monCancel, exited)
 
 	return st, nil
 }
@@ -322,10 +403,15 @@ func (m *liveBrowserManager) setCurrentURL(u string) {
 }
 
 func (m *liveBrowserManager) Stop() liveBrowserStatus {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+
 	m.mu.Lock()
 	cmd := m.cmd
+	exited := m.exited
 	cancel := m.monitorCancel
 	m.cmd = nil
+	m.exited = nil
 	m.cdpPort = ""
 	m.cdpURL = ""
 	m.currentURL = ""
@@ -339,6 +425,12 @@ func (m *liveBrowserManager) Stop() liveBrowserStatus {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+		if exited != nil {
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+			}
+		}
 	}
 	return m.Status()
 }
@@ -438,8 +530,20 @@ func (m *liveBrowserManager) NetworkErrors() []browserNetworkError {
 }
 
 func (m *liveBrowserManager) runEventMonitor(ctx context.Context, cdpURL string) {
-	target, err := fetchCDPPageTarget(ctx, cdpURL)
-	if err != nil {
+	var target *cdpTarget
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		target, err = fetchCDPPageTarget(ctx, cdpURL)
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	if err != nil || target == nil {
 		return
 	}
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, target.WebSocketDebuggerURL, nil)
@@ -455,6 +559,14 @@ func (m *liveBrowserManager) runEventMonitor(ctx context.Context, cdpURL string)
 
 	_ = conn.WriteJSON(map[string]any{"id": 1, "method": "Runtime.enable"})
 	_ = conn.WriteJSON(map[string]any{"id": 2, "method": "Network.enable"})
+	_ = conn.WriteJSON(map[string]any{"id": 3, "method": "Page.enable"})
+
+	type trackedRequest struct {
+		url    string
+		method string
+	}
+	requests := make(map[string]trackedRequest)
+	var reqOrder []string
 
 	for {
 		var ev struct {
@@ -465,6 +577,16 @@ func (m *liveBrowserManager) runEventMonitor(ctx context.Context, cdpURL string)
 			return
 		}
 		switch ev.Method {
+		case "Page.frameNavigated":
+			var p struct {
+				Frame struct {
+					ParentID string `json:"parentId"`
+					URL      string `json:"url"`
+				} `json:"frame"`
+			}
+			if json.Unmarshal(ev.Params, &p) == nil && p.Frame.ParentID == "" && p.Frame.URL != "" {
+				m.setCurrentURL(p.Frame.URL)
+			}
 		case "Runtime.consoleAPICalled":
 			var p struct {
 				Type string `json:"type"`
@@ -493,6 +615,24 @@ func (m *liveBrowserManager) runEventMonitor(ctx context.Context, cdpURL string)
 			if json.Unmarshal(ev.Params, &p) == nil {
 				m.appendConsole("exception", p.ExceptionDetails.Text)
 			}
+		case "Network.requestWillBeSent":
+			var p struct {
+				RequestID string `json:"requestId"`
+				Request   struct {
+					URL    string `json:"url"`
+					Method string `json:"method"`
+				} `json:"request"`
+			}
+			if json.Unmarshal(ev.Params, &p) == nil && p.RequestID != "" {
+				if _, exists := requests[p.RequestID]; !exists {
+					if len(reqOrder) >= 200 {
+						delete(requests, reqOrder[0])
+						reqOrder = reqOrder[1:]
+					}
+					reqOrder = append(reqOrder, p.RequestID)
+				}
+				requests[p.RequestID] = trackedRequest{url: p.Request.URL, method: p.Request.Method}
+			}
 		case "Network.responseReceived":
 			var p struct {
 				Response struct {
@@ -510,10 +650,15 @@ func (m *liveBrowserManager) runEventMonitor(ctx context.Context, cdpURL string)
 			}
 		case "Network.loadingFailed":
 			var p struct {
+				RequestID string `json:"requestId"`
 				ErrorText string `json:"errorText"`
 			}
 			if json.Unmarshal(ev.Params, &p) == nil && p.ErrorText != "" {
+				info := requests[p.RequestID]
+				delete(requests, p.RequestID)
 				m.appendNetworkError(browserNetworkError{
+					URL:       info.url,
+					Method:    info.method,
 					ErrorText: p.ErrorText,
 				})
 			}
@@ -606,6 +751,19 @@ func (m *liveBrowserManager) Screenshot(ctx context.Context) (string, error) {
 	return parsed.Data, nil
 }
 
+const maxEvalOutputBytes = 32768
+
+func truncateEvalOutput(s string) string {
+	if len(s) <= maxEvalOutputBytes {
+		return s
+	}
+	cut := maxEvalOutputBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "\n... [truncated]"
+}
+
 func (m *liveBrowserManager) Eval(ctx context.Context, script string) (any, error) {
 	res, err := m.callCDP(ctx, "Runtime.evaluate", map[string]any{
 		"expression":    script,
@@ -632,55 +790,408 @@ func (m *liveBrowserManager) Eval(ctx context.Context, script string) (any, erro
 		return nil, fmt.Errorf("js exception: %s", parsed.ExceptionDetails.Text)
 	}
 	if parsed.Result.Value != nil {
+		if s, ok := parsed.Result.Value.(string); ok {
+			return truncateEvalOutput(s), nil
+		}
 		return parsed.Result.Value, nil
 	}
 	if parsed.Result.Description != "" {
-		return parsed.Result.Description, nil
+		return truncateEvalOutput(parsed.Result.Description), nil
 	}
 	return map[string]any{"type": parsed.Result.Type}, nil
 }
 
+type keySpec struct {
+	key  string
+	code string
+	vk   int
+	text string
+}
+
+var specialKeySpecs = map[string]keySpec{
+	"Enter":      {key: "Enter", code: "Enter", vk: 13, text: "\r"},
+	"Tab":        {key: "Tab", code: "Tab", vk: 9},
+	"Escape":     {key: "Escape", code: "Escape", vk: 27},
+	"Backspace":  {key: "Backspace", code: "Backspace", vk: 8},
+	"Delete":     {key: "Delete", code: "Delete", vk: 46},
+	"ArrowUp":    {key: "ArrowUp", code: "ArrowUp", vk: 38},
+	"ArrowDown":  {key: "ArrowDown", code: "ArrowDown", vk: 40},
+	"ArrowLeft":  {key: "ArrowLeft", code: "ArrowLeft", vk: 37},
+	"ArrowRight": {key: "ArrowRight", code: "ArrowRight", vk: 39},
+	"Home":       {key: "Home", code: "Home", vk: 36},
+	"End":        {key: "End", code: "End", vk: 35},
+	"PageUp":     {key: "PageUp", code: "PageUp", vk: 33},
+	"PageDown":   {key: "PageDown", code: "PageDown", vk: 34},
+	"Space":      {key: " ", code: "Space", vk: 32, text: " "},
+	" ":          {key: " ", code: "Space", vk: 32, text: " "},
+}
+
 func (m *liveBrowserManager) PressKey(ctx context.Context, key, selector string) error {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	if selector != "" {
 		selJSON, _ := json.Marshal(selector)
 		if _, err := m.Eval(ctx, fmt.Sprintf(`(() => { const el = document.querySelector(%s); if (!el) throw new Error("element not found"); el.focus(); return true; })()`, string(selJSON))); err != nil {
 			return err
 		}
 	}
-	for _, typ := range []string{"keyDown", "keyUp"} {
-		if _, err := m.callCDP(ctx, "Input.dispatchKeyEvent", map[string]any{
-			"type": typ,
-			"key":  key,
+	spec, isSpecial := specialKeySpecs[key]
+	return m.withCDPConn(ctx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+		id := 1
+		for _, typ := range []string{"keyDown", "keyUp"} {
+			params := map[string]any{
+				"type": typ,
+				"key":  key,
+			}
+			if isSpecial {
+				params["key"] = spec.key
+				params["code"] = spec.code
+				params["windowsVirtualKeyCode"] = spec.vk
+				if typ == "keyDown" && spec.text != "" {
+					params["text"] = spec.text
+				}
+			}
+			if _, err := send(id, "Input.dispatchKeyEvent", params); err != nil {
+				return err
+			}
+			id++
+		}
+		return nil
+	})
+}
+
+type elementRectInfo struct {
+	X               float64
+	Y               float64
+	VW              int
+	VH              int
+	Tag             string
+	InputType       string
+	Label           string
+	ContentEditable bool
+}
+
+func (m *liveBrowserManager) elementCenter(ctx context.Context, selector string) (*elementRectInfo, error) {
+	selJSON, _ := json.Marshal(selector)
+	res, err := m.Eval(ctx, fmt.Sprintf(`(() => {
+		const el = document.querySelector(%s);
+		if (!el) throw new Error("element not found: " + %s);
+		el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+		const r = el.getBoundingClientRect();
+		const st = window.getComputedStyle(el);
+		if (r.width <= 0 || r.height <= 0 || st.visibility === "hidden" || st.display === "none") {
+			throw new Error("element is not visible: " + %s);
+		}
+		return {
+			x: r.left + r.width / 2,
+			y: r.top + r.height / 2,
+			vw: window.innerWidth || 1280,
+			vh: window.innerHeight || 800,
+			tag: el.tagName.toLowerCase(),
+			inputType: (el.getAttribute("type") || "").toLowerCase(),
+			contentEditable: !!el.isContentEditable,
+			label: (el.innerText || el.value || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().slice(0, 120)
+		};
+	})()`, string(selJSON), string(selJSON), string(selJSON)))
+	if err != nil {
+		return nil, err
+	}
+	raw, ok := res.(map[string]any)
+	if !ok {
+		return nil, errors.New("failed to compute element coordinates")
+	}
+	toFloat := func(v any) float64 {
+		if f, ok := v.(float64); ok {
+			return f
+		}
+		return 0
+	}
+	vw := int(toFloat(raw["vw"]))
+	vh := int(toFloat(raw["vh"]))
+	if vw <= 0 {
+		vw = 1280
+	}
+	if vh <= 0 {
+		vh = 800
+	}
+	tag, _ := raw["tag"].(string)
+	inputType, _ := raw["inputType"].(string)
+	label, _ := raw["label"].(string)
+	contentEditable, _ := raw["contentEditable"].(bool)
+	return &elementRectInfo{
+		X:               toFloat(raw["x"]),
+		Y:               toFloat(raw["y"]),
+		VW:              vw,
+		VH:              vh,
+		Tag:             tag,
+		InputType:       inputType,
+		Label:           label,
+		ContentEditable: contentEditable,
+	}, nil
+}
+
+// withCDPConn opens a short-lived CDP WebSocket to the active page target.
+func (m *liveBrowserManager) withCDPConn(ctx context.Context, fn func(send func(id int, method string, params map[string]any) (json.RawMessage, error)) error) error {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	cdpURL := m.CDPURL()
+	if cdpURL == "" {
+		return errors.New("live browser is not running")
+	}
+	target, err := fetchCDPPageTarget(ctx, cdpURL)
+	if err != nil {
+		return err
+	}
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, target.WebSocketDebuggerURL, nil)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-done:
+		}
+	}()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetWriteDeadline(deadline)
+		_ = conn.SetReadDeadline(deadline)
+	}
+	send := func(id int, method string, params map[string]any) (json.RawMessage, error) {
+		if params == nil {
+			params = map[string]any{}
+		}
+		if err := conn.WriteJSON(map[string]any{
+			"id":     id,
+			"method": method,
+			"params": params,
 		}); err != nil {
-			return err
+			return nil, err
+		}
+		for {
+			_, payload, err := conn.ReadMessage()
+			if err != nil {
+				return nil, err
+			}
+			var resp struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+				Error  *struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(payload, &resp) != nil || resp.ID != id {
+				continue
+			}
+			if resp.Error != nil {
+				return nil, fmt.Errorf("cdp %s (%d): %s", method, resp.Error.Code, resp.Error.Message)
+			}
+			return resp.Result, nil
 		}
 	}
-	return nil
+	return fn(send)
+}
+
+func (m *liveBrowserManager) moveMouseSmooth(ctx context.Context, send func(int, string, map[string]any) (json.RawMessage, error), startID int, targetX, targetY float64, vw, vh int, label string) (int, error) {
+	startX, startY := m.lastCursorPos()
+	const steps = 12
+	id := startID
+	for i := 1; i <= steps; i++ {
+		t := float64(i) / float64(steps)
+		// Ease-out quadratic for a more natural pointer deceleration.
+		ease := 1 - (1-t)*(1-t)
+		x := startX + (targetX-startX)*ease
+		y := startY + (targetY-startY)*ease
+		if _, err := send(id, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseMoved",
+			"x":    x,
+			"y":    y,
+		}); err != nil {
+			return id, err
+		}
+		id++
+		m.emitCursor(liveCursorEvent{X: x, Y: y, VW: vw, VH: vh, Action: "move", Label: label})
+		if i < steps {
+			select {
+			case <-ctx.Done():
+				return id, ctx.Err()
+			case <-time.After(18 * time.Millisecond):
+			}
+		}
+	}
+	return id, nil
+}
+
+func cursorLabel(verb, target string) string {
+	target = strings.TrimSpace(target)
+	if len(target) > 28 {
+		target = target[:28] + "…"
+	}
+	if target == "" {
+		return verb
+	}
+	return verb + " “" + target + "”"
+}
+
+func isTypableElement(tag, inputType string) bool {
+	if tag == "textarea" {
+		return true
+	}
+	if tag != "input" {
+		return false
+	}
+	switch inputType {
+	case "", "text", "search", "email", "url", "tel", "password", "number":
+		return true
+	default:
+		return false
+	}
 }
 
 func (m *liveBrowserManager) Click(ctx context.Context, selector string) (any, error) {
-	selJSON, _ := json.Marshal(selector)
-	script := fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
-		if (!el) throw new Error("element not found: " + %s);
-		el.scrollIntoView({block: "center", inline: "center"});
-		if (typeof el.focus === "function") el.focus();
-		el.click();
-		return { clicked: true, tag: el.tagName.toLowerCase(), text: (el.innerText || el.value || "").trim().slice(0, 120) };
-	})()`, string(selJSON), string(selJSON))
-	return m.Eval(ctx, script)
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
+	info, err := m.elementCenter(ctx, selector)
+	if err != nil {
+		return nil, err
+	}
+	clickLbl := cursorLabel("Click", info.Label)
+	if err := m.withCDPConn(ctx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+		id, err := m.moveMouseSmooth(ctx, send, 1, info.X, info.Y, info.VW, info.VH, clickLbl)
+		if err != nil {
+			return err
+		}
+		m.emitCursor(liveCursorEvent{X: info.X, Y: info.Y, VW: info.VW, VH: info.VH, Action: "click", Label: clickLbl})
+		if _, err := send(id, "Input.dispatchMouseEvent", map[string]any{
+			"type":       "mousePressed",
+			"x":          info.X,
+			"y":          info.Y,
+			"button":     "left",
+			"clickCount": 1,
+		}); err != nil {
+			return err
+		}
+		time.Sleep(45 * time.Millisecond)
+		_, err = send(id+1, "Input.dispatchMouseEvent", map[string]any{
+			"type":       "mouseReleased",
+			"x":          info.X,
+			"y":          info.Y,
+			"button":     "left",
+			"clickCount": 1,
+		})
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"clicked": true, "tag": info.Tag, "text": info.Label}, nil
 }
 
 func (m *liveBrowserManager) Fill(ctx context.Context, selector, value string) (any, error) {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	selJSON, _ := json.Marshal(selector)
 	valJSON, _ := json.Marshal(value)
+	info, infoErr := m.elementCenter(ctx, selector)
+	if infoErr == nil {
+		runes := []rune(value)
+		canType := (isTypableElement(info.Tag, info.InputType) || info.ContentEditable) && len(runes) > 0 && len(runes) <= 120
+		typeLbl := cursorLabel("Type", value)
+		if info.InputType == "password" {
+			typeLbl = "Typing password…"
+		}
+		err := m.withCDPConn(ctx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+			id, err := m.moveMouseSmooth(ctx, send, 1, info.X, info.Y, info.VW, info.VH, cursorLabel("Focus", info.Label))
+			if err != nil {
+				return err
+			}
+			m.emitCursor(liveCursorEvent{X: info.X, Y: info.Y, VW: info.VW, VH: info.VH, Action: "click", Label: cursorLabel("Focus", info.Label)})
+			if _, err := send(id, "Input.dispatchMouseEvent", map[string]any{"type": "mousePressed", "x": info.X, "y": info.Y, "button": "left", "clickCount": 1}); err != nil {
+				return err
+			}
+			id++
+			if _, err := send(id, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": info.X, "y": info.Y, "button": "left", "clickCount": 1}); err != nil {
+				return err
+			}
+			id++
+			m.emitCursor(liveCursorEvent{X: info.X, Y: info.Y, VW: info.VW, VH: info.VH, Action: "fill", Label: typeLbl})
+			if !canType {
+				return nil
+			}
+			// Clear current value before typing character-by-character on the same CDP connection.
+			if _, err := send(id, "Runtime.evaluate", map[string]any{
+				"expression": fmt.Sprintf(`(() => {
+					const el = document.querySelector(%s);
+					if (!el) throw new Error("element not found");
+					el.focus();
+					if (el.isContentEditable) {
+						el.textContent = "";
+					} else {
+						const proto = el.tagName.toLowerCase() === "textarea" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+						const setter = proto && Object.getOwnPropertyDescriptor(proto, "value")?.set;
+						if (setter) setter.call(el, "");
+						else el.value = "";
+					}
+					el.dispatchEvent(new Event("input", { bubbles: true }));
+					return true;
+				})()`, string(selJSON)),
+				"returnByValue": true,
+			}); err != nil {
+				return err
+			}
+			id++
+			for _, r := range runes {
+				if _, err := send(id, "Input.insertText", map[string]any{"text": string(r)}); err != nil {
+					return err
+				}
+				id++
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+			_, _ = send(id, "Runtime.evaluate", map[string]any{
+				"expression": fmt.Sprintf(`(() => {
+					const el = document.querySelector(%s);
+					if (el) el.dispatchEvent(new Event("change", { bubbles: true }));
+					return true;
+				})()`, string(selJSON)),
+				"returnByValue": true,
+			})
+			return nil
+		})
+		if err != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err == nil && canType {
+			return map[string]any{"filled": true, "typed": true, "value": value}, nil
+		}
+	}
 	script := fmt.Sprintf(`(() => {
 		const el = document.querySelector(%s);
 		if (!el) throw new Error("element not found: " + %s);
-		el.scrollIntoView({block: "center", inline: "center"});
+		el.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
 		if (typeof el.focus === "function") el.focus();
 		const tag = el.tagName.toLowerCase();
 		const val = %s;
+		if (el.isContentEditable) {
+			el.textContent = val;
+			el.dispatchEvent(new Event("input", { bubbles: true }));
+			el.dispatchEvent(new Event("change", { bubbles: true }));
+			return { filled: true, value: el.textContent };
+		}
 		if (tag === "input" && (el.type === "checkbox" || el.type === "radio")) {
 			el.checked = val === "true" || val === "1" || val === "on";
 			el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -720,6 +1231,11 @@ func (m *liveBrowserManager) Snapshot(ctx context.Context) (any, error) {
 			return parts.join(" > ");
 		};
 		const items = Array.from(document.querySelectorAll('input, textarea, select, button, a[href], [role="button"]'))
+			.filter(el => {
+				const r = el.getBoundingClientRect();
+				const st = window.getComputedStyle(el);
+				return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
+			})
 			.slice(0, 80)
 			.map(el => ({
 				selector: cssPath(el),
@@ -746,53 +1262,73 @@ func (m *liveBrowserManager) WaitFor(ctx context.Context, selector, text string,
 		timeoutMs = 30000
 	}
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutMs+2000)*time.Millisecond)
+		defer cancel()
+	}
 	selJSON, _ := json.Marshal(selector)
 	txtJSON, _ := json.Marshal(text)
-	for {
-		checkScript := fmt.Sprintf(`(() => {
-			const sel = %s;
-			const txt = %s;
-			if (sel && !document.querySelector(sel)) return false;
-			if (txt && !(document.body?.innerText || "").includes(txt)) return false;
-			return true;
-		})()`, string(selJSON), string(txtJSON))
-		res, err := m.Eval(ctx, checkScript)
-		if err == nil {
-			if ok, isBool := res.(bool); isBool && ok {
-				return map[string]any{"found": true, "selector": selector, "text": text}, nil
+	checkScript := fmt.Sprintf(`(() => {
+		const sel = %s;
+		const txt = %s;
+		if (sel && !document.querySelector(sel)) return false;
+		if (txt && !(document.body?.innerText || "").includes(txt)) return false;
+		return true;
+	})()`, string(selJSON), string(txtJSON))
+
+	var found bool
+	err := m.withCDPConn(ctx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+		id := 1
+		for {
+			res, err := send(id, "Runtime.evaluate", map[string]any{
+				"expression":    checkScript,
+				"returnByValue": true,
+			})
+			id++
+			if err == nil {
+				var parsed struct {
+					Result struct {
+						Value any `json:"value"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(res, &parsed) == nil {
+					if ok, isBool := parsed.Result.Value.(bool); isBool && ok {
+						found = true
+						return nil
+					}
+				}
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("timeout waiting for selector=%q text=%q", selector, text)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(200 * time.Millisecond):
 			}
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timeout waiting for selector=%q text=%q", selector, text)
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
-}
-
-func (m *liveBrowserManager) Hover(ctx context.Context, selector string) (any, error) {
-	selJSON, _ := json.Marshal(selector)
-	res, err := m.Eval(ctx, fmt.Sprintf(`(() => {
-		const el = document.querySelector(%s);
-		if (!el) throw new Error("element not found: " + %s);
-		el.scrollIntoView({block: "center", inline: "center"});
-		const r = el.getBoundingClientRect();
-		return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-	})()`, string(selJSON), string(selJSON)))
+	})
 	if err != nil {
 		return nil, err
 	}
-	coords, ok := res.(map[string]any)
-	if !ok {
-		return nil, errors.New("failed to compute element coordinates")
+	if found {
+		return map[string]any{"found": true, "selector": selector, "text": text}, nil
 	}
-	if _, err := m.callCDP(ctx, "Input.dispatchMouseEvent", map[string]any{
-		"type": "mouseMoved",
-		"x":    coords["x"],
-		"y":    coords["y"],
+	return nil, fmt.Errorf("timeout waiting for selector=%q text=%q", selector, text)
+}
+
+func (m *liveBrowserManager) Hover(ctx context.Context, selector string) (any, error) {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
+	info, err := m.elementCenter(ctx, selector)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.withCDPConn(ctx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+		_, err := m.moveMouseSmooth(ctx, send, 1, info.X, info.Y, info.VW, info.VH, cursorLabel("Hover", info.Label))
+		return err
 	}); err != nil {
 		return nil, err
 	}
@@ -800,66 +1336,123 @@ func (m *liveBrowserManager) Hover(ctx context.Context, selector string) (any, e
 }
 
 func (m *liveBrowserManager) Scroll(ctx context.Context, selector string, deltaX, deltaY float64) (any, error) {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	if selector != "" {
 		selJSON, _ := json.Marshal(selector)
-		return m.Eval(ctx, fmt.Sprintf(`(() => {
+		res, err := m.Eval(ctx, fmt.Sprintf(`(() => {
 			const el = document.querySelector(%s);
 			if (!el) throw new Error("element not found: " + %s);
-			el.scrollIntoView({block: "center", inline: "center"});
-			return { scrolled: true, selector: %s };
+			el.scrollIntoView({block: "center", inline: "center", behavior: "instant"});
+			const r = el.getBoundingClientRect();
+			return { scrolled: true, selector: %s, x: r.left + r.width / 2, y: r.top + r.height / 2, vw: window.innerWidth || 1280, vh: window.innerHeight || 800 };
 		})()`, string(selJSON), string(selJSON), string(selJSON)))
+		if err == nil {
+			if raw, ok := res.(map[string]any); ok {
+				toFloat := func(v any) float64 {
+					if f, ok := v.(float64); ok {
+						return f
+					}
+					return 0
+				}
+				vw, vh := int(toFloat(raw["vw"])), int(toFloat(raw["vh"]))
+				if vw <= 0 {
+					vw = 1280
+				}
+				if vh <= 0 {
+					vh = 800
+				}
+				m.emitCursor(liveCursorEvent{X: toFloat(raw["x"]), Y: toFloat(raw["y"]), VW: vw, VH: vh, Action: "scroll", Label: "Scrolling…"})
+			}
+		}
+		return res, err
 	}
 	if deltaY == 0 && deltaX == 0 {
 		deltaY = 400
 	}
-	return m.Eval(ctx, fmt.Sprintf(`(() => {
-		window.scrollBy(%v, %v);
-		return { scrolled: true, x: window.scrollX, y: window.scrollY };
-	})()`, deltaX, deltaY))
+	vw, vh := m.lastViewport()
+	cx, cy := m.lastCursorPos()
+	if cx < 1 || cx >= float64(vw) {
+		cx = float64(vw) / 2
+	}
+	if cy < 1 || cy >= float64(vh) {
+		cy = float64(vh) / 2
+	}
+	m.emitCursor(liveCursorEvent{X: cx, Y: cy, VW: vw, VH: vh, Action: "scroll", Label: "Scrolling…"})
+	// Dispatch a real mouseWheel event at the cursor so inner overflow containers
+	// (like dashboard panes) scroll just like a user, not only window.scrollBy.
+	if _, err := m.callCDP(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type":   "mouseWheel",
+		"x":      cx,
+		"y":      cy,
+		"deltaX": deltaX,
+		"deltaY": deltaY,
+	}); err != nil {
+		return nil, err
+	}
+	return map[string]any{"scrolled": true, "x": cx, "y": cy, "deltaX": deltaX, "deltaY": deltaY}, nil
+}
+
+func clampViewport(width, height int) (int, int) {
+	if width < 160 {
+		width = 160
+	} else if width > 3840 {
+		width = 3840
+	}
+	if height < 160 {
+		height = 160
+	} else if height > 2160 {
+		height = 2160
+	}
+	return width, height
 }
 
 func (m *liveBrowserManager) SetViewport(ctx context.Context, width, height int) error {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	if width <= 0 || height <= 0 {
 		return errors.New("width and height must be positive")
 	}
+	width, height = clampViewport(width, height)
 	_, err := m.callCDP(ctx, "Emulation.setDeviceMetricsOverride", map[string]any{
 		"width":             width,
 		"height":            height,
 		"deviceScaleFactor": 1,
 		"mobile":            width < 500,
 	})
+	if err == nil {
+		m.mu.Lock()
+		m.cursorVW = width
+		m.cursorVH = height
+		m.mu.Unlock()
+	}
 	return err
 }
 
-func (m *liveBrowserManager) Navigate(rawURL string) error {
+func (m *liveBrowserManager) Navigate(ctx context.Context, rawURL string) error {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	targetURL := normalizeLiveURL(rawURL)
 	if targetURL == "" {
 		return errors.New("invalid URL (use http:// or https://)")
 	}
-	cdpURL := m.CDPURL()
-	if cdpURL == "" {
-		return errors.New("live browser is not running")
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	target, err := fetchCDPPageTarget(ctx, cdpURL)
+	res, err := m.callCDP(ctx, "Page.navigate", map[string]any{
+		"url": targetURL,
+	})
 	if err != nil {
 		return err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, target.WebSocketDebuggerURL, nil)
-	if err != nil {
+	var parsed struct {
+		ErrorText string `json:"errorText"`
+	}
+	if err := json.Unmarshal(res, &parsed); err != nil {
 		return err
 	}
-	defer conn.Close()
-
-	msg := map[string]any{
-		"id":     1,
-		"method": "Page.navigate",
-		"params": map[string]any{"url": targetURL},
-	}
-	if err := conn.WriteJSON(msg); err != nil {
-		return err
+	if parsed.ErrorText != "" {
+		return fmt.Errorf("navigation failed: %s", parsed.ErrorText)
 	}
 
 	m.mu.Lock()
@@ -951,7 +1544,7 @@ func (s *Server) handleLiveBrowserNavigate(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	if err := s.liveBrowser.Navigate(req.URL); err != nil {
+	if err := s.liveBrowser.Navigate(r.Context(), req.URL); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -959,10 +1552,16 @@ func (s *Server) handleLiveBrowserNavigate(w http.ResponseWriter, r *http.Reques
 }
 
 type liveStreamMessage struct {
-	Type    string `json:"type"`
-	Data    string `json:"data,omitempty"`
-	URL     string `json:"url,omitempty"`
-	Message string `json:"message,omitempty"`
+	Type    string  `json:"type"`
+	Data    string  `json:"data,omitempty"`
+	URL     string  `json:"url,omitempty"`
+	Message string  `json:"message,omitempty"`
+	X       float64 `json:"x,omitempty"`
+	Y       float64 `json:"y,omitempty"`
+	VW      int     `json:"vw,omitempty"`
+	VH      int     `json:"vh,omitempty"`
+	Action  string  `json:"action,omitempty"`
+	Label   string  `json:"label,omitempty"`
 }
 
 func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request) {
@@ -1004,8 +1603,16 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 		_ = cdpConn.Close()
 	}()
 
+	var wsWriteMu sync.Mutex
+	writeWS := func(msg liveStreamMessage) error {
+		wsWriteMu.Lock()
+		defer wsWriteMu.Unlock()
+		_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return ws.WriteJSON(msg)
+	}
+
 	if err := writeCDP(map[string]any{"id": 1, "method": "Page.enable"}); err != nil {
-		_ = ws.WriteJSON(liveStreamMessage{Type: "error", Message: err.Error()})
+		_ = writeWS(liveStreamMessage{Type: "error", Message: err.Error()})
 		return
 	}
 	if err := writeCDP(map[string]any{
@@ -1019,13 +1626,41 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 			"everyNthFrame": 1,
 		},
 	}); err != nil {
-		_ = ws.WriteJSON(liveStreamMessage{Type: "error", Message: err.Error()})
+		_ = writeWS(liveStreamMessage{Type: "error", Message: err.Error()})
 		return
 	}
 
 	if target.URL != "" {
-		_ = ws.WriteJSON(liveStreamMessage{Type: "url", URL: target.URL})
+		_ = writeWS(liveStreamMessage{Type: "url", URL: target.URL})
 	}
+
+	cursorCh, unsubscribeCursor := s.liveBrowser.subscribeCursor()
+	defer unsubscribeCursor()
+	cursorDone := make(chan struct{})
+	defer close(cursorDone)
+	go func() {
+		for {
+			select {
+			case <-cursorDone:
+				return
+			case ev, ok := <-cursorCh:
+				if !ok {
+					return
+				}
+				if err := writeWS(liveStreamMessage{
+					Type:   "cursor",
+					X:      ev.X,
+					Y:      ev.Y,
+					VW:     ev.VW,
+					VH:     ev.VH,
+					Action: ev.Action,
+					Label:  ev.Label,
+				}); err != nil {
+					return
+				}
+			}
+		}
+	}()
 
 	// Forward interactive input & viewport commands from UI to CDP, and detect disconnect.
 	done := make(chan struct{})
@@ -1158,7 +1793,7 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 			select {
 			case <-done:
 			default:
-				_ = ws.WriteJSON(liveStreamMessage{Type: "stopped"})
+				_ = writeWS(liveStreamMessage{Type: "stopped"})
 			}
 			return
 		}
@@ -1173,8 +1808,7 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 				"method": "Page.screencastFrameAck",
 				"params": map[string]any{"sessionId": p.SessionID},
 			})
-			_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			if err := ws.WriteJSON(liveStreamMessage{
+			if err := writeWS(liveStreamMessage{
 				Type: "frame",
 				Data: p.Data,
 				URL:  s.liveBrowser.Status().CurrentURL,
@@ -1188,8 +1822,7 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 			}
 			if p.Frame.ParentID == "" && p.Frame.URL != "" {
 				s.liveBrowser.setCurrentURL(p.Frame.URL)
-				_ = ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				_ = ws.WriteJSON(liveStreamMessage{Type: "url", URL: p.Frame.URL})
+				_ = writeWS(liveStreamMessage{Type: "url", URL: p.Frame.URL})
 			}
 		}
 	}

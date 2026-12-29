@@ -940,7 +940,7 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 	return wsPath
 }
 
-const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_spawn_subagent`, `litecode_list_subagents`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_get_context` to inspect sub-agents and available providers, `litecode_spawn_subagent`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
 
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {

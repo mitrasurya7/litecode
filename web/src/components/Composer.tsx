@@ -1098,12 +1098,8 @@ export function Composer({
       if (item.hash) seen.add(item.hash);
       unique.push(item);
     }
-    if (skipped > 0) {
-      setAttachError(
-        unique.length === 0
-          ? 'This image is already attached.'
-          : 'Duplicate images were skipped.',
-      );
+    if (skipped > 0 && unique.length > 0) {
+      setAttachError('Duplicate images were skipped.');
     }
     if (unique.length === 0) return;
 
@@ -1208,7 +1204,6 @@ export function Composer({
               (pendingHashesRef.current.has(uploaded.sha256) ||
                 attachmentsRef.current.some((a) => a.sha256 === uploaded.sha256))
             ) {
-              setAttachError('This image is already attached.');
               return;
             }
             const idx = nextImageIndex(

@@ -27,6 +27,19 @@ export type BrowserCommand =
   | { id: number; action: 'reload' | 'back' | 'forward' }
   | { id: number; action: 'viewport'; viewport: ViewportMode };
 
+type CursorAction = 'move' | 'click' | 'fill' | 'scroll';
+
+interface AgentCursorState {
+  x: number;
+  y: number;
+  vw: number;
+  vh: number;
+  action: CursorAction;
+  label?: string;
+  clickKey: number;
+  visible: boolean;
+}
+
 const STORAGE_KEY = 'litecode:browser';
 const DEFAULT_PRESETS = [
   'http://localhost:3000',
@@ -137,6 +150,8 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveFrame, setLiveFrame] = useState<string | null>(null);
   const [liveUrl, setLiveUrl] = useState<string>('');
+  const [agentCursor, setAgentCursor] = useState<AgentCursorState | null>(null);
+  const cursorHideTimerRef = useRef<number | null>(null);
   const liveWsRef = useRef<WebSocket | null>(null);
   const lastCommandIdRef = useRef(0);
 
@@ -184,10 +199,16 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
     ws.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data) as {
-          type: 'frame' | 'url' | 'error' | 'stopped';
+          type: 'frame' | 'url' | 'error' | 'stopped' | 'cursor';
           data?: string;
           url?: string;
           message?: string;
+          x?: number;
+          y?: number;
+          vw?: number;
+          vh?: number;
+          action?: CursorAction;
+          label?: string;
         };
         if (msg.type === 'frame' && msg.data) {
           setLiveFrame(`data:image/jpeg;base64,${msg.data}`);
@@ -196,6 +217,25 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
         } else if (msg.type === 'url' && msg.url) {
           setLiveUrl(msg.url);
           setInputValue(msg.url);
+        } else if (msg.type === 'cursor' && typeof msg.x === 'number' && typeof msg.y === 'number') {
+          const action: CursorAction = msg.action ?? 'move';
+          setAgentCursor((prev) => ({
+            x: msg.x!,
+            y: msg.y!,
+            vw: msg.vw && msg.vw > 0 ? msg.vw : 1280,
+            vh: msg.vh && msg.vh > 0 ? msg.vh : 800,
+            action,
+            label: msg.label || prev?.label,
+            clickKey: action === 'click' || action === 'scroll' ? (prev?.clickKey ?? 0) + 1 : (prev?.clickKey ?? 0),
+            visible: true,
+          }));
+          if (cursorHideTimerRef.current !== null) {
+            window.clearTimeout(cursorHideTimerRef.current);
+          }
+          cursorHideTimerRef.current = window.setTimeout(() => {
+            setAgentCursor((prev) => (prev ? { ...prev, visible: false } : null));
+            cursorHideTimerRef.current = null;
+          }, 4000);
         } else if (msg.type === 'error' && msg.message) {
           setLiveError(msg.message);
         } else if (msg.type === 'stopped') {
@@ -209,6 +249,10 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
       setLiveError('Lost connection to live browser stream.');
     };
     return () => {
+      if (cursorHideTimerRef.current !== null) {
+        window.clearTimeout(cursorHideTimerRef.current);
+        cursorHideTimerRef.current = null;
+      }
       if (liveWsRef.current === ws) {
         liveWsRef.current = null;
       }
@@ -534,36 +578,90 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
           {liveRunning ? (
             liveFrame ? (
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-2">
-                <img
-                  src={liveFrame}
-                  alt="Live headless browser stream"
-                  tabIndex={0}
-                  draggable={false}
-                  onMouseDown={(e) => {
-                    e.currentTarget.focus();
-                    const { x, y } = mapLiveCoords(e);
-                    sendLiveInput({ type: 'mouse', event_type: 'mousePressed', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
-                  }}
-                  onMouseUp={(e) => {
-                    const { x, y } = mapLiveCoords(e);
-                    sendLiveInput({ type: 'mouse', event_type: 'mouseReleased', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
-                  }}
-                  onWheel={(e) => {
-                    const { x, y } = mapLiveCoords(e);
-                    sendLiveInput({ type: 'wheel', x, y, delta_x: e.deltaX, delta_y: e.deltaY });
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.metaKey || e.ctrlKey || e.altKey) return;
-                    if (e.key.length === 1) {
-                      e.preventDefault();
-                      sendLiveInput({ type: 'text', text: e.key });
-                    } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete'].includes(e.key)) {
-                      e.preventDefault();
-                      sendLiveInput({ type: 'key', key: e.key });
-                    }
-                  }}
-                  className="max-h-full max-w-full cursor-pointer rounded border border-border/60 bg-white object-contain shadow-md outline-none focus:ring-2 focus:ring-primary/50"
-                />
+                <div className="relative inline-block max-h-full max-w-full overflow-hidden rounded border border-border/60 bg-white shadow-md">
+                  <img
+                    src={liveFrame}
+                    alt="Live headless browser stream"
+                    tabIndex={0}
+                    draggable={false}
+                    onMouseDown={(e) => {
+                      e.currentTarget.focus();
+                      const { x, y } = mapLiveCoords(e);
+                      sendLiveInput({ type: 'mouse', event_type: 'mousePressed', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
+                    }}
+                    onMouseUp={(e) => {
+                      const { x, y } = mapLiveCoords(e);
+                      sendLiveInput({ type: 'mouse', event_type: 'mouseReleased', x, y, button: e.button === 2 ? 'right' : 'left', click_count: 1 });
+                    }}
+                    onWheel={(e) => {
+                      const { x, y } = mapLiveCoords(e);
+                      sendLiveInput({ type: 'wheel', x, y, delta_x: e.deltaX, delta_y: e.deltaY });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.altKey) return;
+                      if (e.key.length === 1) {
+                        e.preventDefault();
+                        sendLiveInput({ type: 'text', text: e.key });
+                      } else if (['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete'].includes(e.key)) {
+                        e.preventDefault();
+                        sendLiveInput({ type: 'key', key: e.key });
+                      }
+                    }}
+                    className="block max-h-full max-w-full cursor-pointer object-contain outline-none focus:ring-2 focus:ring-primary/50"
+                  />
+                  {agentCursor && (
+                    <div
+                      aria-hidden="true"
+                      className={cn(
+                        'pointer-events-none absolute z-10 transition-[left,top,opacity] duration-75 ease-out',
+                        agentCursor.visible ? 'opacity-100' : 'opacity-0',
+                      )}
+                      style={{
+                        left: `${Math.max(0, Math.min(100, (agentCursor.x / agentCursor.vw) * 100))}%`,
+                        top: `${Math.max(0, Math.min(100, (agentCursor.y / agentCursor.vh) * 100))}%`,
+                      }}
+                    >
+                      {(agentCursor.action === 'click' || agentCursor.action === 'scroll') && (
+                        <span
+                          key={agentCursor.clickKey}
+                          className={cn(
+                            'absolute -left-3 -top-3 size-6 animate-ping rounded-full',
+                            agentCursor.action === 'click' ? 'bg-sky-500/60' : 'bg-emerald-500/50',
+                          )}
+                        />
+                      )}
+                      <svg
+                        width="20"
+                        height="20"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        className="-translate-x-[2px] -translate-y-[2px] drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]"
+                      >
+                        <path
+                          d="M4 3L20 11L12.5 13L10.5 20.5L4 3Z"
+                          fill={agentCursor.action === 'fill' ? '#10b981' : '#0ea5e9'}
+                          stroke="#ffffff"
+                          strokeWidth="1.75"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                      {agentCursor.label && (
+                        <span
+                          className={cn(
+                            'absolute left-4 top-4 max-w-[180px] truncate rounded px-1.5 py-0.5 text-[10px] font-medium text-white shadow-md',
+                            agentCursor.action === 'fill'
+                              ? 'bg-emerald-600/95'
+                              : agentCursor.action === 'scroll'
+                                ? 'bg-teal-600/95'
+                                : 'bg-sky-600/95',
+                          )}
+                        >
+                          {agentCursor.label}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
               <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-xs text-muted-foreground">
