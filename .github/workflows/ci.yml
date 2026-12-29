@@ -46,7 +46,9 @@ jobs:
 
       - name: Build server binary (Windows)
         if: runner.os == 'Windows'
-        run: CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/litecode.exe ./cmd/server
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -ldflags="-s -w" -o bin/litecode.exe ./cmd/server
         shell: pwsh
 
       - name: Enforce performance budgets
