@@ -3,10 +3,13 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -73,16 +76,23 @@ type MCPServer struct {
 }
 
 type Store struct {
-	db *sql.DB
+	db  *sql.DB
+	box *SecretBox
 }
 
 func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		if dir := filepath.Dir(path); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return nil, fmt.Errorf("create db directory: %w", err)
 			}
+			_ = os.Chmod(dir, 0o700)
 		}
+	}
+
+	box, err := LoadOrCreateSecretBox(path)
+	if err != nil {
+		return nil, fmt.Errorf("init secret box: %w", err)
 	}
 
 	conn, err := sql.Open("sqlite", path)
@@ -92,144 +102,40 @@ func Open(path string) (*Store, error) {
 	// SQLite handles concurrent writers best through a single serialized connection in Go.
 	conn.SetMaxOpenConns(1)
 
-	s := &Store{db: conn}
-	if err := s.migrate(); err != nil {
+	s := &Store{db: conn, box: box}
+	if err := s.migrate(path); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
+	hardenDBFilePermissions(path)
 	return s, nil
+}
+
+func hardenDBFilePermissions(path string) {
+	if path == "" || path == ":memory:" {
+		return
+	}
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		_ = os.Chmod(p, 0o600)
+	}
+}
+
+func (s *Store) encrypt(v string) (string, error) {
+	if s.box == nil {
+		return v, nil
+	}
+	return s.box.Encrypt(v)
+}
+
+func (s *Store) decrypt(v string) (string, error) {
+	if s.box == nil {
+		return v, nil
+	}
+	return s.box.Decrypt(v)
 }
 
 func (s *Store) Close() error {
 	return s.db.Close()
-}
-
-func (s *Store) migrate() error {
-	const schema = `
-PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
-
-CREATE TABLE IF NOT EXISTS workspaces (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    repo_path TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    workspace_id TEXT NOT NULL,
-    parent_session_id TEXT,
-    role TEXT NOT NULL DEFAULT '',
-    repo_subpath TEXT NOT NULL DEFAULT '',
-    title TEXT,
-    branch_name TEXT NOT NULL,
-    worktree_path TEXT NOT NULL,
-    agent_command TEXT NOT NULL,
-    model_id TEXT NOT NULL DEFAULT '',
-    status TEXT CHECK(status IN ('running', 'idle', 'completed', 'error')),
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE,
-    FOREIGN KEY(parent_session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS session_events (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
-);
-CREATE INDEX IF NOT EXISTS idx_session_events_session_id ON session_events(session_id, id);
-
-CREATE TABLE IF NOT EXISTS custom_providers (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    base_url TEXT NOT NULL,
-    api_key TEXT NOT NULL DEFAULT '',
-    model TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS skill_settings (
-    skill_id TEXT PRIMARY KEY,
-    enabled INTEGER NOT NULL DEFAULT 0,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS mcp_servers (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    transport TEXT NOT NULL CHECK(transport IN ('stdio', 'http', 'sse')) DEFAULT 'stdio',
-    command TEXT NOT NULL DEFAULT '',
-    args_json TEXT NOT NULL DEFAULT '[]',
-    env_json TEXT NOT NULL DEFAULT '[]',
-    url TEXT NOT NULL DEFAULT '',
-    headers_json TEXT NOT NULL DEFAULT '[]',
-    enabled INTEGER NOT NULL DEFAULT 1,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS app_settings (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-`
-	if _, err := s.db.Exec(schema); err != nil {
-		return fmt.Errorf("run migrations: %w", err)
-	}
-	if err := s.migrateSessionColumns(); err != nil {
-		return fmt.Errorf("migrate session columns: %w", err)
-	}
-	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_sessions_parent_id ON sessions(parent_session_id)`); err != nil {
-		return fmt.Errorf("create parent index: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) migrateSessionColumns() error {
-	rows, err := s.db.Query(`PRAGMA table_info(sessions)`)
-	if err != nil {
-		return err
-	}
-	cols := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			rows.Close()
-			return err
-		}
-		cols[name] = true
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if !cols["parent_session_id"] {
-		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN parent_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE`); err != nil {
-			return err
-		}
-	}
-	if !cols["role"] {
-		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	if !cols["repo_subpath"] {
-		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN repo_subpath TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	if !cols["model_id"] {
-		if _, err := s.db.Exec(`ALTER TABLE sessions ADD COLUMN model_id TEXT NOT NULL DEFAULT ''`); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Store) CreateWorkspace(ctx context.Context, w Workspace) (Workspace, error) {
@@ -505,6 +411,240 @@ func (s *Store) AppendSessionEvent(ctx context.Context, sessionID, payload strin
 	return nil
 }
 
+type SessionEventRecord struct {
+	ID        int64     `json:"id"`
+	Payload   string    `json:"payload"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+func (s *Store) ListSessionEventsPage(ctx context.Context, sessionID string, beforeID, afterID int64, limit int) ([]SessionEventRecord, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+
+	var (
+		rows    *sql.Rows
+		err     error
+		reverse bool
+	)
+	switch {
+	case afterID > 0 && beforeID > 0:
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, payload, created_at FROM session_events WHERE session_id = ? AND id > ? AND id < ? ORDER BY id ASC LIMIT ?`,
+			sessionID, afterID, beforeID, limit,
+		)
+	case afterID > 0:
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, payload, created_at FROM session_events WHERE session_id = ? AND id > ? ORDER BY id ASC LIMIT ?`,
+			sessionID, afterID, limit,
+		)
+	case beforeID > 0:
+		reverse = true
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, payload, created_at FROM session_events WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT ?`,
+			sessionID, beforeID, limit,
+		)
+	default:
+		reverse = true
+		rows, err = s.db.QueryContext(ctx,
+			`SELECT id, payload, created_at FROM session_events WHERE session_id = ? ORDER BY id DESC LIMIT ?`,
+			sessionID, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("list session events page: %w", err)
+	}
+	defer rows.Close()
+
+	records := make([]SessionEventRecord, 0)
+	for rows.Next() {
+		var r SessionEventRecord
+		if err := rows.Scan(&r.ID, &r.Payload, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan session event record: %w", err)
+		}
+		records = append(records, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if reverse {
+		for i, j := 0, len(records)-1; i < j; i, j = i+1, j-1 {
+			records[i], records[j] = records[j], records[i]
+		}
+	}
+	return records, nil
+}
+
+func isCompactableChunkType(evType string) bool {
+	return evType == "assistant_chunk" || evType == "thought" || evType == "thought_chunk" || evType == "thinking_chunk"
+}
+
+func sameEventAttributesExceptText(a, b map[string]any) bool {
+	if len(a) != len(b) {
+		// Allow one map to have "text" and the other to omit it? Both chunk events typically have "text",
+		// but let's compare all keys excluding "text" accurately.
+	}
+	for k, va := range a {
+		if k == "text" {
+			continue
+		}
+		vb, ok := b[k]
+		if !ok || !reflect.DeepEqual(va, vb) {
+			return false
+		}
+	}
+	for k := range b {
+		if k == "text" {
+			continue
+		}
+		if _, ok := a[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+type compactRawEvent struct {
+	id      int64
+	payload string
+	parsed  map[string]any
+	evType  string
+	text    string
+	hasText bool
+	valid   bool
+}
+
+func loadSessionEventsForCompaction(ctx context.Context, tx *sql.Tx, sessionID string, minID int64) ([]compactRawEvent, int, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT id, payload FROM session_events WHERE session_id = ? AND id >= ? ORDER BY id ASC`,
+		sessionID, minID,
+	)
+	if err != nil {
+		return nil, -1, fmt.Errorf("query session events for compaction: %w", err)
+	}
+
+	var events []compactRawEvent
+	lastUserIdx := -1
+	for rows.Next() {
+		var ev compactRawEvent
+		if err := rows.Scan(&ev.id, &ev.payload); err != nil {
+			rows.Close()
+			return nil, -1, fmt.Errorf("scan session event for compaction: %w", err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(ev.payload), &m); err == nil && m != nil {
+			ev.parsed = m
+			ev.evType, _ = m["type"].(string)
+			if t, ok := m["text"].(string); ok {
+				ev.text = t
+				ev.hasText = true
+			} else if _, exists := m["text"]; !exists {
+				ev.hasText = true
+			}
+			ev.valid = true
+			if ev.evType == "user" {
+				lastUserIdx = len(events)
+			}
+		}
+		events = append(events, ev)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, -1, fmt.Errorf("close session events rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, -1, fmt.Errorf("iterate session events rows: %w", err)
+	}
+	return events, lastUserIdx, nil
+}
+
+func (s *Store) CompactSessionTurnEvents(ctx context.Context, sessionID string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin compact session events: %w", err)
+	}
+	defer tx.Rollback()
+
+	var minID int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(id), 0) FROM session_events WHERE session_id = ? AND payload LIKE '%"user"%'`,
+		sessionID,
+	).Scan(&minID); err != nil {
+		return fmt.Errorf("find last user event for compaction: %w", err)
+	}
+
+	events, lastUserIdx, err := loadSessionEventsForCompaction(ctx, tx, sessionID, minID)
+	if err != nil {
+		return err
+	}
+	if minID > 0 && (len(events) == 0 || !events[0].valid || events[0].evType != "user") {
+		events, lastUserIdx, err = loadSessionEventsForCompaction(ctx, tx, sessionID, 0)
+		if err != nil {
+			return err
+		}
+	}
+
+	startIdx := lastUserIdx + 1
+	if startIdx >= len(events) {
+		return tx.Commit()
+	}
+
+	var deleteIDs []int64
+	i := startIdx
+	for i < len(events) {
+		cur := events[i]
+		if !cur.valid || !cur.hasText || !isCompactableChunkType(cur.evType) {
+			i++
+			continue
+		}
+
+		j := i + 1
+		for j < len(events) {
+			nxt := events[j]
+			if !nxt.valid || !nxt.hasText || nxt.evType != cur.evType || !sameEventAttributesExceptText(cur.parsed, nxt.parsed) {
+				break
+			}
+			j++
+		}
+
+		if j-i > 1 {
+			var sb strings.Builder
+			for k := i; k < j; k++ {
+				sb.WriteString(events[k].text)
+			}
+			cur.parsed["text"] = sb.String()
+			merged, err := json.Marshal(cur.parsed)
+			if err != nil {
+				return fmt.Errorf("marshal compacted event: %w", err)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE session_events SET payload = ? WHERE id = ?`, string(merged), cur.id); err != nil {
+				return fmt.Errorf("update compacted event: %w", err)
+			}
+			for k := i + 1; k < j; k++ {
+				deleteIDs = append(deleteIDs, events[k].id)
+			}
+		}
+		i = j
+	}
+
+	if len(deleteIDs) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `DELETE FROM session_events WHERE id = ?`)
+		if err != nil {
+			return fmt.Errorf("prepare delete compacted events: %w", err)
+		}
+		defer stmt.Close()
+		for _, id := range deleteIDs {
+			if _, err := stmt.ExecContext(ctx, id); err != nil {
+				return fmt.Errorf("delete compacted event %d: %w", id, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit compact session events: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) ListSessionEvents(ctx context.Context, sessionID string) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT payload FROM session_events WHERE session_id = ? ORDER BY id ASC`,
@@ -527,9 +667,13 @@ func (s *Store) ListSessionEvents(ctx context.Context, sessionID string) ([]stri
 }
 
 func (s *Store) CreateCustomProvider(ctx context.Context, p CustomProvider) (CustomProvider, error) {
-	_, err := s.db.ExecContext(ctx,
+	encKey, err := s.encrypt(p.APIKey)
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("encrypt custom provider api key: %w", err)
+	}
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO custom_providers (id, name, base_url, api_key, model) VALUES (?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, p.APIKey, p.Model,
+		p.ID, p.Name, p.BaseURL, encKey, p.Model,
 	)
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("insert custom provider: %w", err)
@@ -549,6 +693,10 @@ func (s *Store) GetCustomProvider(ctx context.Context, id string) (CustomProvide
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("get custom provider: %w", err)
 	}
+	p.APIKey, err = s.decrypt(p.APIKey)
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("decrypt custom provider api key: %w", err)
+	}
 	return p, nil
 }
 
@@ -567,15 +715,23 @@ func (s *Store) ListCustomProviders(ctx context.Context) ([]CustomProvider, erro
 		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan custom provider: %w", err)
 		}
+		p.APIKey, err = s.decrypt(p.APIKey)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt custom provider api key: %w", err)
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) UpdateCustomProvider(ctx context.Context, p CustomProvider) (CustomProvider, error) {
+	encKey, err := s.encrypt(p.APIKey)
+	if err != nil {
+		return CustomProvider{}, fmt.Errorf("encrypt custom provider api key: %w", err)
+	}
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE custom_providers SET name = ?, base_url = ?, api_key = ?, model = ? WHERE id = ?`,
-		p.Name, p.BaseURL, p.APIKey, p.Model, p.ID,
+		p.Name, p.BaseURL, encKey, p.Model, p.ID,
 	)
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("update custom provider: %w", err)
@@ -655,14 +811,22 @@ func (s *Store) CreateMCPServer(ctx context.Context, m MCPServer) (MCPServer, er
 	if m.HeadersJSON == "" {
 		m.HeadersJSON = "[]"
 	}
+	encEnv, err := s.encrypt(m.EnvJSON)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("encrypt mcp env: %w", err)
+	}
+	encHeaders, err := s.encrypt(m.HeadersJSON)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("encrypt mcp headers: %w", err)
+	}
 	enabledVal := 0
 	if m.Enabled {
 		enabledVal = 1
 	}
-	_, err := s.db.ExecContext(ctx,
+	_, err = s.db.ExecContext(ctx,
 		`INSERT INTO mcp_servers (id, name, transport, command, args_json, env_json, url, headers_json, enabled)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.ID, m.Name, m.Transport, m.Command, m.ArgsJSON, m.EnvJSON, m.URL, m.HeadersJSON, enabledVal,
+		m.ID, m.Name, m.Transport, m.Command, m.ArgsJSON, encEnv, m.URL, encHeaders, enabledVal,
 	)
 	if err != nil {
 		return MCPServer{}, fmt.Errorf("insert mcp server: %w", err)
@@ -682,6 +846,14 @@ func (s *Store) GetMCPServer(ctx context.Context, id string) (MCPServer, error) 
 	}
 	if err != nil {
 		return MCPServer{}, fmt.Errorf("get mcp server: %w", err)
+	}
+	m.EnvJSON, err = s.decrypt(m.EnvJSON)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("decrypt mcp env: %w", err)
+	}
+	m.HeadersJSON, err = s.decrypt(m.HeadersJSON)
+	if err != nil {
+		return MCPServer{}, fmt.Errorf("decrypt mcp headers: %w", err)
 	}
 	m.Enabled = enabledVal != 0
 	return m, nil
@@ -703,6 +875,14 @@ func (s *Store) ListMCPServers(ctx context.Context) ([]MCPServer, error) {
 		var enabledVal int
 		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &m.ArgsJSON, &m.EnvJSON, &m.URL, &m.HeadersJSON, &enabledVal, &m.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan mcp server: %w", err)
+		}
+		m.EnvJSON, err = s.decrypt(m.EnvJSON)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt mcp env: %w", err)
+		}
+		m.HeadersJSON, err = s.decrypt(m.HeadersJSON)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt mcp headers: %w", err)
 		}
 		m.Enabled = enabledVal != 0
 		out = append(out, m)
@@ -751,6 +931,12 @@ func (s *Store) ListAppSettings(ctx context.Context) (map[string]string, error) 
 		if err := rows.Scan(&k, &v); err != nil {
 			return nil, fmt.Errorf("scan app setting: %w", err)
 		}
+		if isSecretSettingKey(k) {
+			v, err = s.decrypt(v)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt app setting %q: %w", k, err)
+			}
+		}
 		out[k] = v
 	}
 	return out, rows.Err()
@@ -765,15 +951,29 @@ func (s *Store) GetAppSetting(ctx context.Context, key string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("get app setting: %w", err)
 	}
+	if isSecretSettingKey(key) {
+		val, err = s.decrypt(val)
+		if err != nil {
+			return "", fmt.Errorf("decrypt app setting %q: %w", key, err)
+		}
+	}
 	return val, nil
 }
 
 func (s *Store) SetAppSetting(ctx context.Context, key, value string) error {
+	storeVal := value
+	if isSecretSettingKey(key) {
+		var err error
+		storeVal, err = s.encrypt(value)
+		if err != nil {
+			return fmt.Errorf("encrypt app setting %q: %w", key, err)
+		}
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO app_settings (key, value, updated_at)
 		 VALUES (?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP`,
-		key, value,
+		key, storeVal,
 	)
 	if err != nil {
 		return fmt.Errorf("set app setting: %w", err)
@@ -785,6 +985,116 @@ func (s *Store) DeleteAppSetting(ctx context.Context, key string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?`, key)
 	if err != nil {
 		return fmt.Errorf("delete app setting: %w", err)
+	}
+	return nil
+}
+
+type PairedDevice struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	TokenHash  string     `json:"-"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func (d PairedDevice) IsExpired(now time.Time) bool {
+	return d.ExpiresAt != nil && !d.ExpiresAt.IsZero() && now.After(*d.ExpiresAt)
+}
+
+func scanPairedDevice(scanner interface{ Scan(dest ...any) error }) (PairedDevice, error) {
+	var d PairedDevice
+	var lastSeen, expires sql.NullTime
+	if err := scanner.Scan(&d.ID, &d.Name, &d.TokenHash, &lastSeen, &expires, &d.CreatedAt); err != nil {
+		return PairedDevice{}, err
+	}
+	if lastSeen.Valid {
+		t := lastSeen.Time
+		d.LastSeenAt = &t
+	}
+	if expires.Valid {
+		t := expires.Time
+		d.ExpiresAt = &t
+	}
+	return d, nil
+}
+
+func (s *Store) CreatePairedDevice(ctx context.Context, d PairedDevice) (PairedDevice, error) {
+	var lastSeen, expires sql.NullTime
+	if d.LastSeenAt != nil {
+		lastSeen = sql.NullTime{Time: d.LastSeenAt.UTC(), Valid: true}
+	}
+	if d.ExpiresAt != nil {
+		expires = sql.NullTime{Time: d.ExpiresAt.UTC(), Valid: true}
+	}
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO paired_devices (id, name, token_hash, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
+		d.ID, d.Name, d.TokenHash, lastSeen, expires,
+	)
+	if err != nil {
+		return PairedDevice{}, fmt.Errorf("insert paired device: %w", err)
+	}
+	return s.GetPairedDeviceByTokenHash(ctx, d.TokenHash)
+}
+
+func (s *Store) ListPairedDevices(ctx context.Context) ([]PairedDevice, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, name, token_hash, last_seen_at, expires_at, created_at FROM paired_devices ORDER BY created_at DESC`,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list paired devices: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]PairedDevice, 0)
+	for rows.Next() {
+		d, err := scanPairedDevice(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan paired device: %w", err)
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetPairedDeviceByTokenHash(ctx context.Context, tokenHash string) (PairedDevice, error) {
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, name, token_hash, last_seen_at, expires_at, created_at FROM paired_devices WHERE token_hash = ?`,
+		tokenHash,
+	)
+	d, err := scanPairedDevice(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return PairedDevice{}, ErrNotFound
+	}
+	if err != nil {
+		return PairedDevice{}, fmt.Errorf("get paired device: %w", err)
+	}
+	return d, nil
+}
+
+func (s *Store) TouchPairedDeviceLastSeen(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE paired_devices SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("touch paired device: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeletePairedDevice(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM paired_devices WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete paired device: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

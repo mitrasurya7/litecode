@@ -2,8 +2,12 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestStoreWorkspaceAndSessionCRUD(t *testing.T) {
@@ -258,5 +262,261 @@ func TestSessionModelAndAppSettingsPersistence(t *testing.T) {
 	}
 	if settings["prefs"] != `{"defaultModelId":"codex:gpt-5.4"}` {
 		t.Fatalf("unexpected app_settings[prefs]: %q", settings["prefs"])
+	}
+}
+
+func TestPairedDevicesCRUDAndExpiry(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	future := now.Add(24 * time.Hour)
+	past := now.Add(-1 * time.Hour)
+
+	d1, err := store.CreatePairedDevice(ctx, PairedDevice{
+		ID:        "dev-1",
+		Name:      "Pixel 9",
+		TokenHash: "hash-1",
+		ExpiresAt: &future,
+	})
+	if err != nil {
+		t.Fatalf("CreatePairedDevice 1: %v", err)
+	}
+	if d1.IsExpired(now) {
+		t.Fatal("expected dev-1 not expired")
+	}
+
+	d2, err := store.CreatePairedDevice(ctx, PairedDevice{
+		ID:        "dev-2",
+		Name:      "Old Tablet",
+		TokenHash: "hash-2",
+		ExpiresAt: &past,
+	})
+	if err != nil {
+		t.Fatalf("CreatePairedDevice 2: %v", err)
+	}
+	if !d2.IsExpired(now) {
+		t.Fatal("expected dev-2 to be expired")
+	}
+
+	got, err := store.GetPairedDeviceByTokenHash(ctx, "hash-1")
+	if err != nil || got.ID != "dev-1" || got.Name != "Pixel 9" {
+		t.Fatalf("GetPairedDeviceByTokenHash: got %+v, err=%v", got, err)
+	}
+
+	if err := store.TouchPairedDeviceLastSeen(ctx, "dev-1"); err != nil {
+		t.Fatalf("TouchPairedDeviceLastSeen: %v", err)
+	}
+	got, err = store.GetPairedDeviceByTokenHash(ctx, "hash-1")
+	if err != nil || got.LastSeenAt == nil {
+		t.Fatalf("expected LastSeenAt populated after touch, got %+v err=%v", got, err)
+	}
+
+	list, err := store.ListPairedDevices(ctx)
+	if err != nil || len(list) != 2 {
+		t.Fatalf("ListPairedDevices: got %d, err=%v", len(list), err)
+	}
+
+	if err := store.DeletePairedDevice(ctx, "dev-1"); err != nil {
+		t.Fatalf("DeletePairedDevice: %v", err)
+	}
+	if _, err := store.GetPairedDeviceByTokenHash(ctx, "hash-1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestCompactSessionTurnEventsAndPagination(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if _, err := store.CreateWorkspace(ctx, Workspace{ID: "w-c", Name: "demo", RepoPath: "/tmp/demo"}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if _, err := store.CreateSession(ctx, Session{
+		ID:           "s-c",
+		WorkspaceID:  "w-c",
+		Title:        "compact",
+		BranchName:   "main",
+		WorktreePath: "/tmp/demo",
+		AgentCommand: "sh",
+		Status:       "idle",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Previous turn (before last user event) should remain untouched.
+	if err := store.AppendSessionEvent(ctx, "s-c", `{"type":"assistant_chunk","text":"old1"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSessionEvent(ctx, "s-c", `{"type":"assistant_chunk","text":"old2"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSessionEvent(ctx, "s-c", `{"type":"user","text":"current prompt"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Current turn: 50 assistant_chunk -> tool_call -> 5 thought -> 4 thought_chunk -> 3 thinking_chunk -> done
+	var expectedAssistant strings.Builder
+	for i := 0; i < 50; i++ {
+		part := fmt.Sprintf("tok%d ", i)
+		expectedAssistant.WriteString(part)
+		payload, _ := json.Marshal(map[string]any{"type": "assistant_chunk", "text": part})
+		if err := store.AppendSessionEvent(ctx, "s-c", string(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AppendSessionEvent(ctx, "s-c", `{"type":"tool_call","name":"read_file"}`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		payload, _ := json.Marshal(map[string]any{"type": "thought", "text": fmt.Sprintf("t%d ", i)})
+		if err := store.AppendSessionEvent(ctx, "s-c", string(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 4; i++ {
+		payload, _ := json.Marshal(map[string]any{"type": "thought_chunk", "text": fmt.Sprintf("tc%d", i)})
+		if err := store.AppendSessionEvent(ctx, "s-c", string(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		payload, _ := json.Marshal(map[string]any{"type": "thinking_chunk", "text": fmt.Sprintf("c%d", i)})
+		if err := store.AppendSessionEvent(ctx, "s-c", string(payload)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.AppendSessionEvent(ctx, "s-c", `{"type":"done"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.CompactSessionTurnEvents(ctx, "s-c"); err != nil {
+		t.Fatalf("CompactSessionTurnEvents: %v", err)
+	}
+
+	events, err := store.ListSessionEvents(ctx, "s-c")
+	if err != nil {
+		t.Fatalf("ListSessionEvents: %v", err)
+	}
+	// Expected: old1, old2, user, 1 assistant_chunk, tool_call, 1 thought, 1 thought_chunk, 1 thinking_chunk, done = 9
+	if len(events) != 9 {
+		t.Fatalf("expected 9 events after compaction, got %d: %v", len(events), events)
+	}
+
+	var compactedAssistant map[string]any
+	if err := json.Unmarshal([]byte(events[3]), &compactedAssistant); err != nil {
+		t.Fatalf("unmarshal compacted assistant: %v", err)
+	}
+	if compactedAssistant["type"] != "assistant_chunk" || compactedAssistant["text"] != expectedAssistant.String() {
+		t.Fatalf("unexpected compacted assistant: %+v", compactedAssistant)
+	}
+	if !strings.Contains(events[4], `"tool_call"`) {
+		t.Fatalf("expected tool_call at index 4, got %s", events[4])
+	}
+	if !strings.Contains(events[5], `"t0 t1 t2 t3 t4 "`) {
+		t.Fatalf("expected compacted thought at index 5, got %s", events[5])
+	}
+	if !strings.Contains(events[6], `"thought_chunk"`) || !strings.Contains(events[6], `"tc0tc1tc2tc3"`) {
+		t.Fatalf("expected compacted thought_chunk at index 6, got %s", events[6])
+	}
+	if !strings.Contains(events[7], `"c0c1c2"`) {
+		t.Fatalf("expected compacted thinking_chunk at index 7, got %s", events[7])
+	}
+	if events[8] != `{"type":"done"}` {
+		t.Fatalf("expected done at index 8, got %s", events[8])
+	}
+
+	// Verify cursor pagination on the 9 remaining events.
+	page1, err := store.ListSessionEventsPage(ctx, "s-c", 0, 0, 3)
+	if err != nil || len(page1) != 3 {
+		t.Fatalf("ListSessionEventsPage latest 3: got %d, err=%v", len(page1), err)
+	}
+	if page1[0].ID >= page1[1].ID || page1[1].ID >= page1[2].ID {
+		t.Fatalf("expected ascending IDs in page1, got %+v", page1)
+	}
+
+	pageBefore, err := store.ListSessionEventsPage(ctx, "s-c", page1[0].ID, 0, 3)
+	if err != nil || len(pageBefore) != 3 {
+		t.Fatalf("ListSessionEventsPage beforeID: got %d, err=%v", len(pageBefore), err)
+	}
+	if pageBefore[2].ID >= page1[0].ID {
+		t.Fatalf("expected pageBefore IDs < page1[0].ID")
+	}
+
+	pageAfter, err := store.ListSessionEventsPage(ctx, "s-c", 0, pageBefore[2].ID, 10)
+	if err != nil || len(pageAfter) != 3 {
+		t.Fatalf("ListSessionEventsPage afterID: got %d, err=%v", len(pageAfter), err)
+	}
+	if pageAfter[0].ID != page1[0].ID {
+		t.Fatalf("expected pageAfter[0] to match page1[0], got %d vs %d", pageAfter[0].ID, page1[0].ID)
+	}
+}
+
+func TestCompactSessionTurnEventsFallbackOnUserSubstring(t *testing.T) {
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	if _, err := store.CreateWorkspace(ctx, Workspace{ID: "w-fb", Name: "demo", RepoPath: "/tmp/demo"}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	if _, err := store.CreateSession(ctx, Session{
+		ID:           "s-fb",
+		WorkspaceID:  "w-fb",
+		Title:        "fallback",
+		BranchName:   "main",
+		WorktreePath: "/tmp/demo",
+		AgentCommand: "sh",
+		Status:       "idle",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if err := store.AppendSessionEvent(ctx, "s-fb", `{"type":"assistant_chunk","text":"prior"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSessionEvent(ctx, "s-fb", `{"type":"assistant_chunk","text":"turn"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSessionEvent(ctx, "s-fb", `{"type":"user","text":"go"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AppendSessionEvent(ctx, "s-fb", `{"type":"assistant_chunk","text":"hello "}`); err != nil {
+		t.Fatal(err)
+	}
+	// Contains literal `"user"` substring so LIKE '%"user"%' matches this row instead of the real user event.
+	if err := store.AppendSessionEvent(ctx, "s-fb", `{"type":"assistant_chunk","text":"\"user\" guide"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.CompactSessionTurnEvents(ctx, "s-fb"); err != nil {
+		t.Fatalf("CompactSessionTurnEvents: %v", err)
+	}
+
+	events, err := store.ListSessionEvents(ctx, "s-fb")
+	if err != nil {
+		t.Fatalf("ListSessionEvents: %v", err)
+	}
+	// Expected: prior, turn, user, compacted("hello \"user\" guide") = 4
+	if len(events) != 4 {
+		t.Fatalf("expected 4 events after fallback compaction, got %d: %v", len(events), events)
+	}
+	var last map[string]any
+	if err := json.Unmarshal([]byte(events[3]), &last); err != nil {
+		t.Fatalf("unmarshal compacted event: %v", err)
+	}
+	if last["text"] != `hello "user" guide` {
+		t.Fatalf("unexpected compacted text: %q", last["text"])
 	}
 }
