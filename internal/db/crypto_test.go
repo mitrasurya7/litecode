@@ -273,8 +273,9 @@ PRAGMA user_version = 1;
 	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("expected user_version=2, got %d", version)
+	wantVersion := schemaMigrations[len(schemaMigrations)-1].version
+	if version != wantVersion {
+		t.Fatalf("expected user_version=%d, got %d", wantVersion, version)
 	}
 
 	var rawKey, rawEnv, rawHeaders, rawTok string
