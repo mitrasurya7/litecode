@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { Bell, Blocks, Check, Copy, Download, ExternalLink, GitBranch, Info, Keyboard, Loader2, Mic, Monitor, Moon, Plug, RefreshCw, Smartphone, Sparkles, Sun, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Activity, Bell, Blocks, Check, Copy, Download, ExternalLink, GitBranch, Image, Info, Keyboard, Loader2, Mic, Monitor, Moon, Plug, RefreshCw, Smartphone, Sparkles, Sun, Trash2 } from 'lucide-react';
 import { encode as encodeQR } from 'uqr';
 import { api } from '../api';
 import { LiteCodeLogo } from '../components/LiteCodeLogo';
@@ -10,11 +10,11 @@ import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
-import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
+import { buildThemePrompt, sanitizeBgImageUrl, sanitizeCustomThemeCss, THEME_PRESETS, type LiteCodePrefs, type ThemeMode, type UIFont, type UIRadius } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, PairedDevice, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, PairedDevice, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, UsageOverview, UsagePeriod, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
 
-export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
+export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'usage' | 'worktrees' | 'keybindings' | 'about';
 
 interface SettingsDialogProps {
   acpStatus: ACPStatus | null;
@@ -44,6 +44,7 @@ const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
   { id: 'skills', label: 'Skills', icon: <Sparkles className="size-3.5" /> },
   { id: 'mcp', label: 'MCP Servers', icon: <Plug className="size-3.5" /> },
   { id: 'providers', label: 'Providers', icon: <Blocks className="size-3.5" /> },
+  { id: 'usage', label: 'Usage', icon: <Activity className="size-3.5" /> },
   { id: 'worktrees', label: 'Worktrees', icon: <GitBranch className="size-3.5" /> },
   { id: 'keybindings', label: 'Keybindings', icon: <Keyboard className="size-3.5" /> },
   { id: 'about', label: 'About', icon: <Info className="size-3.5" /> },
@@ -84,6 +85,16 @@ export function SettingsDialog({
     typeof Notification === 'undefined' ? 'unsupported' : Notification.permission,
   );
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [themePromptText, setThemePromptText] = useState('');
+  const [promptCopied, setPromptCopied] = useState(false);
+  const [cssNotice, setCssNotice] = useState<string | null>(null);
+  const [bgInput, setBgInput] = useState(() => (prefs.bgImage.startsWith('data:') ? '' : prefs.bgImage));
+  const [bgError, setBgError] = useState<string | null>(null);
+  const bgFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setBgInput(prefs.bgImage.startsWith('data:') ? '' : prefs.bgImage);
+  }, [prefs.bgImage]);
 
   useEffect(() => {
     let cancelled = false;
@@ -145,6 +156,309 @@ export function SettingsDialog({
                   {themeBtn('system', 'System', <Monitor className="size-3.5" />)}
                 </div>
               </Field>
+              <div className="border-b border-border py-3">
+                <div className="mb-2">
+                  <div className="text-[13px]">Color preset</div>
+                  <div className="mt-0.5 text-xs text-muted-foreground">Pick a built-in palette or override below.</div>
+                </div>
+                <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                  {THEME_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => onUpdatePrefs({ themePreset: p.id })}
+                      className={cn(
+                        'flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-md border px-2 py-1 text-xs transition-colors',
+                        prefs.themePreset === p.id
+                          ? 'border-primary bg-accent text-foreground'
+                          : 'border-border text-muted-foreground hover:bg-accent/60 hover:text-foreground',
+                      )}
+                    >
+                      <span
+                        className="size-2.5 shrink-0 rounded-full border border-black/15"
+                        style={{ backgroundColor: p.swatch }}
+                      />
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <Field label="Accent color" hint="Custom primary accent color (overrides preset).">
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="color"
+                    aria-label="Accent color"
+                    value={prefs.customAccent || THEME_PRESETS.find((p) => p.id === prefs.themePreset)?.swatch || '#6366f1'}
+                    onChange={(e) => onUpdatePrefs({ customAccent: e.target.value })}
+                    className="h-7 w-9 cursor-pointer rounded border border-border bg-transparent p-0.5"
+                  />
+                  {prefs.customAccent && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => onUpdatePrefs({ customAccent: '' })}
+                    >
+                      Reset
+                    </Button>
+                  )}
+                </div>
+              </Field>
+              <Field label="Corner radius" hint="Roundness for buttons, cards, and inputs.">
+                <div className="flex rounded-md border border-border p-0.5">
+                  {([
+                    ['none', 'Sharp'],
+                    ['sm', 'SM'],
+                    ['md', 'MD'],
+                    ['lg', 'LG'],
+                  ] as [UIRadius, string][]).map(([id, label]) => (
+                    <Button
+                      key={id}
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => onUpdatePrefs({ uiRadius: id })}
+                      className={cn(prefs.uiRadius === id && 'bg-accent text-foreground')}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              </Field>
+              <Field label="UI font" hint="Font family used across the interface.">
+                <div className="flex rounded-md border border-border p-0.5">
+                  {([
+                    ['inter', 'Inter'],
+                    ['system', 'System'],
+                    ['mono', 'Mono'],
+                  ] as [UIFont, string][]).map(([id, label]) => (
+                    <Button
+                      key={id}
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => onUpdatePrefs({ uiFont: id })}
+                      className={cn(prefs.uiFont === id && 'bg-accent text-foreground')}
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              </Field>
+              <div className="border-b border-border py-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13px]">Background image</div>
+                    <div className="mt-0.5 text-xs text-muted-foreground">
+                      Set an optional wallpaper via https:// URL or local image (max 2 MB).
+                    </div>
+                  </div>
+                  {prefs.bgImage && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setBgError(null);
+                        setBgInput('');
+                        onUpdatePrefs({ bgImage: '' });
+                      }}
+                    >
+                      <Trash2 className="size-3" />
+                      Clear
+                    </Button>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    value={bgInput}
+                    onChange={(e) => {
+                      setBgError(null);
+                      setBgInput(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key !== 'Enter') return;
+                      const safe = sanitizeBgImageUrl(bgInput);
+                      if (bgInput.trim() && !safe) {
+                        setBgError('Use a valid http:// or https:// image URL.');
+                        return;
+                      }
+                      onUpdatePrefs({ bgImage: safe });
+                    }}
+                    placeholder={prefs.bgImage.startsWith('data:') ? 'Local image active' : 'https://example.com/wallpaper.jpg'}
+                    className="h-7 flex-1 text-xs"
+                  />
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      const safe = sanitizeBgImageUrl(bgInput);
+                      if (bgInput.trim() && !safe) {
+                        setBgError('Use a valid http:// or https:// image URL.');
+                        return;
+                      }
+                      setBgError(null);
+                      onUpdatePrefs({ bgImage: safe });
+                    }}
+                  >
+                    Apply
+                  </Button>
+                  <input
+                    ref={bgFileInputRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      if (file.size > 2 * 1024 * 1024) {
+                        setBgError('Image must be 2 MB or smaller.');
+                        return;
+                      }
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        const result = typeof reader.result === 'string' ? sanitizeBgImageUrl(reader.result) : '';
+                        if (!result) {
+                          setBgError('Unsupported image format.');
+                          return;
+                        }
+                        setBgError(null);
+                        setBgInput('');
+                        onUpdatePrefs({ bgImage: result });
+                      };
+                      reader.readAsDataURL(file);
+                    }}
+                  />
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => bgFileInputRef.current?.click()}
+                  >
+                    <Image className="size-3" />
+                    Upload
+                  </Button>
+                </div>
+                {bgError && <div className="text-[11px] text-destructive">{bgError}</div>}
+                {prefs.bgImage && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <label className="space-y-1 text-[11px] text-muted-foreground">
+                      <div className="flex items-center justify-between">
+                        <span>Overlay dim</span>
+                        <span className="tabular-nums text-foreground">{prefs.bgDim}%</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={95}
+                        value={prefs.bgDim}
+                        onChange={(e) => onUpdatePrefs({ bgDim: Number(e.target.value) })}
+                        className="w-full accent-primary"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[11px] text-muted-foreground">
+                      <div className="flex items-center justify-between">
+                        <span>Blur</span>
+                        <span className="tabular-nums text-foreground">{prefs.bgBlur}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={24}
+                        value={prefs.bgBlur}
+                        onChange={(e) => onUpdatePrefs({ bgBlur: Number(e.target.value) })}
+                        className="w-full accent-primary"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+              <div className="border-b border-border/60 py-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[13px] font-medium text-foreground">Custom CSS</div>
+                    <div className="text-xs text-muted-foreground">
+                      Optional CSS overrides applied live (e.g. <code>:root &#123; --sidebar: #0d1117; &#125;</code>).
+                    </div>
+                  </div>
+                  {(prefs.customCss || prefs.themePreset !== 'neutral' || prefs.customAccent || prefs.uiRadius !== 'md' || prefs.uiFont !== 'inter' || prefs.bgImage) && (
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() =>
+                        onUpdatePrefs({
+                          themePreset: 'neutral',
+                          customAccent: '',
+                          uiRadius: 'md',
+                          uiFont: 'inter',
+                          customCss: '',
+                          bgImage: '',
+                          bgDim: 78,
+                          bgBlur: 0,
+                        })
+                      }
+                    >
+                      Reset Style
+                    </Button>
+                  )}
+                </div>
+                <textarea
+                  value={prefs.customCss}
+                  onChange={(e) => {
+                    setCssNotice(null);
+                    onUpdatePrefs({ customCss: e.target.value });
+                  }}
+                  placeholder={`:root {\n  --background: #0d1117;\n  --primary: #58a6ff;\n}`}
+                  rows={3}
+                  spellCheck={false}
+                  className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+                />
+                <div className="mt-2 rounded-md border border-border/70 bg-muted/20 p-2.5 space-y-2">
+                  <div className="text-[11px] font-medium text-foreground">
+                    Custom via AI Prompt
+                  </div>
+                  <div className="text-[11px] text-muted-foreground">
+                    Describe your theme, copy the guarded prompt (restricted to safe CSS color &amp; radius tokens only), paste it into any AI, then paste the CSS result above.
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      value={themePromptText}
+                      onChange={(e) => setThemePromptText(e.target.value)}
+                      placeholder="e.g. Cyberpunk dark blue-violet, soft borders"
+                      className="h-7 flex-1 text-xs"
+                    />
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        const prompt = buildThemePrompt(themePromptText, prefs.theme);
+                        void navigator.clipboard?.writeText(prompt).then(() => {
+                          setPromptCopied(true);
+                          setTimeout(() => setPromptCopied(false), 1800);
+                        });
+                      }}
+                    >
+                      {promptCopied ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
+                      {promptCopied ? 'Copied' : 'Copy Prompt'}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={!prefs.customCss.trim()}
+                      onClick={() => {
+                        const { css, dropped } = sanitizeCustomThemeCss(prefs.customCss);
+                        onUpdatePrefs({ customCss: css });
+                        setCssNotice(
+                          dropped.length > 0
+                            ? `Filtered unsafe/unsupported entries: ${dropped.join(', ')}`
+                            : 'CSS validated & applied safely.',
+                        );
+                      }}
+                    >
+                      Validate
+                    </Button>
+                  </div>
+                  {cssNotice && (
+                    <div className="text-[11px] text-muted-foreground">{cssNotice}</div>
+                  )}
+                </div>
+              </div>
               <Field label="Desktop notifications" hint="Notify when a running thread completes or fails.">
                 {notif === 'granted' ? (
                   <Badge variant="success">Enabled</Badge>
@@ -306,6 +620,8 @@ export function SettingsDialog({
 
           {section === 'remote' && <RemotePairingSection />}
 
+          {section === 'usage' && <UsageSection />}
+
           {section === 'worktrees' && (
             <>
               <Field label="Worktree location" hint="Relative to each registered repository.">
@@ -365,6 +681,281 @@ function formatDiskBytes(bytes: number): string {
     i++;
   }
   return `${val.toFixed(val >= 100 ? 0 : 1)} ${units[i]}`;
+}
+
+function formatCompactTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+const USAGE_PERIODS: { id: UsagePeriod; label: string }[] = [
+  { id: 'day', label: 'Daily' },
+  { id: 'month', label: 'Monthly' },
+  { id: 'year', label: 'Yearly' },
+  { id: 'all', label: 'All Time' },
+];
+
+function UsageSection() {
+  const [period, setPeriod] = useState<UsagePeriod>('month');
+  const [data, setData] = useState<UsageOverview | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [resetting, setResetting] = useState<string | null>(null);
+  const [confirmAll, setConfirmAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadUsage = async (p: UsagePeriod) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.getUsageOverview(p);
+      setData(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load usage');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api
+      .getUsageOverview(period)
+      .then((res) => {
+        if (!cancelled) setData(res);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load usage');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [period]);
+
+  const handleReset = async (workspaceId?: string) => {
+    const key = workspaceId ?? '__all__';
+    setResetting(key);
+    setError(null);
+    try {
+      await api.resetUsage(workspaceId);
+      setConfirmAll(false);
+      await loadUsage(period);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset usage');
+    } finally {
+      setResetting(null);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex rounded-md border border-border p-0.5">
+          {USAGE_PERIODS.map((p) => (
+            <Button
+              key={p.id}
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setConfirmAll(false);
+                setPeriod(p.id);
+              }}
+              className={cn(period === p.id && 'bg-accent text-foreground')}
+            >
+              {p.label}
+            </Button>
+          ))}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={loading}
+            onClick={() => void loadUsage(period)}
+            title="Refresh usage"
+          >
+            <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
+          </Button>
+          {confirmAll ? (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="destructive"
+                size="xs"
+                disabled={resetting !== null}
+                onClick={() => void handleReset()}
+              >
+                {resetting === '__all__' ? <Loader2 className="size-3 animate-spin" /> : 'Confirm Reset'}
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setConfirmAll(false)}>
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button
+              variant="outline"
+              size="xs"
+              disabled={loading || !data || data.total_tokens === 0}
+              onClick={() => setConfirmAll(true)}
+            >
+              <Trash2 className="size-3" />
+              Reset All
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {error && <p className="text-xs text-destructive">{error}</p>}
+
+      {loading && !data ? (
+        <div className="flex items-center gap-2 py-8 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" />
+          Loading usage…
+        </div>
+      ) : !data || data.total_tokens === 0 ? (
+        <div className="rounded-md border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+          No token usage recorded for this period yet.
+        </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-3 gap-2">
+            <div className="rounded-md border border-border bg-muted/20 p-2.5">
+              <div className="text-[11px] text-muted-foreground">Total Tokens</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {data.total_tokens.toLocaleString()}
+              </div>
+              {data.cached_tokens > 0 && (
+                <div className="mt-0.5 font-mono text-[10px] text-muted-foreground">
+                  {formatCompactTokens(data.cached_tokens)} cached
+                </div>
+              )}
+            </div>
+            <div className="rounded-md border border-border bg-muted/20 p-2.5">
+              <div className="text-[11px] text-muted-foreground">Input / Output</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {formatCompactTokens(data.input_tokens)} / {formatCompactTokens(data.output_tokens)}
+              </div>
+            </div>
+            <div className="rounded-md border border-border bg-muted/20 p-2.5">
+              <div className="text-[11px] text-muted-foreground">Turns / Sessions</div>
+              <div className="mt-0.5 font-mono text-sm font-semibold text-foreground">
+                {data.turns} / {data.sessions}
+              </div>
+            </div>
+          </div>
+
+          {data.series && data.series.length > 0 && (() => {
+            const maxVal = Math.max(1, ...data.series.map((pt) => pt.total_tokens));
+            const labelOf = (bucket: string) =>
+              period === 'day' ? bucket.slice(11, 16) : period === 'month' ? bucket.slice(5, 10) : bucket;
+            return (
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-foreground">Usage Trend</span>
+                  <span className="font-mono text-[10.5px] text-muted-foreground">
+                    Peak {formatCompactTokens(maxVal)}
+                  </span>
+                </div>
+                <div className="flex h-24 items-end gap-1 rounded-md border border-border bg-muted/15 px-2.5 pt-3 pb-2">
+                  {data.series.map((pt) => {
+                    const pct = Math.max(6, Math.round((pt.total_tokens / maxVal) * 100));
+                    return (
+                      <div
+                        key={pt.bucket}
+                        className="group flex h-full min-w-[10px] flex-1 flex-col items-center justify-end gap-1"
+                        title={`${pt.bucket} · ${pt.total_tokens.toLocaleString()} tokens · ${pt.turns} turns`}
+                      >
+                        <div className="flex w-full flex-1 items-end justify-center">
+                          <div
+                            className="w-full max-w-[28px] rounded-t-sm bg-primary/70 transition-colors group-hover:bg-primary"
+                            style={{ height: `${pct}%` }}
+                          />
+                        </div>
+                        <span className="truncate font-mono text-[9px] text-muted-foreground">
+                          {labelOf(pt.bucket)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
+
+          <div className="space-y-1.5">
+            <div className="text-xs font-medium text-foreground">By Workspace</div>
+            <div className="divide-y divide-border rounded-md border border-border">
+              {data.by_workspace.map((ws) => {
+                const pct = data.total_tokens > 0 ? Math.min(100, Math.round((ws.total_tokens / data.total_tokens) * 100)) : 0;
+                return (
+                  <div key={ws.workspace_id} className="space-y-1 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-foreground">{ws.workspace_name}</div>
+                        <div className="font-mono text-[11px] text-muted-foreground">
+                          {formatCompactTokens(ws.input_tokens)} in · {formatCompactTokens(ws.output_tokens)} out · {ws.turns} turns · {ws.sessions} sessions
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <span className="font-mono text-xs font-medium text-foreground">
+                          {formatCompactTokens(ws.total_tokens)}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          title={`Reset usage for ${ws.workspace_name}`}
+                          disabled={resetting !== null}
+                          onClick={() => void handleReset(ws.workspace_id)}
+                        >
+                          {resetting === ws.workspace_id ? (
+                            <Loader2 className="size-3 animate-spin" />
+                          ) : (
+                            <Trash2 className="size-3 text-muted-foreground hover:text-destructive" />
+                          )}
+                        </Button>
+                      </div>
+                    </div>
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-muted/60">
+                      <div className="h-full rounded-full bg-primary/70" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {data.by_model.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="text-xs font-medium text-foreground">By Model</div>
+              <div className="divide-y divide-border rounded-md border border-border">
+                {data.by_model.map((m) => {
+                  const pct = data.total_tokens > 0 ? Math.min(100, Math.round((m.total_tokens / data.total_tokens) * 100)) : 0;
+                  return (
+                    <div key={m.model_id || 'default'} className="space-y-1 px-3 py-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono text-muted-foreground">{m.model_id || 'default'}</span>
+                        <span className="shrink-0 font-mono text-foreground">
+                          {formatCompactTokens(m.total_tokens)}{' '}
+                          <span className="text-muted-foreground">({m.turns}t · {pct}%)</span>
+                        </span>
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-muted/60">
+                        <div className="h-full rounded-full bg-primary/60" style={{ width: `${pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
 }
 
 function WorktreeCleanupSection() {
@@ -589,7 +1180,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.2.3';
+  const currentVersion = status?.current_version || '0.2.4';
 
   return (
     <div className="space-y-4 text-[13px]">

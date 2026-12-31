@@ -22,12 +22,13 @@ var ErrNotFound = errors.New("not found")
 const ResearchWorkspaceID = "__research__"
 
 type Workspace struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	RepoPath  string    `json:"repo_path"`
-	IsGitRepo bool      `json:"is_git_repo"`
-	SubRepos  []string  `json:"sub_repos,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	RepoPath      string    `json:"repo_path"`
+	VerifyCommand string    `json:"verify_command,omitempty"`
+	IsGitRepo     bool      `json:"is_git_repo"`
+	SubRepos      []string  `json:"sub_repos,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 type Session struct {
@@ -141,8 +142,8 @@ func (s *Store) Close() error {
 
 func (s *Store) CreateWorkspace(ctx context.Context, w Workspace) (Workspace, error) {
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO workspaces (id, name, repo_path) VALUES (?, ?, ?)`,
-		w.ID, w.Name, w.RepoPath,
+		`INSERT INTO workspaces (id, name, repo_path, verify_command) VALUES (?, ?, ?, ?)`,
+		w.ID, w.Name, w.RepoPath, w.VerifyCommand,
 	)
 	if err != nil {
 		return Workspace{}, fmt.Errorf("insert workspace: %w", err)
@@ -150,11 +151,26 @@ func (s *Store) CreateWorkspace(ctx context.Context, w Workspace) (Workspace, er
 	return s.GetWorkspace(ctx, w.ID)
 }
 
+func (s *Store) UpdateWorkspaceVerifyCommand(ctx context.Context, id, verifyCommand string) (Workspace, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE workspaces SET verify_command = ? WHERE id = ?`,
+		verifyCommand, id,
+	)
+	if err != nil {
+		return Workspace{}, fmt.Errorf("update workspace verify_command: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return Workspace{}, ErrNotFound
+	}
+	return s.GetWorkspace(ctx, id)
+}
+
 func (s *Store) GetWorkspace(ctx context.Context, id string) (Workspace, error) {
 	var w Workspace
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, repo_path, created_at FROM workspaces WHERE id = ?`, id,
-	).Scan(&w.ID, &w.Name, &w.RepoPath, &w.CreatedAt)
+		`SELECT id, name, repo_path, verify_command, created_at FROM workspaces WHERE id = ?`, id,
+	).Scan(&w.ID, &w.Name, &w.RepoPath, &w.VerifyCommand, &w.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, ErrNotFound
 	}
@@ -166,7 +182,7 @@ func (s *Store) GetWorkspace(ctx context.Context, id string) (Workspace, error) 
 
 func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, repo_path, created_at FROM workspaces ORDER BY created_at DESC`,
+		`SELECT id, name, repo_path, verify_command, created_at FROM workspaces ORDER BY created_at DESC`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list workspaces: %w", err)
@@ -176,7 +192,7 @@ func (s *Store) ListWorkspaces(ctx context.Context) ([]Workspace, error) {
 	workspaces := make([]Workspace, 0)
 	for rows.Next() {
 		var w Workspace
-		if err := rows.Scan(&w.ID, &w.Name, &w.RepoPath, &w.CreatedAt); err != nil {
+		if err := rows.Scan(&w.ID, &w.Name, &w.RepoPath, &w.VerifyCommand, &w.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan workspace: %w", err)
 		}
 		workspaces = append(workspaces, w)

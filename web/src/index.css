@@ -110,6 +110,30 @@
     @apply bg-background font-sans text-foreground antialiased;
     font-feature-settings: "cv11", "ss01";
   }
+  body.has-bg-image {
+    background: transparent;
+  }
+  body.has-bg-image::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -2;
+    background-image: var(--lc-bg-image);
+    background-size: cover;
+    background-position: center;
+    background-repeat: no-repeat;
+    filter: blur(var(--lc-bg-blur, 0px));
+    transform: scale(1.04);
+    pointer-events: none;
+  }
+  body.has-bg-image::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: -1;
+    background: color-mix(in srgb, var(--background) calc(var(--lc-bg-dim, 78) * 1%), transparent);
+    pointer-events: none;
+  }
   ::selection {
     background: oklch(1 0 0 / 15%);
   }

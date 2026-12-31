@@ -379,6 +379,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+  updateWorkspace: (id: string, data: { verify_command?: string }) =>
+    request<Workspace>(`/api/workspaces/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
   deleteWorkspace: (id: string) =>
     request<void>(`/api/workspaces/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
@@ -556,8 +561,59 @@ export const api = {
       has_more: boolean;
     }>(`/api/sessions/${encodeURIComponent(id)}/events?${params.toString()}`);
   },
-  getSessionExportUrl: (id: string, format: 'md' | 'json' = 'md') =>
-    `/api/sessions/${encodeURIComponent(id)}/export?format=${format}`,
+  getSessionExportUrl: (id: string, format: 'md' | 'json' = 'md', includeDiff = true) =>
+    `/api/sessions/${encodeURIComponent(id)}/export?format=${format}${includeDiff ? '&include_diff=1' : ''}`,
+  listPromptTemplates: () =>
+    request<import('./types/api').PromptTemplate[]>('/api/prompt-templates'),
+  createPromptTemplate: (title: string, content: string) =>
+    request<import('./types/api').PromptTemplate>('/api/prompt-templates', {
+      method: 'POST',
+      body: JSON.stringify({ title, content }),
+    }),
+  updatePromptTemplate: (id: string, title: string, content: string) =>
+    request<import('./types/api').PromptTemplate>(
+      `/api/prompt-templates/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ title, content }),
+      },
+    ),
+  deletePromptTemplate: (id: string) =>
+    request<{ deleted: boolean; id: string }>(
+      `/api/prompt-templates/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+  getSessionPRStatus: (id: string) =>
+    request<import('./types/api').PRStatusResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/pr/status`,
+    ),
+  getSessionPRCILogs: (id: string, checkUrl?: string) =>
+    request<{ provider: string; logs: string; truncated?: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/pr/ci-logs`,
+      {
+        method: 'POST',
+        body: JSON.stringify(checkUrl ? { check_url: checkUrl } : {}),
+      },
+    ),
+  getUsageOverview: (period: import('./types/api').UsagePeriod = 'month') =>
+    request<import('./types/api').UsageOverview>(
+      `/api/usage?period=${encodeURIComponent(period)}`,
+    ),
+  resetUsage: (workspaceId?: string) =>
+    request<{ deleted: number }>(
+      workspaceId
+        ? `/api/workspaces/${encodeURIComponent(workspaceId)}/usage`
+        : '/api/usage',
+      { method: 'DELETE' },
+    ),
+  getWorkspaceUsage: (workspaceId: string) =>
+    request<import('./types/api').UsageSummary>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/usage`,
+    ),
+  getSessionUsage: (sessionId: string) =>
+    request<import('./types/api').UsageSummary>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/usage`,
+    ),
   getSessionDiff: (id: string) =>
     request<SessionDiffResponse>(`/api/sessions/${encodeURIComponent(id)}/diff`),
   listSessionFiles: (id: string, path = '') =>
@@ -599,6 +655,14 @@ export const api = {
     ),
   checkSessionMerge: (id: string) =>
     request<MergeCheckResult>(`/api/sessions/${encodeURIComponent(id)}/merge-check`),
+  verifySession: (id: string, command?: string) =>
+    request<import('./types/api').VerifyResult>(
+      `/api/sessions/${encodeURIComponent(id)}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify(command ? { command } : {}),
+      },
+    ),
   rebaseSession: (id: string, targetBranch?: string, abort = false) =>
     request<{ rebased?: boolean; aborted?: boolean; target_branch?: string; conflicts?: string[] }>(
       `/api/sessions/${encodeURIComponent(id)}/rebase`,

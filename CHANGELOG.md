@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-31
+
+### Added
+
+- Custom **Background image** settings in **Settings → General** (URL or local image upload up to 2 MB, overlay dim, and blur controls).
+- **Usage Trend** bar chart (hourly/daily/monthly via `GET /api/usage` `series`) and horizontal proportion bars for **By Workspace** and **By Model** in **Settings → Usage**.
+- Session extras menu with PR/CI status, usage overview, prompt templates, and export actions.
+- Global `<GlobalTooltipHost />` portal rendering shadcn tooltips for all remaining native `title` attributes across the app.
+
+### Fixed
+
+- Horizontal scroll for the **Color preset** button row in **Settings → General** so presets no longer overlap the label.
+- Replaced native browser tooltips with shadcn `<Tooltip>` components in sidebar, header, and extras menu.
+
 ## [0.2.3] - 2026-12-31
 
 ### Added
@@ -160,7 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.4...HEAD
+[0.2.4]: https://github.com/mitrasurya7/litecode/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/mitrasurya7/litecode/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/mitrasurya7/litecode/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/mitrasurya7/litecode/compare/v0.2.0...v0.2.1

@@ -144,6 +144,25 @@ func (m *liveBrowserManager) lastViewport() (int, int) {
 	return vw, vh
 }
 
+func (m *liveBrowserManager) currentCursor() liveCursorEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	vw, vh := m.cursorVW, m.cursorVH
+	if vw <= 0 {
+		vw = 1280
+	}
+	if vh <= 0 {
+		vh = 800
+	}
+	return liveCursorEvent{
+		X:      m.cursorX,
+		Y:      m.cursorY,
+		VW:     vw,
+		VH:     vh,
+		Action: "move",
+	}
+}
+
 func (m *liveBrowserManager) Status() liveBrowserStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -735,6 +754,9 @@ func (m *liveBrowserManager) callCDP(ctx context.Context, method string, params 
 }
 
 func (m *liveBrowserManager) Screenshot(ctx context.Context) (string, error) {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	res, err := m.callCDP(ctx, "Page.captureScreenshot", map[string]any{"format": "png"})
 	if err != nil {
 		return "", err
@@ -1004,7 +1026,7 @@ func (m *liveBrowserManager) withCDPConn(ctx context.Context, fn func(send func(
 
 func (m *liveBrowserManager) moveMouseSmooth(ctx context.Context, send func(int, string, map[string]any) (json.RawMessage, error), startID int, targetX, targetY float64, vw, vh int, label string) (int, error) {
 	startX, startY := m.lastCursorPos()
-	const steps = 12
+	const steps = 6
 	id := startID
 	for i := 1; i <= steps; i++ {
 		t := float64(i) / float64(steps)
@@ -1025,7 +1047,7 @@ func (m *liveBrowserManager) moveMouseSmooth(ctx context.Context, send func(int,
 			select {
 			case <-ctx.Done():
 				return id, ctx.Err()
-			case <-time.After(18 * time.Millisecond):
+			case <-time.After(10 * time.Millisecond):
 			}
 		}
 	}
@@ -1082,7 +1104,11 @@ func (m *liveBrowserManager) Click(ctx context.Context, selector string) (any, e
 		}); err != nil {
 			return err
 		}
-		time.Sleep(45 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
 		_, err = send(id+1, "Input.dispatchMouseEvent", map[string]any{
 			"type":       "mouseReleased",
 			"x":          info.X,
@@ -1151,17 +1177,10 @@ func (m *liveBrowserManager) Fill(ctx context.Context, selector, value string) (
 				return err
 			}
 			id++
-			for _, r := range runes {
-				if _, err := send(id, "Input.insertText", map[string]any{"text": string(r)}); err != nil {
-					return err
-				}
-				id++
-				select {
-				case <-ctx.Done():
-					return ctx.Err()
-				case <-time.After(30 * time.Millisecond):
-				}
+			if _, err := send(id, "Input.insertText", map[string]any{"text": value}); err != nil {
+				return err
 			}
+			id++
 			_, _ = send(id, "Runtime.evaluate", map[string]any{
 				"expression": fmt.Sprintf(`(() => {
 					const el = document.querySelector(%s);
@@ -1210,6 +1229,9 @@ func (m *liveBrowserManager) Fill(ctx context.Context, selector, value string) (
 }
 
 func (m *liveBrowserManager) Snapshot(ctx context.Context) (any, error) {
+	m.actionMu.Lock()
+	defer m.actionMu.Unlock()
+
 	script := `(() => {
 		const cssPath = (el) => {
 			if (el.id) return "#" + CSS.escape(el.id);
@@ -1458,6 +1480,39 @@ func (m *liveBrowserManager) Navigate(ctx context.Context, rawURL string) error 
 	m.mu.Lock()
 	m.currentURL = targetURL
 	m.mu.Unlock()
+
+	// Briefly wait until the new document starts/finishes DOM parsing so immediate snapshot/click calls don't see an empty page.
+	waitCtx, waitCancel := context.WithTimeout(ctx, 4*time.Second)
+	defer waitCancel()
+	_ = m.withCDPConn(waitCtx, func(send func(int, string, map[string]any) (json.RawMessage, error)) error {
+		id := 1
+		deadline := time.Now().Add(3500 * time.Millisecond)
+		for {
+			res, err := send(id, "Runtime.evaluate", map[string]any{
+				"expression":    `document.readyState === "interactive" || document.readyState === "complete"`,
+				"returnByValue": true,
+			})
+			id++
+			if err == nil {
+				var state struct {
+					Result struct {
+						Value bool `json:"value"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(res, &state) == nil && state.Result.Value {
+					return nil
+				}
+			}
+			if time.Now().After(deadline) {
+				return nil
+			}
+			select {
+			case <-waitCtx.Done():
+				return waitCtx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	})
 	return nil
 }
 
@@ -1633,6 +1688,15 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 	if target.URL != "" {
 		_ = writeWS(liveStreamMessage{Type: "url", URL: target.URL})
 	}
+	cur := s.liveBrowser.currentCursor()
+	_ = writeWS(liveStreamMessage{
+		Type:   "cursor",
+		X:      cur.X,
+		Y:      cur.Y,
+		VW:     cur.VW,
+		VH:     cur.VH,
+		Action: cur.Action,
+	})
 
 	cursorCh, unsubscribeCursor := s.liveBrowser.subscribeCursor()
 	defer unsubscribeCursor()
@@ -1733,15 +1797,25 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 				if msg.Key == "" {
 					continue
 				}
+				spec, isSpecial := specialKeySpecs[msg.Key]
 				for _, kType := range []string{"keyDown", "keyUp"} {
 					reqID++
+					params := map[string]any{
+						"type": kType,
+						"key":  msg.Key,
+					}
+					if isSpecial {
+						params["key"] = spec.key
+						params["code"] = spec.code
+						params["windowsVirtualKeyCode"] = spec.vk
+						if kType == "keyDown" && spec.text != "" {
+							params["text"] = spec.text
+						}
+					}
 					_ = writeCDP(map[string]any{
 						"id":     reqID,
 						"method": "Input.dispatchKeyEvent",
-						"params": map[string]any{
-							"type": kType,
-							"key":  msg.Key,
-						},
+						"params": params,
 					})
 				}
 			case "text":
@@ -1757,16 +1831,21 @@ func (s *Server) handleLiveBrowserStream(w http.ResponseWriter, r *http.Request)
 				})
 			case "viewport":
 				if msg.Width > 0 && msg.Height > 0 {
+					cw, ch := clampViewport(msg.Width, msg.Height)
 					_ = writeCDP(map[string]any{
 						"id":     reqID,
 						"method": "Emulation.setDeviceMetricsOverride",
 						"params": map[string]any{
-							"width":             msg.Width,
-							"height":            msg.Height,
+							"width":             cw,
+							"height":            ch,
 							"deviceScaleFactor": 1,
-							"mobile":            msg.Width < 500,
+							"mobile":            cw < 500,
 						},
 					})
+					s.liveBrowser.mu.Lock()
+					s.liveBrowser.cursorVW = cw
+					s.liveBrowser.cursorVH = ch
+					s.liveBrowser.mu.Unlock()
 				}
 			}
 		}

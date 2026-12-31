@@ -79,6 +79,71 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 			return nil
 		},
 	},
+	{
+		version: 4,
+		up: func(tx *sql.Tx, _ *SecretBox) error {
+			rows, err := tx.Query(`PRAGMA table_info(workspaces)`)
+			if err != nil {
+				return err
+			}
+			hasVerifyCmd := false
+			for rows.Next() {
+				var cid int
+				var name, ctype string
+				var notnull int
+				var dflt sql.NullString
+				var pk int
+				if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+					rows.Close()
+					return err
+				}
+				if name == "verify_command" {
+					hasVerifyCmd = true
+				}
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if !hasVerifyCmd {
+				if _, err := tx.Exec(`ALTER TABLE workspaces ADD COLUMN verify_command TEXT NOT NULL DEFAULT ''`); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
+	{
+		version: 5,
+		up: func(tx *sql.Tx, _ *SecretBox) error {
+			_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS session_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_usage_workspace ON session_usage(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_session_usage_session ON session_usage(session_id);`)
+			return err
+		},
+	},
 }
 
 func encryptProviderAPIKeys(tx *sql.Tx, box *SecretBox) error {
@@ -211,6 +276,7 @@ CREATE TABLE IF NOT EXISTS workspaces (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
     repo_path TEXT NOT NULL,
+    verify_command TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -274,6 +340,29 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL,
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS prompt_templates (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS session_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL,
+    model_id TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    total_tokens INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_session_usage_workspace ON session_usage(workspace_id);
+CREATE INDEX IF NOT EXISTS idx_session_usage_session ON session_usage(session_id);
 `
 	if _, err := s.db.Exec(baseSchema); err != nil {
 		return fmt.Errorf("run base schema: %w", err)

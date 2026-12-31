@@ -74,6 +74,19 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 			_ = store.CompactSessionTurnEvents(ctx, sessionID)
 			return
 		}
+		if ev.InputTokens > 0 || ev.OutputTokens > 0 || ev.TotalTokens > 0 {
+			if sess, err := store.GetSession(ctx, sessionID); err == nil {
+				_ = store.RecordSessionUsage(ctx, db.SessionUsage{
+					SessionID:    sessionID,
+					WorkspaceID:  sess.WorkspaceID,
+					ModelID:      sess.ModelID,
+					InputTokens:  ev.InputTokens,
+					OutputTokens: ev.OutputTokens,
+					CachedTokens: ev.CachedTokens,
+					TotalTokens:  ev.TotalTokens,
+				})
+			}
+		}
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			return
@@ -201,12 +214,23 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/acp/login", s.handleACPLogin)
 		r.Post("/acp/logout", s.handleACPLogout)
 
+		r.Get("/usage", s.handleUsageOverview)
+		r.Delete("/usage", s.handleResetUsage)
+
 		r.Get("/workspaces", s.handleListWorkspaces)
 		r.Post("/workspaces", s.handleCreateWorkspace)
+		r.Patch("/workspaces/{id}", s.handleUpdateWorkspace)
 		r.Get("/workspaces/{id}/branches", s.handleWorkspaceBranches)
 		r.Get("/workspaces/{id}/repos", s.handleWorkspaceRepos)
 		r.Get("/workspaces/{id}/search-files", s.handleWorkspaceSearchFiles)
+		r.Get("/workspaces/{id}/usage", s.handleWorkspaceUsage)
+		r.Delete("/workspaces/{id}/usage", s.handleResetWorkspaceUsage)
 		r.Delete("/workspaces/{id}", s.handleDeleteWorkspace)
+
+		r.Get("/prompt-templates", s.handleListPromptTemplates)
+		r.Post("/prompt-templates", s.handleCreatePromptTemplate)
+		r.Put("/prompt-templates/{id}", s.handleUpdatePromptTemplate)
+		r.Delete("/prompt-templates/{id}", s.handleDeletePromptTemplate)
 
 		r.Get("/sessions", s.handleListSessions)
 		r.Post("/sessions", s.handleCreateSession)
@@ -218,6 +242,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/sessions/{id}/btw", s.handleSessionBtw)
 		r.Get("/sessions/{id}/events", s.handleSessionEvents)
 		r.Get("/sessions/{id}/export", s.handleSessionExport)
+		r.Get("/sessions/{id}/usage", s.handleSessionUsage)
 		r.Get("/sessions/{id}/stream", s.handleSessionStream)
 		r.Post("/sessions/{id}/resume", s.handleResumeSession)
 		r.Post("/sessions/{id}/stop", s.handleStopSession)
@@ -226,6 +251,8 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/sessions/{id}/generate-title", s.handleRegenerateSessionTitle)
 		r.Get("/sessions/{id}/diff", s.handleSessionDiff)
 		r.Post("/sessions/{id}/pr", s.handleSessionCreatePR)
+		r.Get("/sessions/{id}/pr/status", s.handleSessionPRStatus)
+		r.Post("/sessions/{id}/pr/ci-logs", s.handleSessionPRCILogs)
 		r.Post("/sessions/{id}/pr/generate-title", s.handleSessionGeneratePRTitle)
 		r.Post("/sessions/{id}/shell", s.handleSessionShellStart)
 		r.Get("/sessions/{id}/shells", s.handleSessionShellList)
@@ -238,6 +265,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/sessions/{id}/file/raw", s.handleSessionFileRaw)
 		r.Post("/sessions/{id}/merge", s.handleSessionMerge)
 		r.Get("/sessions/{id}/merge-check", s.handleSessionMergeCheck)
+		r.Post("/sessions/{id}/verify", s.handleSessionVerify)
 		r.Post("/sessions/{id}/rebase", s.handleSessionRebase)
 		r.Post("/sessions/{id}/stage", s.handleSessionStage)
 		r.Post("/sessions/{id}/discard", s.handleSessionDiscard)
@@ -961,7 +989,9 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 	return wsPath
 }
 
-const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_get_context` to inspect sub-agents and available providers, `litecode_spawn_subagent`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```"
+const litecodeBrowserInstruction = "Browser automation: When asked to open, inspect, click, fill, test, or interact with a web page, prefer the `litecode_browser` MCP tool over separate headless browser tools (like Playwright or Chrome DevTools MCP) so actions run visibly inside LiteCode's Live Browser panel with the animated cursor."
+
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_get_context` to inspect sub-agents and available providers, `litecode_spawn_subagent`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```\n\n" + litecodeBrowserInstruction
 
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
@@ -969,7 +999,7 @@ func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpa
 	}
 	subRepos := git.DiscoverSubRepos(ctx, ws.RepoPath)
 	if len(subRepos) == 0 {
-		return ""
+		return litecodeBrowserInstruction
 	}
 	var b strings.Builder
 	if repoSubpath != "" {
@@ -1974,6 +2004,13 @@ func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
 		if lastRole == "assistant" {
 			b.WriteString("\n")
 		}
+		if r.URL.Query().Get("include_diff") == "1" && sess.WorkspaceID != db.ResearchWorkspaceID && git.ValidateRepo(r.Context(), sess.WorktreePath) == nil {
+			if st, err := git.Status(r.Context(), sess.WorktreePath); err == nil && strings.TrimSpace(st) != "" {
+				b.WriteString("\n---\n\n## Git Status Summary\n\n```text\n")
+				b.WriteString(strings.TrimSpace(st))
+				b.WriteString("\n```\n")
+			}
+		}
 		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="litecode-%s.md"`, sess.ID))
 		w.WriteHeader(http.StatusOK)
@@ -1989,11 +2026,21 @@ func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
 			"created_at": rec.CreatedAt,
 		})
 	}
+	var diffSummary string
+	if r.URL.Query().Get("include_diff") == "1" && sess.WorkspaceID != db.ResearchWorkspaceID && git.ValidateRepo(r.Context(), sess.WorktreePath) == nil {
+		if st, err := git.Status(r.Context(), sess.WorktreePath); err == nil {
+			diffSummary = strings.TrimSpace(st)
+		}
+	}
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="litecode-%s.json"`, sess.ID))
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"session": sess,
 		"events":  out,
-	})
+	}
+	if diffSummary != "" {
+		payload["git_status"] = diffSummary
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 type wsClientMessage struct {

@@ -109,7 +109,7 @@ func (p *ACPProcess) codexHandshake(ephemeral bool) ([]ACPOption, []ACPOption, e
 	_, err := p.call("initialize", map[string]any{
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.2.3",
+			"version": "0.2.4",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": false,

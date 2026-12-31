@@ -26,12 +26,14 @@ import {
 import { api } from './api';
 import { ContextMenu } from './components/ContextMenu';
 import { OpenInIDEMenu } from './components/OpenInIDEMenu';
+import { SessionExtrasMenu } from './components/SessionExtrasMenu';
 import { SplashScreen } from './components/SplashScreen';
 import { Badge } from './components/ui/badge';
 import { Button } from './components/ui/button';
 import { Dialog } from './components/ui/dialog';
 import { Input, Separator } from './components/ui/input';
 import { Select } from './components/ui/select';
+import { GlobalTooltipHost, Tooltip } from './components/ui/tooltip';
 import { usePrefs } from './lib/prefs';
 import { useAppLifecycle } from './hooks/useAppLifecycle';
 import { cn } from './lib/utils';
@@ -1242,7 +1244,8 @@ export function App() {
     <>
       <div
         className={cn(
-          'flex h-screen w-screen overflow-hidden bg-background text-foreground',
+          'flex h-screen w-screen overflow-hidden text-foreground',
+          prefs.bgImage ? 'bg-transparent' : 'bg-background',
           !splashDone && 'invisible',
         )}
       >
@@ -1303,30 +1306,34 @@ export function App() {
           onCollapse={() => setSidebarOpen(false)}
         />
       </div>
+      <GlobalTooltipHost />
 
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-3">
           <div className="flex min-w-0 items-center gap-2">
             {!sidebarOpen && (
-              <Button variant="ghost" size="icon-sm" title="Show sidebar" onClick={() => setSidebarOpen(true)}>
-                <PanelLeftOpen className="size-4" />
-              </Button>
+              <Tooltip content="Show sidebar" side="bottom" triggerClassName="inline-flex shrink-0">
+                <Button variant="ghost" size="icon-sm" onClick={() => setSidebarOpen(true)}>
+                  <PanelLeftOpen className="size-4" />
+                </Button>
+              </Tooltip>
             )}
             {parentOfSelected && (
               <>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedSessionId(parentOfSelected.id);
-                    setSelectedFilePath(null);
-                    setActiveTab('main');
-                  }}
-                  title={`Back to parent: ${parentOfSelected.title || parentOfSelected.branch_name}`}
-                  className="inline-flex max-w-[160px] shrink-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-                >
-                  <ArrowUpLeft className="size-3.5 shrink-0" />
-                  <span className="truncate">{parentOfSelected.title || parentOfSelected.branch_name}</span>
-                </button>
+                <Tooltip content={`Back to parent: ${parentOfSelected.title || parentOfSelected.branch_name}`} side="bottom" triggerClassName="inline-flex max-w-[160px] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedSessionId(parentOfSelected.id);
+                      setSelectedFilePath(null);
+                      setActiveTab('main');
+                    }}
+                    className="inline-flex max-w-[160px] shrink-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                  >
+                    <ArrowUpLeft className="size-3.5 shrink-0" />
+                    <span className="truncate">{parentOfSelected.title || parentOfSelected.branch_name}</span>
+                  </button>
+                </Tooltip>
                 <span className="text-muted-foreground/50">/</span>
               </>
             )}
@@ -1375,129 +1382,147 @@ export function App() {
             {selectedSession && (
               <>
                 {parentOfSelected && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={reportingToParent}
-                    onClick={() => void handleReportToParent()}
-                    title="Send this sub-agent's output and file summary to the parent thread"
-                    className="hidden lg:inline-flex"
-                  >
-                    {reportingToParent ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : (
-                      <Send className="size-3.5" />
-                    )}
-                    {reportingToParent ? 'Sending…' : 'Report to parent'}
-                  </Button>
-                )}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setSubagentParent(selectedSession)}
-                  title="Spawn a parallel sub-agent from this thread"
-                  className="hidden md:inline-flex"
-                >
-                  <GitFork className="size-3.5" />
-                  <span>Sub-agent</span>
-                  {subagentsOfSelected.length > 0 && (
-                    <span className="rounded-full bg-primary/15 px-1.5 py-px font-mono text-[10px]">
-                      {subagentsOfSelected.length}
-                    </span>
-                  )}
-                </Button>
-                {isSelectedSessionGit && (
-                  <>
+                  <Tooltip content="Send this sub-agent's output and file summary to the parent thread" side="bottom" triggerClassName="hidden lg:inline-flex shrink-0">
                     <Button
                       variant="outline"
                       size="sm"
-                      disabled={creatingPR}
-                      onClick={() => void handleCreatePR()}
-                      title="Commit, push & open a GitHub PR or GitLab MR"
-                      className="hidden xl:inline-flex"
+                      disabled={reportingToParent}
+                      onClick={() => void handleReportToParent()}
+                      className="inline-flex"
                     >
-                      <GitPullRequestArrow className="size-3.5" />
-                      {creatingPR ? 'Creating…' : 'Create PR'}
+                      {reportingToParent ? (
+                        <Loader2 className="size-3.5 animate-spin" />
+                      ) : (
+                        <Send className="size-3.5" />
+                      )}
+                      {reportingToParent ? 'Sending…' : 'Report to parent'}
                     </Button>
+                  </Tooltip>
+                )}
+                <Tooltip content="Spawn a parallel sub-agent from this thread" side="bottom" triggerClassName="hidden md:inline-flex shrink-0">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setSubagentParent(selectedSession)}
+                    className="inline-flex"
+                  >
+                    <GitFork className="size-3.5" />
+                    <span>Sub-agent</span>
+                    {subagentsOfSelected.length > 0 && (
+                      <span className="rounded-full bg-primary/15 px-1.5 py-px font-mono text-[10px]">
+                        {subagentsOfSelected.length}
+                      </span>
+                    )}
+                  </Button>
+                </Tooltip>
+                {isSelectedSessionGit && (
+                  <>
+                    <Tooltip content="Commit, push & open a GitHub PR or GitLab MR" side="bottom" triggerClassName="hidden xl:inline-flex shrink-0">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={creatingPR}
+                        onClick={() => void handleCreatePR()}
+                        className="inline-flex"
+                      >
+                        <GitPullRequestArrow className="size-3.5" />
+                        {creatingPR ? 'Creating…' : 'Create PR'}
+                      </Button>
+                    </Tooltip>
                     <Separator vertical className="mx-1 hidden xl:block" />
                   </>
                 )}
+                <SessionExtrasMenu
+                  session={selectedSession}
+                  isGit={isSelectedSessionGit}
+                  onFixCI={async (prompt) => {
+                    await api.sendSessionPrompt(selectedSession.id, prompt);
+                    setActiveTab('main');
+                  }}
+                />
                 {isAcpSession(selectedSession) && (
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    title="Toggle terminal drawer"
-                    aria-pressed={drawerOpen}
-                    onClick={() => void handleToggleDrawer()}
-                    className={cn(drawerOpen && 'bg-accent text-foreground')}
-                  >
-                    <SquareTerminal className="size-4" />
-                  </Button>
+                  <Tooltip content="Toggle terminal drawer" side="bottom" triggerClassName="inline-flex shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-pressed={drawerOpen}
+                      onClick={() => void handleToggleDrawer()}
+                      className={cn(drawerOpen && 'bg-accent text-foreground')}
+                    >
+                      <SquareTerminal className="size-4" />
+                    </Button>
+                  </Tooltip>
                 )}
                 {canShowDiff && (
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    title={activeTab === 'diff' ? 'Back to thread' : 'Review diff & merge'}
-                    aria-pressed={activeTab === 'diff'}
-                    onClick={() => setActiveTab((t) => (t === 'diff' ? 'main' : 'diff'))}
-                    className={cn(activeTab === 'diff' && 'bg-accent text-foreground')}
-                  >
-                    <FileDiff className="size-4" />
-                  </Button>
+                  <Tooltip content={activeTab === 'diff' ? 'Back to thread' : 'Review diff & merge'} side="bottom" triggerClassName="inline-flex shrink-0">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      aria-pressed={activeTab === 'diff'}
+                      onClick={() => setActiveTab((t) => (t === 'diff' ? 'main' : 'diff'))}
+                      className={cn(activeTab === 'diff' && 'bg-accent text-foreground')}
+                    >
+                      <FileDiff className="size-4" />
+                    </Button>
+                  </Tooltip>
                 )}
               </>
             )}
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              title={browserOpen ? 'Close built-in browser' : 'Open built-in browser'}
-              aria-pressed={browserOpen}
-              onClick={() => {
-                setBrowserOpen((v) => {
-                  const next = !v;
-                  if (next) {
-                    setSelectedFilePath(null);
-                    setFileExpanded(false);
-                  } else {
-                    setBrowserExpanded(false);
-                  }
-                  return next;
-                });
-              }}
-              className={cn(browserOpen && 'bg-accent text-foreground')}
-            >
-              <Globe className="size-4" />
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              title={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              aria-pressed={isFullscreen}
-              onClick={() => void handleToggleFullscreen()}
-              className={cn(isFullscreen && 'bg-accent text-foreground')}
-            >
-              {isFullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
-            </Button>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              title="Toggle context panel"
-              aria-pressed={inspectorOpen}
-              onClick={() => setInspectorOpen((v) => !v)}
-              className={cn('hidden lg:inline-flex', inspectorOpen && 'text-foreground')}
-            >
-              <PanelRight className="size-4" />
-            </Button>
+            <Tooltip content={browserOpen ? 'Close built-in browser' : 'Open built-in browser'} side="bottom" triggerClassName="inline-flex shrink-0">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-pressed={browserOpen}
+                onClick={() => {
+                  setBrowserOpen((v) => {
+                    const next = !v;
+                    if (next) {
+                      setSelectedFilePath(null);
+                      setFileExpanded(false);
+                    } else {
+                      setBrowserExpanded(false);
+                    }
+                    return next;
+                  });
+                }}
+                className={cn(browserOpen && 'bg-accent text-foreground')}
+              >
+                <Globe className="size-4" />
+              </Button>
+            </Tooltip>
+            <Tooltip content={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'} side="bottom" triggerClassName="inline-flex shrink-0">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-pressed={isFullscreen}
+                onClick={() => void handleToggleFullscreen()}
+                className={cn(isFullscreen && 'bg-accent text-foreground')}
+              >
+                {isFullscreen ? <Minimize2 className="size-4" /> : <Maximize2 className="size-4" />}
+              </Button>
+            </Tooltip>
+            <Tooltip content="Toggle context panel" side="bottom" triggerClassName="hidden lg:inline-flex shrink-0">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-pressed={inspectorOpen}
+                onClick={() => setInspectorOpen((v) => !v)}
+                className={cn('inline-flex', inspectorOpen && 'text-foreground')}
+              >
+                <PanelRight className="size-4" />
+              </Button>
+            </Tooltip>
           </div>
         </header>
 
         {error && (
           <div className="flex items-center justify-between gap-3 border-b border-destructive/20 bg-destructive/10 px-4 py-1.5 text-xs text-destructive">
             <span className="truncate">{error}</span>
-            <Button variant="ghost" size="icon-xs" title="Dismiss" onClick={() => setError(null)} className="text-destructive">
-              <X className="size-3.5" />
-            </Button>
+            <Tooltip content="Dismiss" side="bottom" triggerClassName="inline-flex shrink-0">
+              <Button variant="ghost" size="icon-xs" onClick={() => setError(null)} className="text-destructive">
+                <X className="size-3.5" />
+              </Button>
+            </Tooltip>
           </div>
         )}
 
@@ -1515,6 +1540,10 @@ export function App() {
                   session={selectedSession}
                   parentSession={parentOfSelected}
                   workspacePath={selectedWorkspace?.repo_path}
+                  verifyCommand={selectedWorkspace?.verify_command ?? ''}
+                  onWorkspaceUpdated={(updated) =>
+                    setWorkspaces((prev) => prev.map((w) => (w.id === updated.id ? updated : w)))
+                  }
                   defaultCleanup={prefs.autoPrune}
                   defaultPermissionMode={prefs.defaultPermissionMode}
                   onWorkingChange={(working) => handleWorkingChange(selectedSession.id, working)}
@@ -1820,31 +1849,33 @@ export function App() {
                         {tab.shell}
                         {drawerShells.length > 1 ? ` ${idx + 1}` : ''}
                       </span>
-                      <button
-                        type="button"
-                        aria-label={`Close terminal ${tab.shell} ${idx + 1}`}
-                        title="Kill terminal"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleCloseDrawerShell(tab.shell_id);
-                        }}
-                        className="rounded-sm p-0.5 text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground"
-                      >
-                        <X className="size-2.5" />
-                      </button>
+                      <Tooltip content="Kill terminal" triggerClassName="inline-flex shrink-0">
+                        <button
+                          type="button"
+                          aria-label={`Close terminal ${tab.shell} ${idx + 1}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleCloseDrawerShell(tab.shell_id);
+                          }}
+                          className="rounded-sm p-0.5 text-muted-foreground/70 transition-colors hover:bg-accent hover:text-foreground"
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      </Tooltip>
                     </div>
                   );
                 })}
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title="New terminal"
-                  aria-label="New terminal"
-                  onClick={() => void handleAddDrawerShell()}
-                  className="shrink-0"
-                >
-                  <Plus className="size-3.5" />
-                </Button>
+                <Tooltip content="New terminal" triggerClassName="inline-flex shrink-0">
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="New terminal"
+                    onClick={() => void handleAddDrawerShell()}
+                    className="shrink-0"
+                  >
+                    <Plus className="size-3.5" />
+                  </Button>
+                </Tooltip>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
                 {localShells.length > 0 && (
@@ -1871,26 +1902,28 @@ export function App() {
                   />
                 )}
                 {localTerminals.length > 0 && (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    title={`Open worktree in ${localTerminals[0].name}`}
-                    onClick={() => void handleOpenExternalTerminal(localTerminals[0])}
-                  >
-                    <ExternalLink className="size-3" />
-                    <span className="hidden sm:inline">{localTerminals[0].name}</span>
-                  </Button>
+                  <Tooltip content={`Open worktree in ${localTerminals[0].name}`} triggerClassName="inline-flex shrink-0">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => void handleOpenExternalTerminal(localTerminals[0])}
+                    >
+                      <ExternalLink className="size-3" />
+                      <span className="hidden sm:inline">{localTerminals[0].name}</span>
+                    </Button>
+                  </Tooltip>
                 )}
                 <Separator vertical className="h-3.5" />
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title="Hide terminal drawer"
-                  aria-label="Hide terminal drawer"
-                  onClick={() => setDrawerOpen(false)}
-                >
-                  <X className="size-3.5" />
-                </Button>
+                <Tooltip content="Hide terminal drawer" triggerClassName="inline-flex shrink-0">
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    aria-label="Hide terminal drawer"
+                    onClick={() => setDrawerOpen(false)}
+                  >
+                    <X className="size-3.5" />
+                  </Button>
+                </Tooltip>
               </div>
             </div>
             {drawerShells.map((tab) => {

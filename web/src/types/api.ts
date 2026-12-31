@@ -16,9 +16,99 @@ export interface Workspace {
   id: string;
   name: string;
   repo_path: string;
+  verify_command?: string;
   is_git_repo?: boolean;
   sub_repos?: string[];
   created_at: string;
+}
+
+export interface VerifyResult {
+  ok: boolean;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  output: string;
+  truncated?: boolean;
+  timed_out?: boolean;
+}
+
+export interface PromptTemplate {
+  id: string;
+  title: string;
+  content: string;
+  created_at: string;
+}
+
+export interface PRCheckItem {
+  name: string;
+  status: 'passing' | 'failing' | 'pending';
+  conclusion?: string;
+  url?: string;
+}
+
+export interface PRStatusResponse {
+  provider: string;
+  has_pr: boolean;
+  pr_url?: string;
+  pr_title?: string;
+  pr_number?: number;
+  pr_state?: string;
+  overall: 'passing' | 'failing' | 'pending' | 'none' | 'unknown';
+  checks: PRCheckItem[];
+  error?: string;
+}
+
+export interface ModelUsageSummary {
+  model_id: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  turns: number;
+}
+
+export type UsagePeriod = 'day' | 'month' | 'year' | 'all';
+
+export interface WorkspaceUsageItem {
+  workspace_id: string;
+  workspace_name: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  turns: number;
+  sessions: number;
+}
+
+export interface UsageSeriesPoint {
+  bucket: string;
+  total_tokens: number;
+  turns: number;
+}
+
+export interface UsageOverview {
+  period: UsagePeriod;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  turns: number;
+  sessions: number;
+  by_workspace: WorkspaceUsageItem[];
+  by_model: ModelUsageSummary[];
+  series?: UsageSeriesPoint[];
+}
+
+export interface UsageSummary {
+  workspace_id?: string;
+  session_id?: string;
+  input_tokens: number;
+  output_tokens: number;
+  cached_tokens: number;
+  total_tokens: number;
+  turns: number;
+  sessions?: number;
+  by_model?: ModelUsageSummary[];
 }
 
 export interface WorkspaceRepoInfo {

@@ -151,7 +151,6 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
   const [liveFrame, setLiveFrame] = useState<string | null>(null);
   const [liveUrl, setLiveUrl] = useState<string>('');
   const [agentCursor, setAgentCursor] = useState<AgentCursorState | null>(null);
-  const cursorHideTimerRef = useRef<number | null>(null);
   const liveWsRef = useRef<WebSocket | null>(null);
   const lastCommandIdRef = useRef(0);
 
@@ -222,24 +221,18 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
           setAgentCursor((prev) => ({
             x: msg.x!,
             y: msg.y!,
-            vw: msg.vw && msg.vw > 0 ? msg.vw : 1280,
-            vh: msg.vh && msg.vh > 0 ? msg.vh : 800,
+            vw: msg.vw && msg.vw > 0 ? msg.vw : (prev?.vw ?? 1280),
+            vh: msg.vh && msg.vh > 0 ? msg.vh : (prev?.vh ?? 800),
             action,
             label: msg.label || prev?.label,
             clickKey: action === 'click' || action === 'scroll' ? (prev?.clickKey ?? 0) + 1 : (prev?.clickKey ?? 0),
             visible: true,
           }));
-          if (cursorHideTimerRef.current !== null) {
-            window.clearTimeout(cursorHideTimerRef.current);
-          }
-          cursorHideTimerRef.current = window.setTimeout(() => {
-            setAgentCursor((prev) => (prev ? { ...prev, visible: false } : null));
-            cursorHideTimerRef.current = null;
-          }, 4000);
         } else if (msg.type === 'error' && msg.message) {
           setLiveError(msg.message);
         } else if (msg.type === 'stopped') {
           setLiveRunning(false);
+          setAgentCursor(null);
         }
       } catch {
         // Ignore malformed frame messages.
@@ -249,10 +242,6 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
       setLiveError('Lost connection to live browser stream.');
     };
     return () => {
-      if (cursorHideTimerRef.current !== null) {
-        window.clearTimeout(cursorHideTimerRef.current);
-        cursorHideTimerRef.current = null;
-      }
       if (liveWsRef.current === ws) {
         liveWsRef.current = null;
       }
@@ -391,9 +380,34 @@ export function BrowserPanel({ expanded = false, command, onToggleExpand, onClos
     lastCommandIdRef.current = command.id;
     switch (command.action) {
       case 'navigate':
+        if (mode === 'live') {
+          const normalized = normalizeBrowserUrl(command.url);
+          if (!normalized) {
+            setUrlError('Enter a valid http:// or https:// URL (or a port like 3000).');
+            break;
+          }
+          setUrlError(null);
+          setInputValue(normalized);
+          if (!liveRunning) {
+            void handleStartLive(normalized);
+          } else {
+            void api.navigateLiveBrowser(normalized).catch((err) => {
+              setLiveError(err instanceof Error ? err.message : String(err));
+            });
+          }
+          break;
+        }
         navigate(command.url);
         break;
       case 'reload':
+        if (mode === 'live') {
+          if (liveRunning && liveUrl) {
+            void api.navigateLiveBrowser(liveUrl).catch((err) => {
+              setLiveError(err instanceof Error ? err.message : String(err));
+            });
+          }
+          break;
+        }
         handleReload();
         break;
       case 'back':

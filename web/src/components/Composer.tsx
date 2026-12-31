@@ -793,13 +793,43 @@ export function Composer({
 
   const activeSkills = useMemo(() => skills.filter((s) => s.enabled), [skills]);
 
+  const [promptTemplates, setPromptTemplates] = useState<import('../types/api').PromptTemplate[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .listPromptTemplates()
+      .then((list) => {
+        if (!cancelled) setPromptTemplates(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const suggestions = useMemo<Suggestion[]>(() => {
     if (!trigger) return [];
     const q = trigger.query.toLowerCase();
     if (trigger.kind === 'slash') {
-      return SLASH_COMMANDS.filter(
+      const tplSuggestions: Suggestion[] = promptTemplates
+        .filter(
+          (t) =>
+            !q ||
+            t.title.toLowerCase().includes(q) ||
+            t.content.toLowerCase().includes(q),
+        )
+        .map((t) => ({
+          key: `tpl:${t.id}`,
+          label: `/${t.title}`,
+          hint: t.content.slice(0, 72),
+          insert: t.content,
+          kind: 'command' as const,
+        }));
+      const base = SLASH_COMMANDS.filter(
         (c) => !q || c.label.toLowerCase().includes(q) || c.hint.toLowerCase().includes(q),
       );
+      return [...tplSuggestions, ...base];
     }
     const installedIds = new Set(skills.map((s) => s.id.toLowerCase()));
     const dynamicSkills: Suggestion[] = skills

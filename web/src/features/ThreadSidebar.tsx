@@ -30,6 +30,7 @@ import { AntigravityMark, ProviderMark } from '../components/ModelPickerPopover'
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
+import { Tooltip } from '../components/ui/tooltip';
 import { cn, relativeTime } from '../lib/utils';
 import {
   RESEARCH_WORKSPACE_ID,
@@ -385,12 +386,16 @@ export function ThreadSidebar({
           </span>
         </div>
         <div className="flex items-center">
-          <Button variant="ghost" size="icon-sm" title="New thread" onClick={() => onNewThread()}>
-            <SquarePen className="size-4" />
-          </Button>
-          <Button variant="ghost" size="icon-sm" title="Hide sidebar" onClick={onCollapse}>
-            <PanelLeftClose className="size-4" />
-          </Button>
+          <Tooltip content="New thread" side="bottom" triggerClassName="inline-flex shrink-0">
+            <Button variant="ghost" size="icon-sm" onClick={() => onNewThread()}>
+              <SquarePen className="size-4" />
+            </Button>
+          </Tooltip>
+          <Tooltip content="Hide sidebar" side="bottom" triggerClassName="inline-flex shrink-0">
+            <Button variant="ghost" size="icon-sm" onClick={onCollapse}>
+              <PanelLeftClose className="size-4" />
+            </Button>
+          </Tooltip>
         </div>
       </div>
 
@@ -461,14 +466,15 @@ export function ThreadSidebar({
                     </span>
                   )}
                 </button>
-                <Button
-                  variant="ghost"
-                  size="icon-xs"
-                  title="New research thread"
-                  onClick={() => onNewThread(RESEARCH_WORKSPACE_ID)}
-                >
-                  <SquarePen className="size-3.5" />
-                </Button>
+                <Tooltip content="New research thread" triggerClassName="inline-flex shrink-0">
+                  <Button
+                    variant="ghost"
+                    size="icon-xs"
+                    onClick={() => onNewThread(RESEARCH_WORKSPACE_ID)}
+                  >
+                    <SquarePen className="size-3.5" />
+                  </Button>
+                </Tooltip>
               </SectionLabel>
 
               <div
@@ -525,9 +531,11 @@ export function ThreadSidebar({
 
         <SectionLabel>
           <span>Projects</span>
-          <Button variant="ghost" size="icon-xs" title="Add project" onClick={onOpenAddRepo}>
-            <FolderPlus className="size-3.5" />
-          </Button>
+          <Tooltip content="Add project" triggerClassName="inline-flex shrink-0">
+            <Button variant="ghost" size="icon-xs" onClick={onOpenAddRepo}>
+              <FolderPlus className="size-3.5" />
+            </Button>
+          </Tooltip>
         </SectionLabel>
 
         {groups.length === 0 ? (
@@ -606,15 +614,16 @@ export function ThreadSidebar({
                       <span className="text-[11px] text-muted-foreground/70">{g.threads.length || ''}</span>
                     </button>
                     {g.id !== '__orphans' && (
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        title={`New thread in ${g.name}`}
-                        onClick={() => onNewThread(g.id)}
-                        className="opacity-0 group-hover/project:opacity-100"
-                      >
-                        <SquarePen className="size-3.5" />
-                      </Button>
+                      <Tooltip content={`New thread in ${g.name}`} triggerClassName="inline-flex shrink-0">
+                        <Button
+                          variant="ghost"
+                          size="icon-xs"
+                          onClick={() => onNewThread(g.id)}
+                          className="opacity-0 group-hover/project:opacity-100"
+                        >
+                          <SquarePen className="size-3.5" />
+                        </Button>
+                      </Tooltip>
                     )}
                   </div>
 
@@ -733,49 +742,59 @@ export function ThreadSidebar({
 
       {/* Footer */}
       <div className="flex items-center justify-between gap-1 border-t border-sidebar-border p-2">
-        <Button variant="ghost" size="sm" onClick={onOpenAccount} title="Isolated ACP account" className="min-w-0">
-          <span className="relative">
-            <UserRound className="size-3.5" />
-            <span
-              className={cn(
-                'absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar',
-                acpStatus?.authenticated ? 'bg-success' : 'bg-warning',
-              )}
-            />
-          </span>
-          <span className="truncate">{acpStatus?.authenticated ? 'ACP account' : 'Sign in to ACP'}</span>
-        </Button>
+        <Tooltip content="Isolated ACP account" triggerClassName="min-w-0">
+          <Button variant="ghost" size="sm" onClick={onOpenAccount} className="min-w-0">
+            <span className="relative">
+              <UserRound className="size-3.5" />
+              <span
+                className={cn(
+                  'absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-2 ring-sidebar',
+                  acpStatus?.authenticated ? 'bg-success' : 'bg-warning',
+                )}
+              />
+            </span>
+            <span className="truncate">{acpStatus?.authenticated ? 'ACP account' : 'Sign in to ACP'}</span>
+          </Button>
+        </Tooltip>
         <div className="flex shrink-0 items-center gap-0.5">
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            title={
+          <Tooltip
+            content={
               activeSkillsCount > 0
                 ? `Global Skills (${activeSkillsCount} active)`
                 : 'Global & Workspace Skills'
             }
-            onClick={onOpenSkills}
-            className={cn('relative', activeSkillsCount > 0 && 'text-amber-300')}
+            triggerClassName="inline-flex shrink-0"
           >
-            <Sparkles className="size-4" />
-            {activeSkillsCount > 0 && (
-              <span className="absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full bg-amber-500 font-mono text-[9px] font-bold text-black">
-                {activeSkillsCount}
-              </span>
-            )}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon-sm"
-            title={updateStatus?.update_available ? `Settings (Update v${updateStatus.latest_version} available)` : 'Settings'}
-            onClick={onOpenSettings}
-            className="relative"
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={onOpenSkills}
+              className={cn('relative', activeSkillsCount > 0 && 'text-amber-300')}
+            >
+              <Sparkles className="size-4" />
+              {activeSkillsCount > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex size-3.5 items-center justify-center rounded-full bg-amber-500 font-mono text-[9px] font-bold text-black">
+                  {activeSkillsCount}
+                </span>
+              )}
+            </Button>
+          </Tooltip>
+          <Tooltip
+            content={updateStatus?.update_available ? `Settings (Update v${updateStatus.latest_version} available)` : 'Settings'}
+            triggerClassName="inline-flex shrink-0"
           >
-            <Settings className="size-4" />
-            {updateStatus?.update_available && (
-              <span className="absolute right-1 top-1 size-1.5 rounded-full bg-emerald-500" />
-            )}
-          </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={onOpenSettings}
+              className="relative"
+            >
+              <Settings className="size-4" />
+              {updateStatus?.update_available && (
+                <span className="absolute right-1 top-1 size-1.5 rounded-full bg-emerald-500" />
+              )}
+            </Button>
+          </Tooltip>
         </div>
       </div>
 
@@ -1162,15 +1181,15 @@ function ThreadRow({
               : 'text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground',
       )}
     >
-      <button
-        type="button"
-        onClick={onSelect}
-        title={`${session.branch_name} · ${session.agent_command}`}
-        className={cn(
-          'flex w-full min-w-0 cursor-pointer flex-col gap-0.5 text-left',
-          isSubagent ? 'px-2 py-1.5' : 'px-2.5 py-2',
-        )}
-      >
+      <Tooltip content={`${session.branch_name} · ${session.agent_command}`} side="top">
+        <button
+          type="button"
+          onClick={onSelect}
+          className={cn(
+            'flex w-full min-w-0 cursor-pointer flex-col gap-0.5 text-left',
+            isSubagent ? 'px-2 py-1.5' : 'px-2.5 py-2',
+          )}
+        >
         <div className="flex w-full items-center gap-1.5 text-[11px] text-muted-foreground">
           <span className={cn('size-1.5 shrink-0 rounded-full', statusDot)} />
           {isSubagent && session.role ? (
@@ -1225,46 +1244,51 @@ function ThreadRow({
               </span>
             )}
           </span>
-          <span className="shrink-0" title={session.agent_command}>
+          <span className="shrink-0">
             {renderAgentIcon(session.agent_command)}
           </span>
         </div>
-      </button>
+        </button>
+      </Tooltip>
       <div className="absolute right-1.5 top-1.5 hidden items-center rounded bg-sidebar-accent/90 group-hover/thread:flex">
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          title="Spawn sub-agent"
-          onClick={onSpawnSubagent}
-        >
-          <GitFork className="size-3" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          title={pinned ? 'Unpin thread' : 'Pin thread'}
-          onClick={onTogglePin}
-          className={cn(pinned && 'text-warning')}
-        >
-          <Pin className={cn('size-3', pinned && 'fill-current')} />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          title={archived ? 'Unarchive thread' : 'Archive thread'}
-          onClick={onToggleArchive}
-        >
-          <Archive className="size-3" />
-        </Button>
-        <Button
-          variant="ghost"
-          size="icon-xs"
-          title="Delete thread & worktree"
-          onClick={onDelete}
-          className="hover:text-destructive"
-        >
-          <Trash2 className="size-3" />
-        </Button>
+        <Tooltip content="Spawn sub-agent" triggerClassName="inline-flex shrink-0">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={onSpawnSubagent}
+          >
+            <GitFork className="size-3" />
+          </Button>
+        </Tooltip>
+        <Tooltip content={pinned ? 'Unpin thread' : 'Pin thread'} triggerClassName="inline-flex shrink-0">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={onTogglePin}
+            className={cn(pinned && 'text-warning')}
+          >
+            <Pin className={cn('size-3', pinned && 'fill-current')} />
+          </Button>
+        </Tooltip>
+        <Tooltip content={archived ? 'Unarchive thread' : 'Archive thread'} triggerClassName="inline-flex shrink-0">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={onToggleArchive}
+          >
+            <Archive className="size-3" />
+          </Button>
+        </Tooltip>
+        <Tooltip content="Delete thread & worktree" triggerClassName="inline-flex shrink-0">
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            onClick={onDelete}
+            className="hover:text-destructive"
+          >
+            <Trash2 className="size-3" />
+          </Button>
+        </Tooltip>
       </div>
     </Container>
   );

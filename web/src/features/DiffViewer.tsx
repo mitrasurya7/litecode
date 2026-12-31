@@ -11,7 +11,9 @@ import {
   MessageSquarePlus,
   RefreshCw,
   Rows3,
+  Settings2,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Square,
   Trash2,
@@ -31,6 +33,8 @@ import type {
   PermissionMode,
   Session,
   SessionDiffResponse,
+  VerifyResult,
+  Workspace,
 } from '../types/api';
 import {
   InlineCommentCard,
@@ -45,6 +49,8 @@ interface DiffViewerProps {
   session: Session;
   parentSession?: Session | null;
   workspacePath?: string;
+  verifyCommand?: string;
+  onWorkspaceUpdated?: (ws: Workspace) => void;
   defaultCleanup?: boolean;
   defaultPermissionMode?: PermissionMode;
   onWorkingChange?: (working: boolean) => void;
@@ -256,6 +262,8 @@ export function DiffViewer({
   session,
   parentSession = null,
   workspacePath,
+  verifyCommand = '',
+  onWorkspaceUpdated,
   defaultCleanup = true,
   defaultPermissionMode = 'approval-required',
   onWorkingChange,
@@ -270,9 +278,17 @@ export function DiffViewer({
   const acp = isAcpSession(session);
   const [data, setData] = useState<SessionDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<'merge' | 'discard' | 'check' | 'rebase' | null>(null);
+  const [busy, setBusy] = useState<'merge' | 'discard' | 'check' | 'rebase' | 'verify' | null>(null);
   const [mergeCheckNotice, setMergeCheckNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [verifyResult, setVerifyResult] = useState<VerifyResult | null>(null);
+  const [verifyExpanded, setVerifyExpanded] = useState(false);
+  const [verifyEditing, setVerifyEditing] = useState(false);
+  const [verifyDraft, setVerifyDraft] = useState(verifyCommand);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setVerifyDraft(verifyCommand);
+  }, [verifyCommand]);
   const [message, setMessage] = useState('');
   const [cleanup, setCleanup] = useState(defaultCleanup);
   const [viewMode, setViewMode] = useState<'unified' | 'split'>('unified');
@@ -803,6 +819,80 @@ export function DiffViewer({
     }
   }
 
+  async function handleVerify(overrideCmd?: string) {
+    const cmdToRun = (overrideCmd ?? verifyCommand).trim();
+    if (!cmdToRun) {
+      setVerifyEditing(true);
+      return;
+    }
+    setBusy('verify');
+    setError(null);
+    try {
+      const res = await api.verifySession(session.id, overrideCmd);
+      setVerifyResult(res);
+      setVerifyExpanded(!res.ok);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to run verification');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSaveVerifyCommand(runAfter = false) {
+    const trimmed = verifyDraft.trim();
+    setBusy('verify');
+    setError(null);
+    try {
+      const updated = await api.updateWorkspace(session.workspace_id, {
+        verify_command: trimmed,
+      });
+      onWorkspaceUpdated?.(updated);
+      setVerifyEditing(false);
+      if (runAfter && trimmed) {
+        const res = await api.verifySession(session.id, trimmed);
+        setVerifyResult(res);
+        setVerifyExpanded(!res.ok);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save verify command');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleFixFailingVerify() {
+    if (!verifyResult || verifyResult.ok) return;
+    const outputSnippet = verifyResult.output.trim().slice(-8000);
+    const prompt = [
+      `The pre-merge verification command failed in this worktree.`,
+      `Command: \`${verifyResult.command}\``,
+      verifyResult.timed_out
+        ? `Result: timed out`
+        : `Exit code: ${verifyResult.exit_code}`,
+      outputSnippet ? `\n\`\`\`\n${outputSnippet}\n\`\`\`` : '',
+      `\nPlease fix the root cause and make sure the verification passes.`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    setError(null);
+    try {
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        if (acp) {
+          wsRef.current.send(JSON.stringify({ type: 'prompt', text: prompt }));
+        } else {
+          wsRef.current.send(JSON.stringify({ type: 'input', data: `${prompt}\r` }));
+        }
+      } else {
+        await api.resumeSession(session.id, prompt, defaultPermissionMode);
+        onSessionChangedRef.current?.();
+      }
+      onBackToChat?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to send failing check to agent');
+    }
+  }
+
   async function handleDiscard() {
     setConfirmDiscard(false);
     setBusy('discard');
@@ -922,6 +1012,39 @@ export function DiffViewer({
           </Button>
           {!data?.multi_repo && (
             <>
+              <div className="flex items-center">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void handleVerify()}
+                  disabled={busy !== null}
+                  title={
+                    verifyCommand
+                      ? `Run pre-merge verification: ${verifyCommand}`
+                      : 'Configure and run a pre-merge verification command'
+                  }
+                  className={cn(verifyCommand && 'rounded-r-none border-r-0')}
+                >
+                  {busy === 'verify' ? (
+                    <Loader2 className="size-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="size-3.5" />
+                  )}
+                  Verify
+                </Button>
+                {verifyCommand && (
+                  <Button
+                    variant="outline"
+                    size="icon-sm"
+                    onClick={() => setVerifyEditing((v) => !v)}
+                    disabled={busy !== null}
+                    title="Edit verification command"
+                    className="rounded-l-none"
+                  >
+                    <Settings2 className="size-3.5" />
+                  </Button>
+                )}
+              </div>
               <Button
                 variant="outline"
                 size="sm"
@@ -990,6 +1113,127 @@ export function DiffViewer({
           >
             Dismiss
           </button>
+        </div>
+      )}
+      {verifyEditing && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-secondary/40 px-3 py-2 text-xs">
+          <span className="font-medium text-foreground">Pre-merge check:</span>
+          <Input
+            value={verifyDraft}
+            onChange={(e) => setVerifyDraft(e.target.value)}
+            placeholder="e.g. go test ./... or npm run build"
+            className="h-7 min-w-60 flex-1 font-mono text-xs"
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                void handleSaveVerifyCommand(true);
+              } else if (e.key === 'Escape') {
+                setVerifyEditing(false);
+              }
+            }}
+          />
+          <Button
+            variant="outline"
+            size="xs"
+            disabled={busy !== null}
+            onClick={() => void handleSaveVerifyCommand(false)}
+          >
+            Save
+          </Button>
+          <Button
+            size="xs"
+            disabled={busy !== null || !verifyDraft.trim()}
+            onClick={() => void handleSaveVerifyCommand(true)}
+          >
+            Save & Run
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon-xs"
+            title="Cancel"
+            onClick={() => setVerifyEditing(false)}
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      )}
+      {verifyResult && (
+        <div
+          className={cn(
+            'border-b border-border text-xs',
+            verifyResult.ok ? 'bg-success/10' : 'bg-destructive/10',
+          )}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-1.5">
+            <div
+              className={cn(
+                'flex items-center gap-2',
+                verifyResult.ok ? 'text-success' : 'text-destructive',
+              )}
+            >
+              {verifyResult.ok ? (
+                <CheckCircle2 className="size-3.5 shrink-0" />
+              ) : (
+                <CircleAlert className="size-3.5 shrink-0" />
+              )}
+              <span>
+                {verifyResult.ok
+                  ? 'Pre-merge verification passed'
+                  : verifyResult.timed_out
+                    ? 'Pre-merge verification timed out'
+                    : `Pre-merge verification failed (exit ${verifyResult.exit_code})`}
+              </span>
+              <code className="rounded bg-background/60 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                {verifyResult.command}
+              </code>
+              <span className="text-muted-foreground">
+                {(verifyResult.duration_ms / 1000).toFixed(1)}s
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {verifyResult.output && (
+                <button
+                  type="button"
+                  onClick={() => setVerifyExpanded((v) => !v)}
+                  className="flex cursor-pointer items-center gap-1 text-muted-foreground hover:text-foreground"
+                >
+                  {verifyExpanded ? (
+                    <>
+                      <ChevronUp className="size-3.5" /> Hide output
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="size-3.5" /> Output
+                    </>
+                  )}
+                </button>
+              )}
+              {!verifyResult.ok && (
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  onClick={() => void handleFixFailingVerify()}
+                  disabled={busy !== null}
+                >
+                  <Sparkles className="size-3" />
+                  Fix Failing Check
+                </Button>
+              )}
+              <button
+                type="button"
+                onClick={() => setVerifyResult(null)}
+                className="cursor-pointer px-1 opacity-70 hover:opacity-100"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+          {verifyExpanded && verifyResult.output && (
+            <pre className="max-h-56 overflow-auto border-t border-border/60 bg-background/80 px-4 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-foreground">
+              {verifyResult.truncated ? '… (output truncated to tail)\n' : ''}
+              {verifyResult.output}
+            </pre>
+          )}
         </div>
       )}
 
