@@ -589,7 +589,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.2.1';
+  const currentVersion = status?.current_version || '0.2.2';
 
   return (
     <div className="space-y-4 text-[13px]">

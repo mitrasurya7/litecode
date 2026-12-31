@@ -1037,7 +1037,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.2.1",
+			"version": "0.2.2",
 		},
 	}, 20*time.Second)
 	if err != nil {

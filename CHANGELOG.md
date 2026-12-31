@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
+### Added
+
+- Read-only **Repos** tab in the inspector panel (`GET /api/workspaces/{id}/repos`) listing detected Git folders and current branches with manual refresh.
+- Multi-repo diff and status aggregation in `GET /api/sessions/{id}/diff` for workspaces with sub-repositories, hiding single-repo merge/discard actions when viewing aggregated diffs.
+- Scrollable file viewer tabs with wheel-scroll support and a right-click context menu.
+
+### Fixed
+
+- Preserve per-session queued chat messages and pause state when switching threads, and dispatch queued messages automatically after `snapshot_done` if the session is already `ready`.
+- Short-circuit `GET /api/workspaces/{id}/repos` for the research workspace without running Git commands.
+- Windows PTY pipe fallback, SQLite URI/shell detection, cross-site loopback SPA navigation, and CI `CGO_ENABLED` handling.
+
 ## [0.2.1] - 2026-12-29
 
 ### Added
@@ -137,7 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/mitrasurya7/litecode/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/mitrasurya7/litecode/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mitrasurya7/litecode/compare/v0.1.9...v0.2.0
 [0.1.9]: https://github.com/mitrasurya7/litecode/compare/v0.1.8...v0.1.9
