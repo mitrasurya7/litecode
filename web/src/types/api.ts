@@ -21,6 +21,11 @@ export interface Workspace {
   created_at: string;
 }
 
+export interface WorkspaceRepoInfo {
+  name: string;
+  branch: string;
+}
+
 export interface Session {
   id: string;
   workspace_id: string;
@@ -109,6 +114,7 @@ export interface SessionDiffResponse {
   diff: string;
   status: string;
   is_git_repo?: boolean;
+  multi_repo?: boolean;
 }
 
 export interface FileEntry {

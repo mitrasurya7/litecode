@@ -72,6 +72,22 @@ interface QueuedMessage {
   attachments: UploadedAttachment[];
 }
 
+interface SessionQueueState {
+  messages: QueuedMessage[];
+  paused: boolean;
+}
+
+// Keep waiting queues alive across session and tab switches.
+const sessionQueues = new Map<string, SessionQueueState>();
+
+function persistSessionQueue(sessionId: string, messages: QueuedMessage[], paused: boolean) {
+  if (messages.length === 0 && !paused) {
+    sessionQueues.delete(sessionId);
+    return;
+  }
+  sessionQueues.set(sessionId, { messages, paused });
+}
+
 interface AcpChatPanelProps {
   session: Session;
   acpModels?: ACPOption[];
@@ -387,9 +403,13 @@ export function AcpChatPanel({
   const [prompt, setPrompt] = useState('');
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [attachments, setAttachments] = useState<UploadedAttachment[]>([]);
-  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>([]);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessage[]>(
+    () => sessionQueues.get(session.id)?.messages ?? [],
+  );
   const [interrupting, setInterrupting] = useState(false);
-  const [queuePaused, setQueuePaused] = useState(false);
+  const [queuePaused, setQueuePaused] = useState<boolean>(
+    () => sessionQueues.get(session.id)?.paused ?? false,
+  );
   const [elapsedSec, setElapsedSec] = useState(0);
   const [hoveredTurn, setHoveredTurn] = useState<{ idx: number; top: number } | null>(null);
   const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null);
@@ -411,6 +431,17 @@ export function AcpChatPanel({
   const forceConnectRef = useRef(false);
   const queuedMessagesRef = useRef<QueuedMessage[]>([]);
   queuedMessagesRef.current = queuedMessages;
+  const queuePausedRef = useRef(queuePaused);
+  queuePausedRef.current = queuePaused;
+
+  function updateQueue(sessionId: string, messages: QueuedMessage[], paused = queuePausedRef.current) {
+    persistSessionQueue(sessionId, messages, paused);
+    if (lastSessionIdRef.current !== sessionId) return;
+    queuedMessagesRef.current = messages;
+    queuePausedRef.current = paused;
+    setQueuedMessages(messages);
+    setQueuePaused(paused);
+  }
   const agentStatusRef = useRef(agentStatus);
   agentStatusRef.current = agentStatus;
   const manualStopRef = useRef(false);
@@ -448,10 +479,12 @@ export function AcpChatPanel({
         window.clearTimeout(readyDispatchTimerRef.current);
         readyDispatchTimerRef.current = null;
       }
-      queuedMessagesRef.current = [];
-      setQueuedMessages([]);
+      const savedQueue = sessionQueues.get(session.id);
+      queuedMessagesRef.current = savedQueue?.messages ?? [];
+      queuePausedRef.current = savedQueue?.paused ?? false;
+      setQueuedMessages(savedQueue?.messages ?? []);
       setInterrupting(false);
-      setQueuePaused(false);
+      setQueuePaused(savedQueue?.paused ?? false);
       setItems([]);
       setModels([]);
       setCurrentModel(session.model_id ?? '');
@@ -506,6 +539,33 @@ export function AcpChatPanel({
       opened = true;
       setConnState('open');
     };
+    const scheduleReadyDispatch = () => {
+      if (
+        manualStopRef.current ||
+        queuePausedRef.current ||
+        queuedMessagesRef.current.length === 0
+      ) {
+        return;
+      }
+      if (readyDispatchTimerRef.current !== null) {
+        window.clearTimeout(readyDispatchTimerRef.current);
+      }
+      readyDispatchTimerRef.current = window.setTimeout(() => {
+        readyDispatchTimerRef.current = null;
+        if (
+          agentStatusRef.current === 'ready' &&
+          !manualStopRef.current &&
+          !queuePausedRef.current &&
+          queuedMessagesRef.current.length > 0 &&
+          wsRef.current?.readyState === WebSocket.OPEN
+        ) {
+          const [next, ...rest] = queuedMessagesRef.current;
+          updateQueue(session.id, rest, false);
+          wsRef.current.send(JSON.stringify({ type: 'prompt', text: next.text }));
+        }
+      }, 150);
+    };
+
     ws.onmessage = (e) => {
       if (typeof e.data !== 'string') return;
       let ev: ACPEvent;
@@ -525,6 +585,8 @@ export function AcpChatPanel({
         if (agentStatusRef.current === 'thinking' && turnStartRef.current === null) {
           turnStartRef.current = Date.now();
           setElapsedSec(0);
+        } else if (agentStatusRef.current === 'ready') {
+          scheduleReadyDispatch();
         }
         return;
       }
@@ -541,30 +603,8 @@ export function AcpChatPanel({
         }
         agentStatusRef.current = ev.status;
         setAgentStatus(ev.status);
-        if (
-          !replaying &&
-          ev.status === 'ready' &&
-          !manualStopRef.current &&
-          queuedMessagesRef.current.length > 0
-        ) {
-          if (readyDispatchTimerRef.current !== null) {
-            window.clearTimeout(readyDispatchTimerRef.current);
-          }
-          readyDispatchTimerRef.current = window.setTimeout(() => {
-            readyDispatchTimerRef.current = null;
-            if (
-              agentStatusRef.current === 'ready' &&
-              !manualStopRef.current &&
-              queuedMessagesRef.current.length > 0 &&
-              wsRef.current?.readyState === WebSocket.OPEN
-            ) {
-              const [next, ...rest] = queuedMessagesRef.current;
-              queuedMessagesRef.current = rest;
-              setQueuedMessages(rest);
-              setQueuePaused(false);
-              wsRef.current.send(JSON.stringify({ type: 'prompt', text: next.text }));
-            }
-          }, 150);
+        if (!replaying && ev.status === 'ready') {
+          scheduleReadyDispatch();
         }
         return;
       }
@@ -610,13 +650,11 @@ export function AcpChatPanel({
         if (manualStopRef.current) {
           manualStopRef.current = false;
           if (queuedMessagesRef.current.length > 0) {
-            setQueuePaused(true);
+            updateQueue(session.id, queuedMessagesRef.current, true);
           }
         } else if (queuedMessagesRef.current.length > 0 && ws.readyState === WebSocket.OPEN) {
           const [next, ...rest] = queuedMessagesRef.current;
-          queuedMessagesRef.current = rest;
-          setQueuedMessages(rest);
-          setQueuePaused(false);
+          updateQueue(session.id, rest, false);
           ws.send(JSON.stringify({ type: 'prompt', text: next.text }));
         }
         return;
@@ -753,15 +791,12 @@ export function AcpChatPanel({
       };
       if (mode === 'immediate') {
         const updated = [nextItem, ...queuedMessagesRef.current];
-        queuedMessagesRef.current = updated;
-        setQueuedMessages(updated);
+        updateQueue(session.id, updated, false);
         runQueuedImmediately(nextItem.id);
         return;
       }
       const updated = [...queuedMessagesRef.current, nextItem];
-      queuedMessagesRef.current = updated;
-      setQueuedMessages(updated);
-      setQueuePaused(false);
+      updateQueue(session.id, updated, false);
       manualStopRef.current = false;
       return;
     }
@@ -988,9 +1023,7 @@ export function AcpChatPanel({
         attachments: prevAttachments,
       };
       const updated = [...queuedMessagesRef.current, nextItem];
-      queuedMessagesRef.current = updated;
-      setQueuedMessages(updated);
-      setQueuePaused(false);
+      updateQueue(session.id, updated, false);
       manualStopRef.current = false;
       setPrompt('');
       setAttachments([]);
@@ -1006,9 +1039,7 @@ export function AcpChatPanel({
     if (!target) return;
 
     const reordered = [target, ...list.filter((q) => q.id !== id)];
-    queuedMessagesRef.current = reordered;
-    setQueuedMessages(reordered);
-    setQueuePaused(false);
+    updateQueue(session.id, reordered, false);
     manualStopRef.current = false;
 
     if (isBusy && wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1024,8 +1055,7 @@ export function AcpChatPanel({
           wsRef.current?.readyState === WebSocket.OPEN
         ) {
           const [next, ...rest] = queuedMessagesRef.current;
-          queuedMessagesRef.current = rest;
-          setQueuedMessages(rest);
+          updateQueue(session.id, rest, false);
           setInterrupting(false);
           wsRef.current.send(JSON.stringify({ type: 'prompt', text: next.text }));
         } else {
@@ -1036,8 +1066,7 @@ export function AcpChatPanel({
     }
 
     const rest = reordered.slice(1);
-    queuedMessagesRef.current = rest;
-    setQueuedMessages(rest);
+    updateQueue(session.id, rest, false);
     void sendText(target.text, target.rawPrompt, target.attachments);
   }
 
@@ -1057,8 +1086,7 @@ export function AcpChatPanel({
         attachments: prevAttachments,
       };
       const updated = [nextItem, ...queuedMessagesRef.current];
-      queuedMessagesRef.current = updated;
-      setQueuedMessages(updated);
+      updateQueue(session.id, updated, false);
       setPrompt('');
       setAttachments([]);
       runQueuedImmediately(nextItem.id);
@@ -1072,11 +1100,9 @@ export function AcpChatPanel({
     const target = queuedMessagesRef.current.find((q) => q.id === id);
     if (!target) return;
     const rest = queuedMessagesRef.current.filter((q) => q.id !== id);
-    queuedMessagesRef.current = rest;
-    setQueuedMessages(rest);
+    updateQueue(session.id, rest, rest.length === 0 ? false : queuePausedRef.current);
     if (rest.length === 0) {
       setInterrupting(false);
-      setQueuePaused(false);
     }
     setPrompt(target.rawPrompt);
     setAttachments(target.attachments);
@@ -1084,19 +1110,15 @@ export function AcpChatPanel({
 
   function removeQueuedMessage(id: string) {
     const rest = queuedMessagesRef.current.filter((q) => q.id !== id);
-    queuedMessagesRef.current = rest;
-    setQueuedMessages(rest);
+    updateQueue(session.id, rest, rest.length === 0 ? false : queuePausedRef.current);
     if (rest.length === 0) {
       setInterrupting(false);
-      setQueuePaused(false);
     }
   }
 
   function clearQueuedMessages() {
-    queuedMessagesRef.current = [];
-    setQueuedMessages([]);
+    updateQueue(session.id, [], false);
     setInterrupting(false);
-    setQueuePaused(false);
   }
 
   function handlePermission(itemKey: string, rawId: unknown, optionId: string, label: string) {
@@ -1508,7 +1530,7 @@ export function AcpChatPanel({
                     {userText && (
                       <div
                         data-chat-selectable="user"
-                        className="max-w-[85%] rounded-2xl rounded-br-md border border-border bg-secondary px-4 py-2.5 text-sm leading-relaxed"
+                        className="min-w-0 max-w-[85%] wrap-anywhere rounded-2xl rounded-br-md border border-border bg-secondary px-4 py-2.5 text-sm leading-relaxed"
                       >
                         {quotedUser ? (
                           <>

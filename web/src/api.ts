@@ -297,6 +297,10 @@ export const api = {
     const qs = subpath ? `?subpath=${encodeURIComponent(subpath)}` : '';
     return request<{ branches: string[] }>(`/api/workspaces/${encodeURIComponent(workspaceId)}/branches${qs}`);
   },
+  listWorkspaceRepos: (workspaceId: string) =>
+    request<{ repos: import('./types/api').WorkspaceRepoInfo[] }>(
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/repos`,
+    ),
   searchWorkspaceFiles: (workspaceId: string, query: string, subpath?: string) => {
     const params = new URLSearchParams({ q: query });
     if (subpath) params.set('subpath', subpath);

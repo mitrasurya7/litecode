@@ -854,21 +854,25 @@ export function DiffViewer({
         </div>
 
         <div className="ml-auto flex flex-wrap items-center gap-2">
-          <Input
-            value={message}
-            onChange={(e) => setMessage(e.target.value)}
-            placeholder="Commit message (optional)"
-            className="h-7 w-56 text-xs"
-          />
-          <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
-            <input
-              type="checkbox"
-              checked={cleanup}
-              onChange={(e) => setCleanup(e.target.checked)}
-              className="size-3.5 accent-foreground"
-            />
-            Remove worktree
-          </label>
+          {!data?.multi_repo && (
+            <>
+              <Input
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="Commit message (optional)"
+                className="h-7 w-56 text-xs"
+              />
+              <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none">
+                <input
+                  type="checkbox"
+                  checked={cleanup}
+                  onChange={(e) => setCleanup(e.target.checked)}
+                  className="size-3.5 accent-foreground"
+                />
+                Remove worktree
+              </label>
+            </>
+          )}
           <Button
             variant="ghost"
             size="icon-sm"
@@ -878,35 +882,39 @@ export function DiffViewer({
           >
             <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} />
           </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setConfirmDiscard(true)}
-            disabled={busy !== null}
-            className="hover:text-destructive"
-          >
-            {busy === 'discard' ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
-            Discard
-          </Button>
-          <Button
-            size="sm"
-            onClick={() => void handleMerge()}
-            disabled={busy !== null || isBusy}
-            title={
-              parentSession &&
-              parentSession.worktree_path !== session.worktree_path &&
-              (!workspacePath || parentSession.worktree_path !== workspacePath)
-                ? `Merge into parent branch ${parentSession.branch_name}`
-                : 'Merge into main repository'
-            }
-          >
-            {busy === 'merge' ? <Loader2 className="size-3.5 animate-spin" /> : <GitMerge className="size-3.5" />}
-            {parentSession &&
-            parentSession.worktree_path !== session.worktree_path &&
-            (!workspacePath || parentSession.worktree_path !== workspacePath)
-              ? 'Merge to parent'
-              : 'Merge'}
-          </Button>
+          {!data?.multi_repo && (
+            <>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setConfirmDiscard(true)}
+                disabled={busy !== null}
+                className="hover:text-destructive"
+              >
+                {busy === 'discard' ? <Loader2 className="size-3.5 animate-spin" /> : <Trash2 className="size-3.5" />}
+                Discard
+              </Button>
+              <Button
+                size="sm"
+                onClick={() => void handleMerge()}
+                disabled={busy !== null || isBusy}
+                title={
+                  parentSession &&
+                  parentSession.worktree_path !== session.worktree_path &&
+                  (!workspacePath || parentSession.worktree_path !== workspacePath)
+                    ? `Merge into parent branch ${parentSession.branch_name}`
+                    : 'Merge into main repository'
+                }
+              >
+                {busy === 'merge' ? <Loader2 className="size-3.5 animate-spin" /> : <GitMerge className="size-3.5" />}
+                {parentSession &&
+                parentSession.worktree_path !== session.worktree_path &&
+                (!workspacePath || parentSession.worktree_path !== workspacePath)
+                  ? 'Merge to parent'
+                  : 'Merge'}
+              </Button>
+            </>
+          )}
         </div>
       </div>
 

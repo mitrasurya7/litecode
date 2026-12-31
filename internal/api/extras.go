@@ -507,6 +507,51 @@ func (s *Server) handleWorkspaceBranches(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string][]string{"branches": branches})
 }
 
+type WorkspaceRepoInfo struct {
+	Name   string `json:"name"`
+	Branch string `json:"branch"`
+}
+
+func (s *Server) handleWorkspaceRepos(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	ws, err := s.store.GetWorkspace(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "workspace not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	repos := make([]WorkspaceRepoInfo, 0)
+	if ws.ID == db.ResearchWorkspaceID {
+		writeJSON(w, http.StatusOK, map[string][]WorkspaceRepoInfo{"repos": repos})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
+		branch, _ := git.CurrentBranch(ctx, ws.RepoPath)
+		repos = append(repos, WorkspaceRepoInfo{
+			Name:   filepath.Base(ws.RepoPath),
+			Branch: branch,
+		})
+	} else {
+		for _, sub := range git.DiscoverSubRepos(ctx, ws.RepoPath) {
+			branch, _ := git.CurrentBranch(ctx, filepath.Join(ws.RepoPath, sub))
+			repos = append(repos, WorkspaceRepoInfo{
+				Name:   sub,
+				Branch: branch,
+			})
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string][]WorkspaceRepoInfo{"repos": repos})
+}
+
 type ShellInfo struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Check,
   ChevronRight,
@@ -89,6 +89,7 @@ export function FileViewer({
   const [mdPreview, setMdPreview] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeTabRef = useRef<HTMLDivElement | null>(null);
 
   const isImage = isImageFile(path);
   const lang = getLang(path);
@@ -105,10 +106,50 @@ export function FileViewer({
   const [imgVersion, setImgVersion] = useState(0);
   const [imgDims, setImgDims] = useState<{ w: number; h: number } | null>(null);
   const [imgZoom, setImgZoom] = useState<'fit' | 'actual'>('fit');
+  const [tabMenu, setTabMenu] = useState<{ tabPath: string; x: number; y: number } | null>(null);
+  const [tabMenuPos, setTabMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const tabMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!tabMenu) return;
+    const close = () => setTabMenu(null);
+    const onPointerDown = (e: MouseEvent) => {
+      if (tabMenuRef.current && e.target instanceof Node && tabMenuRef.current.contains(e.target)) return;
+      setTabMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabMenu(null);
+    };
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('blur', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+    };
+  }, [tabMenu]);
+
+  useLayoutEffect(() => {
+    if (!tabMenu || !tabMenuRef.current) return;
+    const rect = tabMenuRef.current.getBoundingClientRect();
+    const margin = 8;
+    const left = Math.max(margin, Math.min(tabMenu.x, window.innerWidth - rect.width - margin));
+    const top = Math.max(margin, Math.min(tabMenu.y, window.innerHeight - rect.height - margin));
+    setTabMenuPos({ left, top });
+  }, [tabMenu]);
 
   useEffect(() => {
     setOpenTabs((prev) => (prev.includes(path) ? prev : [...prev, path]));
   }, [path]);
+
+  useEffect(() => {
+    activeTabRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }, [path, openTabs.length]);
 
   const load = useCallback(async () => {
     if (isImage) {
@@ -254,13 +295,27 @@ export function FileViewer({
     <div className="flex min-h-0 flex-1 flex-col bg-background">
       {/* Top Tab Bar */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-2">
-        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+        <div
+          onWheel={(e) => {
+            if (e.deltaY !== 0 && e.deltaX === 0 && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+              e.currentTarget.scrollLeft += e.deltaY;
+            }
+          }}
+          className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
           {openTabs.map((tabPath) => {
             const active = tabPath === path;
             const name = tabPath.split('/').pop() || tabPath;
             return (
               <div
                 key={tabPath}
+                ref={active ? activeTabRef : undefined}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTabMenuPos({ left: e.clientX, top: e.clientY });
+                  setTabMenu({ tabPath, x: e.clientX, y: e.clientY });
+                }}
                 className={cn(
                   'group flex h-7 shrink-0 items-center gap-1.5 rounded-md pl-2 pr-1 text-xs transition-colors',
                   active
@@ -303,6 +358,47 @@ export function FileViewer({
             <Plus className="size-3.5" />
           </Button>
         </div>
+
+        {tabMenu && tabMenuPos && (
+          <div
+            ref={tabMenuRef}
+            role="menu"
+            aria-label="Tab actions"
+            style={{ left: tabMenuPos.left, top: tabMenuPos.top }}
+            onMouseDown={(e) => e.preventDefault()}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className="fixed z-[100] min-w-[160px] select-none rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-xl"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = tabMenu.tabPath;
+                setTabMenu(null);
+                closeTab(target);
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
+            >
+              <X className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>Close</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setTabMenu(null);
+                handleCloseViewer();
+              }}
+              className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs text-foreground transition-colors hover:bg-accent"
+            >
+              <X className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>Close All</span>
+            </button>
+          </div>
+        )}
 
         <div className="flex shrink-0 items-center gap-0.5">
           {onToggleExpand && (

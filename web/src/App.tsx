@@ -838,11 +838,13 @@ export function App() {
   const selectedWorkspace = workspaces.find((w) => w.id === activeWorkspaceId) ?? null;
   const isResearchSession = isResearchWorkspace(selectedSession?.workspace_id);
   const isResearchMode = selectedSession ? isResearchSession : isResearchWorkspace(selectedWorkspaceId);
+  const hasSubRepos = (selectedWorkspace?.sub_repos?.length ?? 0) > 0;
   const isSelectedSessionGit = Boolean(
     selectedSession &&
       !isResearchSession &&
       (selectedWorkspace?.is_git_repo !== false || Boolean(selectedSession.repo_subpath)),
   );
+  const canShowDiff = isSelectedSessionGit || Boolean(selectedSession && !isResearchSession && hasSubRepos);
 
   const loadSkills = useCallback(async () => {
     setSkillsLoading(true);
@@ -1404,7 +1406,7 @@ export function App() {
                     </span>
                   )}
                 </Button>
-                {!isResearchSession && selectedWorkspace?.is_git_repo !== false && (
+                {isSelectedSessionGit && (
                   <>
                     <Button
                       variant="outline"
@@ -1432,7 +1434,7 @@ export function App() {
                     <SquareTerminal className="size-4" />
                   </Button>
                 )}
-                {!isResearchSession && selectedWorkspace?.is_git_repo !== false && (
+                {canShowDiff && (
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -1781,7 +1783,16 @@ export function App() {
               onCommit={saveDrawerHeight}
             />
             <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2 text-[11px] text-muted-foreground">
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto" role="tablist" aria-label="Session terminals">
+              <div
+                onWheel={(e) => {
+                  if (e.deltaY !== 0 && e.deltaX === 0 && e.currentTarget.scrollWidth > e.currentTarget.clientWidth) {
+                    e.currentTarget.scrollLeft += e.deltaY;
+                  }
+                }}
+                className="flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                role="tablist"
+                aria-label="Session terminals"
+              >
                 {drawerShells.map((tab, idx) => {
                   const isActive = tab.shell_id === activeShellId;
                   return (

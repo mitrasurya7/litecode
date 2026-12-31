@@ -95,7 +95,6 @@ function loadProjectOrder(): string[] {
 interface Group {
   id: string;
   name: string;
-  subRepos: string[];
   threads: Session[];
 }
 
@@ -305,7 +304,6 @@ export function ThreadSidebar({
     const list: Group[] = workspaces.map((w) => ({
       id: w.id,
       name: w.name,
-      subRepos: w.sub_repos ?? [],
       threads: sessions.filter(
         (s) =>
           s.workspace_id === w.id &&
@@ -329,11 +327,9 @@ export function ThreadSidebar({
     const orphans = sessions.filter(
       (s) => !known.has(s.workspace_id) && isTopLevel(s) && !archivedSet.has(s.id) && subtreeMatches(s),
     );
-    if (orphans.length > 0) list.push({ id: '__orphans', name: 'Unknown repository', subRepos: [], threads: orphans });
+    if (orphans.length > 0) list.push({ id: '__orphans', name: 'Unknown repository', threads: orphans });
     return {
-      groups: q
-        ? list.filter((g) => g.threads.length > 0 || g.subRepos.some((r) => r.toLowerCase().includes(q)))
-        : list,
+      groups: q ? list.filter((g) => g.threads.length > 0) : list,
       researchThreads: research,
       pinnedThreads: pinned,
       archivedThreads: archived,
@@ -629,126 +625,30 @@ export function ThreadSidebar({
                     )}
                   >
                     <ul className="ml-3 min-h-0 space-y-px overflow-hidden border-l border-sidebar-border pl-1.5">
-                      {g.subRepos.length > 0 ? (
-                        <>
-                          {g.threads
-                            .filter((s) => !s.repo_subpath || !g.subRepos.includes(s.repo_subpath))
-                            .map((s) => (
-                              <ThreadTree
-                                key={s.id}
-                                session={s}
-                                workspaceName={g.name}
-                                childrenByParent={childrenByParent}
-                                workingSessionIds={workingSessionIds}
-                                regeneratingIds={regeneratingIds}
-                                stoppingIds={stoppingIds}
-                                contextMenuSessionId={contextMenu?.sessionId ?? null}
-                                selectedSessionId={selectedSessionId}
-                                pinnedSet={pinnedSet}
-                                onTogglePin={onTogglePin}
-                                onToggleArchive={onToggleArchive}
-                                onSelectSession={onSelectSession}
-                                onSpawnSubagent={onSpawnSubagent}
-                                onDeleteSession={onDeleteSession}
-                                onContextMenu={openContextMenu}
-                                depth={0}
-                              />
-                            ))}
-                          {g.subRepos.map((sub) => {
-                            const subKey = `${g.id}::${sub}`;
-                            const subThreads = g.threads.filter((s) => s.repo_subpath === sub);
-                            const subOpen = !collapsed.has(subKey) || query.trim() !== '';
-                            return (
-                              <li key={subKey}>
-                                <div className="group/subrepo flex h-6.5 items-center gap-1 rounded-md pl-1 pr-1 text-[12px] text-muted-foreground hover:bg-sidebar-accent hover:text-foreground">
-                                  <button
-                                    type="button"
-                                    onClick={() => toggle(subKey)}
-                                    className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left"
-                                  >
-                                    <ChevronRight
-                                      className={cn(
-                                        'size-3 shrink-0 text-muted-foreground transition-transform',
-                                        subOpen && 'rotate-90',
-                                      )}
-                                    />
-                                    {subOpen ? (
-                                      <FolderOpen className="size-3 shrink-0 text-muted-foreground" />
-                                    ) : (
-                                      <Folder className="size-3 shrink-0 text-muted-foreground" />
-                                    )}
-                                    <span className="truncate font-medium">{sub}</span>
-                                    <span className="text-[10px] text-muted-foreground/70">
-                                      {subThreads.length || ''}
-                                    </span>
-                                  </button>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon-xs"
-                                    title={`New thread in ${g.name}/${sub}`}
-                                    onClick={() => onNewThread(g.id, sub)}
-                                    className="opacity-0 group-hover/subrepo:opacity-100"
-                                  >
-                                    <SquarePen className="size-3" />
-                                  </Button>
-                                </div>
-                                {subOpen && subThreads.length > 0 && (
-                                  <ul className="ml-2.5 space-y-px border-l border-sidebar-border/80 pl-1.5">
-                                    {subThreads.map((s) => (
-                                      <ThreadTree
-                                        key={s.id}
-                                        session={s}
-                                        workspaceName={`${g.name}/${sub}`}
-                                        childrenByParent={childrenByParent}
-                                        workingSessionIds={workingSessionIds}
-                                        regeneratingIds={regeneratingIds}
-                                        stoppingIds={stoppingIds}
-                                        contextMenuSessionId={contextMenu?.sessionId ?? null}
-                                        selectedSessionId={selectedSessionId}
-                                        pinnedSet={pinnedSet}
-                                        onTogglePin={onTogglePin}
-                                        onToggleArchive={onToggleArchive}
-                                        onSelectSession={onSelectSession}
-                                        onSpawnSubagent={onSpawnSubagent}
-                                        onDeleteSession={onDeleteSession}
-                                        onContextMenu={openContextMenu}
-                                        depth={0}
-                                      />
-                                    ))}
-                                  </ul>
-                                )}
-                              </li>
-                            );
-                          })}
-                        </>
-                      ) : (
-                        <>
-                          {g.threads.length === 0 && (
-                            <li className="px-2 py-1 text-[11px] text-muted-foreground/70">No threads</li>
-                          )}
-                          {g.threads.map((s) => (
-                            <ThreadTree
-                              key={s.id}
-                              session={s}
-                              workspaceName={g.name}
-                              childrenByParent={childrenByParent}
-                              workingSessionIds={workingSessionIds}
-                              regeneratingIds={regeneratingIds}
-                              stoppingIds={stoppingIds}
-                              contextMenuSessionId={contextMenu?.sessionId ?? null}
-                              selectedSessionId={selectedSessionId}
-                              pinnedSet={pinnedSet}
-                              onTogglePin={onTogglePin}
-                              onToggleArchive={onToggleArchive}
-                              onSelectSession={onSelectSession}
-                              onSpawnSubagent={onSpawnSubagent}
-                              onDeleteSession={onDeleteSession}
-                              onContextMenu={openContextMenu}
-                              depth={0}
-                            />
-                          ))}
-                        </>
+                      {g.threads.length === 0 && (
+                        <li className="px-2 py-1 text-[11px] text-muted-foreground/70">No threads</li>
                       )}
+                      {g.threads.map((s) => (
+                        <ThreadTree
+                          key={s.id}
+                          session={s}
+                          workspaceName={s.repo_subpath ? `${g.name}/${s.repo_subpath}` : g.name}
+                          childrenByParent={childrenByParent}
+                          workingSessionIds={workingSessionIds}
+                          regeneratingIds={regeneratingIds}
+                          stoppingIds={stoppingIds}
+                          contextMenuSessionId={contextMenu?.sessionId ?? null}
+                          selectedSessionId={selectedSessionId}
+                          pinnedSet={pinnedSet}
+                          onTogglePin={onTogglePin}
+                          onToggleArchive={onToggleArchive}
+                          onSelectSession={onSelectSession}
+                          onSpawnSubagent={onSpawnSubagent}
+                          onDeleteSession={onDeleteSession}
+                          onContextMenu={openContextMenu}
+                          depth={0}
+                        />
+                      ))}
                     </ul>
                   </div>
                 </li>

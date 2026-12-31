@@ -196,6 +196,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Get("/workspaces", s.handleListWorkspaces)
 		r.Post("/workspaces", s.handleCreateWorkspace)
 		r.Get("/workspaces/{id}/branches", s.handleWorkspaceBranches)
+		r.Get("/workspaces/{id}/repos", s.handleWorkspaceRepos)
 		r.Get("/workspaces/{id}/search-files", s.handleWorkspaceSearchFiles)
 		r.Delete("/workspaces/{id}", s.handleDeleteWorkspace)
 
@@ -1950,13 +1951,46 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if sess.WorkspaceID == db.ResearchWorkspaceID || git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
+	if sess.WorkspaceID == db.ResearchWorkspaceID {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"session_id":  sess.ID,
 			"branch_name": sess.BranchName,
 			"diff":        "",
 			"status":      "",
 			"is_git_repo": false,
+		})
+		return
+	}
+
+	if git.ValidateRepo(r.Context(), sess.WorktreePath) != nil {
+		subRepos := git.DiscoverSubRepos(r.Context(), sess.WorktreePath)
+		if len(subRepos) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"session_id":  sess.ID,
+				"branch_name": sess.BranchName,
+				"diff":        "",
+				"status":      "",
+				"is_git_repo": false,
+			})
+			return
+		}
+		var diffParts, statusParts []string
+		for _, sub := range subRepos {
+			subPath := filepath.Join(sess.WorktreePath, sub)
+			if d, err := git.Diff(r.Context(), subPath); err == nil && strings.TrimSpace(d) != "" {
+				diffParts = append(diffParts, prefixUnifiedDiff(sub, d))
+			}
+			if st, err := git.Status(r.Context(), subPath); err == nil && strings.TrimSpace(st) != "" {
+				statusParts = append(statusParts, prefixPorcelainStatus(sub, st))
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"session_id":  sess.ID,
+			"branch_name": "",
+			"diff":        strings.Join(diffParts, ""),
+			"status":      strings.Join(statusParts, ""),
+			"is_git_repo": true,
+			"multi_repo":  true,
 		})
 		return
 	}
@@ -1980,6 +2014,63 @@ func (s *Server) handleSessionDiff(w http.ResponseWriter, r *http.Request) {
 		"status":      status,
 		"is_git_repo": true,
 	})
+}
+
+func prefixUnifiedDiff(sub, raw string) string {
+	var b strings.Builder
+	lines := strings.Split(raw, "\n")
+	inHeader := false
+	for i, line := range lines {
+		if strings.HasPrefix(line, "diff --git a/") {
+			inHeader = true
+			rest := strings.TrimPrefix(line, "diff --git a/")
+			line = "diff --git a/" + sub + "/" + strings.Replace(rest, " b/", " b/"+sub+"/", 1)
+		} else if inHeader {
+			if strings.HasPrefix(line, "@@") {
+				inHeader = false
+			} else if strings.HasPrefix(line, "--- a/") {
+				line = "--- a/" + sub + "/" + strings.TrimPrefix(line, "--- a/")
+			} else if strings.HasPrefix(line, "+++ b/") {
+				line = "+++ b/" + sub + "/" + strings.TrimPrefix(line, "+++ b/")
+			} else if strings.HasPrefix(line, "rename from ") {
+				line = "rename from " + sub + "/" + strings.TrimPrefix(line, "rename from ")
+			} else if strings.HasPrefix(line, "rename to ") {
+				line = "rename to " + sub + "/" + strings.TrimPrefix(line, "rename to ")
+			} else if strings.HasPrefix(line, "copy from ") {
+				line = "copy from " + sub + "/" + strings.TrimPrefix(line, "copy from ")
+			} else if strings.HasPrefix(line, "copy to ") {
+				line = "copy to " + sub + "/" + strings.TrimPrefix(line, "copy to ")
+			}
+		}
+		b.WriteString(line)
+		if i < len(lines)-1 {
+			b.WriteByte('\n')
+		}
+	}
+	if !strings.HasSuffix(raw, "\n") {
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func prefixPorcelainStatus(sub, raw string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(raw, "\n") {
+		if len(line) < 4 {
+			continue
+		}
+		prefix := line[:3]
+		pathPart := line[3:]
+		if from, to, ok := strings.Cut(pathPart, " -> "); ok {
+			pathPart = sub + "/" + from + " -> " + sub + "/" + to
+		} else {
+			pathPart = sub + "/" + pathPart
+		}
+		b.WriteString(prefix)
+		b.WriteString(pathPart)
+		b.WriteByte('\n')
+	}
+	return b.String()
 }
 
 type mergeSessionRequest struct {

@@ -1,16 +1,18 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import {
   ArrowDown,
   ArrowUp,
   ArrowUpLeft,
   FileDiff,
   Folder,
+  FolderGit2,
   FolderPlus,
+  GitBranch,
   GitFork,
-  History,
   ListTree,
   Loader2,
   Plus,
+  RefreshCw,
   ShieldAlert,
   Trash2,
 } from 'lucide-react';
@@ -26,6 +28,7 @@ import {
   type Session,
   type SessionStatus,
   type Workspace,
+  type WorkspaceRepoInfo,
 } from '../types/api';
 
 interface InspectorPanelProps {
@@ -53,7 +56,7 @@ interface InspectorPanelProps {
   onJumpToTurn?: (turn: number) => void;
 }
 
-type Tab = 'overview' | 'files' | 'checkpoints';
+type Tab = 'overview' | 'files' | 'repos';
 
 const statusVariant: Record<SessionStatus, 'info' | 'outline' | 'success' | 'destructive'> = {
   running: 'info',
@@ -84,7 +87,6 @@ export function InspectorPanel({
   onDeleteWorkspace,
   onReviewDiff,
   onOpenFile,
-  onJumpToTurn,
 }: InspectorPanelProps) {
   const [tab, setTab] = useState<Tab>('overview');
   const [name, setName] = useState('');
@@ -93,6 +95,14 @@ export function InspectorPanel({
   const [error, setError] = useState<string | null>(null);
   const [events, setEvents] = useState<ACPEvent[]>([]);
   const [diffInfo, setDiffInfo] = useState<{ status: string; diff: string } | null>(null);
+  const [repos, setRepos] = useState<WorkspaceRepoInfo[]>([]);
+  const [reposLoading, setReposLoading] = useState(false);
+  const [reposError, setReposError] = useState<string | null>(null);
+  const [reposReloadKey, setReposReloadKey] = useState(0);
+
+  const loadRepos = useCallback(() => {
+    setReposReloadKey((k) => k + 1);
+  }, []);
 
   const sessionIsResearch = selectedSession
     ? isResearchWorkspace(selectedSession.workspace_id)
@@ -133,13 +143,43 @@ export function InspectorPanel({
         cancelled = true;
       };
     }
-    // Keep context window, checkpoints, and git changes updated live during active turns without re-rendering App.
+    // Keep context window and git changes updated live during active turns without re-rendering App.
     const timer = window.setInterval(load, 3000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [selectedSession?.id, selectedSession?.status, refreshTick]);
+
+  useEffect(() => {
+    if (tab !== 'repos') return;
+    if (!selectedWorkspace || isResearchWorkspace(selectedWorkspace.id)) {
+      setRepos([]);
+      setReposError(null);
+      setReposLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setReposLoading(true);
+    setReposError(null);
+    void api
+      .listWorkspaceRepos(selectedWorkspace.id)
+      .then((res) => {
+        if (!cancelled) setRepos(res.repos ?? []);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setRepos([]);
+          setReposError(err instanceof Error ? err.message : 'Failed to load git repositories');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setReposLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedWorkspace?.id, refreshTick, reposReloadKey]);
 
   const parentSession = useMemo(() => {
     if (!selectedSession?.parent_session_id) return null;
@@ -231,18 +271,6 @@ export function InspectorPanel({
     };
   }, [events]);
 
-  const checkpoints = useMemo(() => {
-    const out: { turn: number; prompt: string; tools: number }[] = [];
-    for (const ev of events) {
-      if (ev.type === 'user' && ev.text?.trim()) {
-        out.push({ turn: out.length + 1, prompt: ev.text.trim(), tools: 0 });
-      } else if (ev.type === 'tool_call' && out.length > 0) {
-        out[out.length - 1].tools++;
-      }
-    }
-    return out;
-  }, [events]);
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!repoPath.trim()) return;
@@ -270,8 +298,8 @@ export function InspectorPanel({
         <TabButton active={tab === 'files'} onClick={() => setTab('files')}>
           Files
         </TabButton>
-        <TabButton active={tab === 'checkpoints'} onClick={() => setTab('checkpoints')}>
-          Checkpoints
+        <TabButton active={tab === 'repos'} onClick={() => setTab('repos')}>
+          Repos
         </TabButton>
       </div>
 
@@ -292,40 +320,66 @@ export function InspectorPanel({
             </p>
           </div>
         ))}
-      {tab === 'checkpoints' && (
+      {tab === 'repos' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3 text-xs">
-          {!selectedSession ? (
-            <p className="py-8 text-center text-muted-foreground">Select a thread to inspect turns.</p>
-          ) : checkpoints.length === 0 ? (
-            <p className="py-8 text-center text-muted-foreground">No turns recorded yet.</p>
+          {!selectedWorkspace || isResearchWorkspace(selectedWorkspace.id) ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 px-4 text-center">
+              <div className="flex size-10 items-center justify-center rounded-lg border border-border text-muted-foreground">
+                <FolderGit2 className="size-5" />
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Select a project folder to view its git repositories.
+              </p>
+            </div>
           ) : (
-            <ul className="space-y-1.5">
-              {checkpoints.map((cp) => (
-                <li key={cp.turn}>
-                  <button
-                    type="button"
-                    onClick={() => onJumpToTurn?.(cp.turn)}
-                    disabled={!onJumpToTurn}
-                    title={`Jump to Turn ${cp.turn}`}
-                    className={cn(
-                      'w-full rounded-md border border-border bg-card/60 px-2.5 py-2 text-left transition-colors',
-                      onJumpToTurn && 'cursor-pointer hover:border-foreground/25 hover:bg-sidebar-accent/70',
-                    )}
-                  >
-                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
-                      <span className="inline-flex items-center gap-1 font-medium text-foreground">
-                        <History className="size-3" />
-                        Turn {cp.turn}
-                      </span>
-                      <span>
-                        {cp.tools} {cp.tools === 1 ? 'tool' : 'tools'}
-                      </span>
-                    </div>
-                    <p className="mt-1 line-clamp-2 text-[11.5px] text-muted-foreground">{cp.prompt}</p>
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="truncate text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+                  {selectedWorkspace.name}
+                  {repos.length > 0 ? ` (${repos.length})` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={loadRepos}
+                  disabled={reposLoading}
+                  title="Refresh git repositories"
+                  aria-label="Refresh git repositories"
+                  className="inline-flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground disabled:opacity-50"
+                >
+                  <RefreshCw className={cn('size-3.5', reposLoading && 'animate-spin')} />
+                </button>
+              </div>
+              {reposError ? (
+                <p className="py-6 text-center text-destructive">{reposError}</p>
+              ) : reposLoading && repos.length === 0 ? (
+                <div className="flex items-center justify-center py-8 text-muted-foreground">
+                  <Loader2 className="size-4 animate-spin" />
+                </div>
+              ) : repos.length === 0 ? (
+                <p className="py-8 text-center text-muted-foreground">No git repositories found.</p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {repos.map((repo) => (
+                    <li
+                      key={repo.name}
+                      className="rounded-md border border-border bg-card/60 px-2.5 py-2"
+                    >
+                      <div className="flex items-center gap-1.5 text-foreground" title={repo.name}>
+                        <FolderGit2 className="size-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate font-medium">{repo.name}</span>
+                      </div>
+                      <div
+                        className="mt-1 flex items-center gap-1.5 pl-5 font-mono text-[11px] text-muted-foreground"
+                        title={repo.branch || 'detached'}
+                      >
+                        <GitBranch className="size-3 shrink-0" />
+                        <span className="truncate">{repo.branch || 'detached'}</span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
           )}
         </div>
       )}
