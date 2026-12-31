@@ -54,6 +54,7 @@ type CustomProvider struct {
 	BaseURL   string    `json:"base_url"`
 	APIKey    string    `json:"-"`
 	Model     string    `json:"model"`
+	Category  string    `json:"category"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
@@ -410,14 +411,66 @@ func (s *Store) MarkRunningSessionsIdle(ctx context.Context) error {
 }
 
 func (s *Store) AppendSessionEvent(ctx context.Context, sessionID, payload string) error {
-	_, err := s.db.ExecContext(ctx,
+	_, err := s.AppendSessionEventWithID(ctx, sessionID, payload)
+	return err
+}
+
+func (s *Store) AppendSessionEventWithID(ctx context.Context, sessionID, payload string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO session_events (session_id, payload) VALUES (?, ?)`,
 		sessionID, payload,
 	)
 	if err != nil {
-		return fmt.Errorf("insert session event: %w", err)
+		return 0, fmt.Errorf("insert session event: %w", err)
 	}
-	return nil
+	id, _ := res.LastInsertId()
+	return id, nil
+}
+
+func (s *Store) CountRunningSessions(ctx context.Context) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE status = 'running'`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count running sessions: %w", err)
+	}
+	return n, nil
+}
+
+func (s *Store) IsAttachmentReferenced(ctx context.Context, filename string) (bool, error) {
+	filename = strings.TrimSpace(filename)
+	if filename == "" {
+		return false, nil
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM session_events WHERE payload LIKE ? LIMIT 1`,
+		"%"+filename+"%",
+	).Scan(&exists); errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("check attachment reference: %w", err)
+	}
+	return true, nil
+}
+
+func (s *Store) ListSessionEventsWithID(ctx context.Context, sessionID string) ([]SessionEventRecord, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, payload, created_at FROM session_events WHERE session_id = ? ORDER BY id ASC`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list session events with id: %w", err)
+	}
+	defer rows.Close()
+
+	records := make([]SessionEventRecord, 0)
+	for rows.Next() {
+		var r SessionEventRecord
+		if err := rows.Scan(&r.ID, &r.Payload, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan session event record: %w", err)
+		}
+		records = append(records, r)
+	}
+	return records, rows.Err()
 }
 
 type SessionEventRecord struct {
@@ -675,14 +728,24 @@ func (s *Store) ListSessionEvents(ctx context.Context, sessionID string) ([]stri
 	return events, rows.Err()
 }
 
+func normalizeCustomProviderCategory(c string) string {
+	switch c {
+	case "other":
+		return "other"
+	default:
+		return "custom"
+	}
+}
+
 func (s *Store) CreateCustomProvider(ctx context.Context, p CustomProvider) (CustomProvider, error) {
 	encKey, err := s.encrypt(p.APIKey)
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("encrypt custom provider api key: %w", err)
 	}
+	category := normalizeCustomProviderCategory(p.Category)
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO custom_providers (id, name, base_url, api_key, model) VALUES (?, ?, ?, ?, ?)`,
-		p.ID, p.Name, p.BaseURL, encKey, p.Model,
+		`INSERT INTO custom_providers (id, name, base_url, api_key, model, category) VALUES (?, ?, ?, ?, ?, ?)`,
+		p.ID, p.Name, p.BaseURL, encKey, p.Model, category,
 	)
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("insert custom provider: %w", err)
@@ -693,9 +756,9 @@ func (s *Store) CreateCustomProvider(ctx context.Context, p CustomProvider) (Cus
 func (s *Store) GetCustomProvider(ctx context.Context, id string) (CustomProvider, error) {
 	var p CustomProvider
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, base_url, api_key, model, created_at FROM custom_providers WHERE id = ?`,
+		`SELECT id, name, base_url, api_key, model, category, created_at FROM custom_providers WHERE id = ?`,
 		id,
-	).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.CreatedAt)
+	).Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.Category, &p.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CustomProvider{}, ErrNotFound
 	}
@@ -706,12 +769,13 @@ func (s *Store) GetCustomProvider(ctx context.Context, id string) (CustomProvide
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("decrypt custom provider api key: %w", err)
 	}
+	p.Category = normalizeCustomProviderCategory(p.Category)
 	return p, nil
 }
 
 func (s *Store) ListCustomProviders(ctx context.Context) ([]CustomProvider, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT id, name, base_url, api_key, model, created_at FROM custom_providers ORDER BY created_at DESC`,
+		`SELECT id, name, base_url, api_key, model, category, created_at FROM custom_providers ORDER BY created_at DESC`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list custom providers: %w", err)
@@ -721,13 +785,14 @@ func (s *Store) ListCustomProviders(ctx context.Context) ([]CustomProvider, erro
 	out := make([]CustomProvider, 0)
 	for rows.Next() {
 		var p CustomProvider
-		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.ID, &p.Name, &p.BaseURL, &p.APIKey, &p.Model, &p.Category, &p.CreatedAt); err != nil {
 			return nil, fmt.Errorf("scan custom provider: %w", err)
 		}
 		p.APIKey, err = s.decrypt(p.APIKey)
 		if err != nil {
 			return nil, fmt.Errorf("decrypt custom provider api key: %w", err)
 		}
+		p.Category = normalizeCustomProviderCategory(p.Category)
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -738,9 +803,10 @@ func (s *Store) UpdateCustomProvider(ctx context.Context, p CustomProvider) (Cus
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("encrypt custom provider api key: %w", err)
 	}
+	category := normalizeCustomProviderCategory(p.Category)
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE custom_providers SET name = ?, base_url = ?, api_key = ?, model = ? WHERE id = ?`,
-		p.Name, p.BaseURL, encKey, p.Model, p.ID,
+		`UPDATE custom_providers SET name = ?, base_url = ?, api_key = ?, model = ?, category = ? WHERE id = ?`,
+		p.Name, p.BaseURL, encKey, p.Model, category, p.ID,
 	)
 	if err != nil {
 		return CustomProvider{}, fmt.Errorf("update custom provider: %w", err)

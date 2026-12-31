@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -343,5 +344,99 @@ func TestUploadAndGetAttachment(t *testing.T) {
 	bad.Body.Close()
 	if bad.StatusCode != http.StatusUnsupportedMediaType {
 		t.Fatalf("expected 415 for text upload, got %d", bad.StatusCode)
+	}
+}
+
+func TestSessionGrepFilesTextAndSymbols(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := initRepo(t)
+	wsBody, _ := json.Marshal(map[string]string{"name": "demo", "repo_path": repoDir})
+	wsResp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(wsBody))
+	if err != nil || wsResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", wsResp.StatusCode, err)
+	}
+	var ws db.Workspace
+	if err := json.NewDecoder(wsResp.Body).Decode(&ws); err != nil {
+		t.Fatalf("decode ws: %v", err)
+	}
+	wsResp.Body.Close()
+
+	sessBody, _ := json.Marshal(map[string]string{
+		"workspace_id":  ws.ID,
+		"title":         "grep-test",
+		"agent_command": testSleepCmd(1),
+	})
+	sessResp, err := http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(sessBody))
+	if err != nil || sessResp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", sessResp.StatusCode, err)
+	}
+	var sess db.Session
+	if err := json.NewDecoder(sessResp.Body).Decode(&sess); err != nil {
+		t.Fatalf("decode sess: %v", err)
+	}
+	sessResp.Body.Close()
+
+	// Write a tracked-or-indexed file inside the session worktree.
+	samplePath := filepath.Join(sess.WorktreePath, "helper.go")
+	sample := "package main\n\nfunc computeTotal(a, b int) int {\n\treturn a + b\n}\n\ntype OrderSummary struct{}\n"
+	if err := os.WriteFile(samplePath, []byte(sample), 0o644); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+	gitAdd := exec.Command("git", "-C", sess.WorktreePath, "add", "helper.go")
+	if out, err := gitAdd.CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+
+	// Empty query returns empty matches.
+	emptyResp, err := http.Get(srv.URL + "/api/sessions/" + sess.ID + "/grep-files?q=&mode=text")
+	if err != nil || emptyResp.StatusCode != http.StatusOK {
+		t.Fatalf("empty grep: status=%v err=%v", emptyResp.StatusCode, err)
+	}
+	var emptyOut sessionGrepResponse
+	if err := json.NewDecoder(emptyResp.Body).Decode(&emptyOut); err != nil {
+		t.Fatalf("decode empty: %v", err)
+	}
+	emptyResp.Body.Close()
+	if len(emptyOut.Matches) != 0 {
+		t.Fatalf("expected 0 matches for empty query, got %d", len(emptyOut.Matches))
+	}
+
+	// Text mode finds exact line.
+	textResp, err := http.Get(srv.URL + "/api/sessions/" + sess.ID + "/grep-files?mode=text&q=" + url.QueryEscape("return a + b"))
+	if err != nil || textResp.StatusCode != http.StatusOK {
+		t.Fatalf("text grep: status=%v err=%v", textResp.StatusCode, err)
+	}
+	var textOut sessionGrepResponse
+	if err := json.NewDecoder(textResp.Body).Decode(&textOut); err != nil {
+		t.Fatalf("decode text: %v", err)
+	}
+	textResp.Body.Close()
+	if len(textOut.Matches) != 1 || textOut.Matches[0].Path != "helper.go" || textOut.Matches[0].Line != 4 {
+		t.Fatalf("unexpected text matches: %+v", textOut.Matches)
+	}
+
+	// Symbols mode finds function declaration with kind=fn.
+	symResp, err := http.Get(srv.URL + "/api/sessions/" + sess.ID + "/grep-files?mode=symbols&q=" + url.QueryEscape("compute"))
+	if err != nil || symResp.StatusCode != http.StatusOK {
+		t.Fatalf("symbols grep: status=%v err=%v", symResp.StatusCode, err)
+	}
+	var symOut sessionGrepResponse
+	if err := json.NewDecoder(symResp.Body).Decode(&symOut); err != nil {
+		t.Fatalf("decode symbols: %v", err)
+	}
+	symResp.Body.Close()
+	if len(symOut.Matches) != 1 || symOut.Matches[0].Symbol != "computeTotal" || symOut.Matches[0].Kind != "fn" || symOut.Matches[0].Line != 3 {
+		t.Fatalf("unexpected symbol matches: %+v", symOut.Matches)
 	}
 }

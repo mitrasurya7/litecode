@@ -43,6 +43,42 @@ CREATE TABLE IF NOT EXISTS paired_devices (
 			return encryptAppSettingSecrets(tx, box)
 		},
 	},
+	{
+		version: 3,
+		up: func(tx *sql.Tx, _ *SecretBox) error {
+			rows, err := tx.Query(`PRAGMA table_info(custom_providers)`)
+			if err != nil {
+				return err
+			}
+			hasCategory := false
+			for rows.Next() {
+				var cid int
+				var name, ctype string
+				var notnull int
+				var dflt sql.NullString
+				var pk int
+				if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+					rows.Close()
+					return err
+				}
+				if name == "category" {
+					hasCategory = true
+				}
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if !hasCategory {
+				if _, err := tx.Exec(`ALTER TABLE custom_providers ADD COLUMN category TEXT NOT NULL DEFAULT 'custom'`); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	},
 }
 
 func encryptProviderAPIKeys(tx *sql.Tx, box *SecretBox) error {
@@ -210,6 +246,7 @@ CREATE TABLE IF NOT EXISTS custom_providers (
     base_url TEXT NOT NULL,
     api_key TEXT NOT NULL DEFAULT '',
     model TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT 'custom',
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 

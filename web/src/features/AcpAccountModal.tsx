@@ -1,7 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
-import { Download, Globe, Loader2, LogIn, LogOut, Pencil, Plus, Trash2, X, Zap } from 'lucide-react';
+import {
+  ArrowUpDown,
+  Box,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
+  Download,
+  Globe,
+  Info,
+  LayoutGrid,
+  Loader2,
+  LogIn,
+  LogOut,
+  Pencil,
+  Plus,
+  Search,
+  ShieldCheck,
+  Star,
+  Trash2,
+  Users,
+  X,
+  Zap,
+} from 'lucide-react';
 import { api } from '../api';
 import { useSessionStream } from '../hooks/useSessionStream';
 import { ProviderMark } from '../components/ModelPickerPopover';
@@ -9,7 +33,13 @@ import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input } from '../components/ui/input';
+import { Select } from '../components/ui/select';
+import { cn } from '../lib/utils';
 import type { ACPStatus, CustomProvider, ProviderAccount } from '../types/api';
+
+type FilterTab = 'all' | 'official' | 'community' | 'custom';
+type SortMode = 'name' | 'status';
+type SectionKey = 'official' | 'community' | 'custom' | 'other';
 
 interface AcpAccountModalProps {
   status: ACPStatus | null;
@@ -17,19 +47,43 @@ interface AcpAccountModalProps {
   onRefresh: () => Promise<void>;
 }
 
+function accountStatusRank(acc: ProviderAccount): number {
+  if (acc.installed && acc.authenticated) return 0;
+  if (acc.installed) return 1;
+  return 2;
+}
+
+function matchQuery(query: string, ...fields: (string | undefined)[]): boolean {
+  if (!query) return true;
+  return fields.some((f) => f?.toLowerCase().includes(query));
+}
+
 export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalProps) {
   const [accounts, setAccounts] = useState<ProviderAccount[]>([]);
   const [customProviders, setCustomProviders] = useState<CustomProvider[]>([]);
   const [loading, setLoading] = useState(true);
+  const [filter, setFilter] = useState<FilterTab>('all');
+  const [search, setSearch] = useState('');
+  const [sortBy, setSortBy] = useState<SortMode>('name');
+  const [collapsed, setCollapsed] = useState<Record<SectionKey, boolean>>({
+    official: false,
+    community: false,
+    custom: false,
+    other: false,
+  });
+
   const [showAddApi, setShowAddApi] = useState(false);
   const [editingApiId, setEditingApiId] = useState<string | null>(null);
   const [apiName, setApiName] = useState('');
   const [apiBaseUrl, setApiBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
+  const [apiModel, setApiModel] = useState('');
+  const [apiCategory, setApiCategory] = useState<'custom' | 'other'>('custom');
   const [savingApi, setSavingApi] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
   const [confirmDeleteApiId, setConfirmDeleteApiId] = useState<string | null>(null);
+
   const [activeTerm, setActiveTerm] = useState<{
     provider: string;
     sessionId: string;
@@ -46,6 +100,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
   const [confirmLogoutId, setConfirmLogoutId] = useState<string | null>(null);
   const [loginInput, setLoginInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+
   const termContainerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -172,6 +227,50 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     }
   }, [state, sendResize]);
 
+  const query = search.trim().toLowerCase();
+
+  const grouped = useMemo(() => {
+    const sortAccounts = (list: ProviderAccount[]) =>
+      [...list].sort((a, b) => {
+        if (sortBy === 'status') {
+          const diff = accountStatusRank(a) - accountStatusRank(b);
+          if (diff !== 0) return diff;
+        }
+        return a.name.localeCompare(b.name);
+      });
+
+    const sortCustom = (list: CustomProvider[]) =>
+      [...list].sort((a, b) => a.name.localeCompare(b.name));
+
+    const officialAll = accounts.filter((a) => (a.category ?? 'official') === 'official');
+    const communityAll = accounts.filter((a) => a.category === 'community');
+    const customApiAll = customProviders.filter((c) => (c.category ?? 'custom') !== 'other');
+    const otherAll = customProviders.filter((c) => c.category === 'other');
+
+    return {
+      counts: {
+        all: accounts.length + customProviders.length,
+        official: officialAll.length,
+        community: communityAll.length,
+        custom: customApiAll.length + otherAll.length,
+      },
+      configuredCount:
+        accounts.filter((a) => a.installed && a.authenticated).length + customProviders.length,
+      official: sortAccounts(
+        officialAll.filter((a) => matchQuery(query, a.name, a.command, a.id, a.scope_dir)),
+      ),
+      community: sortAccounts(
+        communityAll.filter((a) => matchQuery(query, a.name, a.command, a.id, a.scope_dir)),
+      ),
+      customApi: sortCustom(
+        customApiAll.filter((c) => matchQuery(query, c.name, c.base_url, c.model)),
+      ),
+      other: sortCustom(
+        otherAll.filter((c) => matchQuery(query, c.name, c.base_url, c.model)),
+      ),
+    };
+  }, [accounts, customProviders, query, sortBy]);
+
   async function handleLogin(account: ProviderAccount) {
     setBusyId(account.id);
     setConfirmLogoutId(null);
@@ -239,7 +338,22 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     setApiName('');
     setApiBaseUrl('');
     setApiKey('');
+    setApiModel('');
+    setApiCategory('custom');
     setShowAddApi(false);
+  }
+
+  function openAddForm(category: 'custom' | 'other' = 'custom') {
+    setEditingApiId(null);
+    setApiName('');
+    setApiBaseUrl('');
+    setApiKey('');
+    setApiModel('');
+    setApiCategory(category);
+    setConfirmDeleteApiId(null);
+    setError(null);
+    setFilter((prev) => (prev === 'official' || prev === 'community' ? 'custom' : prev));
+    setShowAddApi(true);
   }
 
   function startEditCustomProvider(cp: CustomProvider) {
@@ -247,6 +361,8 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     setApiName(cp.name);
     setApiBaseUrl(cp.base_url);
     setApiKey('');
+    setApiModel(cp.model);
+    setApiCategory(cp.category === 'other' ? 'other' : 'custom');
     setConfirmDeleteApiId(null);
     setError(null);
     setShowAddApi(true);
@@ -259,9 +375,17 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     setError(null);
     try {
       if (editingApiId) {
-        const payload: { name: string; base_url: string; api_key?: string } = {
+        const payload: {
+          name: string;
+          base_url: string;
+          api_key?: string;
+          model?: string;
+          category: 'custom' | 'other';
+        } = {
           name: apiName.trim(),
           base_url: apiBaseUrl.trim(),
+          model: apiModel.trim(),
+          category: apiCategory,
         };
         if (apiKey.trim()) payload.api_key = apiKey.trim();
         await api.updateCustomProvider(editingApiId, payload);
@@ -275,6 +399,8 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
           name: apiName.trim(),
           base_url: apiBaseUrl.trim(),
           api_key: apiKey.trim() || undefined,
+          model: apiModel.trim() || undefined,
+          category: apiCategory,
         });
       }
       resetApiForm();
@@ -329,272 +455,498 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
     }
   }
 
+  function toggleSection(key: SectionKey) {
+    setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
+  }
+
+  function renderAccountRow(acc: ProviderAccount) {
+    const busy = busyId === acc.id;
+    const confirmingLogout = confirmLogoutId === acc.id;
+    const isLoggingIn =
+      activeTerm?.provider === acc.id && activeTerm.mode === 'login' && !termClosed;
+    const isInstalling =
+      activeTerm?.provider === acc.id && activeTerm.mode === 'install' && !termClosed;
+    const isGlobal = acc.id === 'omp';
+
+    return (
+      <div
+        key={acc.id}
+        className="flex flex-wrap items-center justify-between gap-3 px-4 py-3"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <span className="flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40">
+            <ProviderMark mark={acc.mark} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="truncate text-[13px] font-medium text-foreground">
+                {acc.name}
+              </span>
+              <Badge
+                variant={
+                  !acc.installed ? 'outline' : acc.authenticated ? 'success' : 'warning'
+                }
+                className="shrink-0 px-1.5 py-0 text-[10px]"
+              >
+                {!acc.installed
+                  ? 'Not installed'
+                  : acc.authenticated
+                    ? 'Signed in'
+                    : 'Not signed in'}
+              </Badge>
+            </div>
+            <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+              {!acc.installed
+                ? `${acc.command} not found on PATH`
+                : isGlobal
+                  ? `Uses global ${acc.global_config}`
+                  : acc.scope_dir}
+            </div>
+          </div>
+        </div>
+
+        {acc.installed ? (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {confirmingLogout ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="destructive"
+                  disabled={busy}
+                  onClick={() => void handleLogout(acc)}
+                >
+                  {busy ? <Loader2 className="size-3 animate-spin" /> : <LogOut className="size-3" />}
+                  Confirm
+                </Button>
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmLogoutId(null)}
+                >
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  size="xs"
+                  variant={acc.authenticated ? 'outline' : 'default'}
+                  disabled={busy || isLoggingIn}
+                  onClick={() => void handleLogin(acc)}
+                >
+                  {busy || isLoggingIn ? (
+                    <Loader2 className="size-3 animate-spin" />
+                  ) : (
+                    <LogIn className="size-3" />
+                  )}
+                  {acc.authenticated ? 'Re-auth' : 'Sign in'}
+                </Button>
+                {acc.authenticated && !isGlobal && (
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                    disabled={busy}
+                    title="Sign out"
+                    onClick={() => setConfirmLogoutId(acc.id)}
+                  >
+                    <LogOut className="size-3.5" />
+                  </Button>
+                )}
+              </>
+            )}
+          </div>
+        ) : (
+          acc.install_cmd && (
+            <Button
+              size="xs"
+              variant="default"
+              disabled={busy || isInstalling}
+              onClick={() => void handleInstall(acc)}
+              title={acc.install_cmd}
+            >
+              {busy || isInstalling ? (
+                <Loader2 className="size-3 animate-spin" />
+              ) : (
+                <Download className="size-3" />
+              )}
+              {isInstalling ? 'Installing…' : 'Install'}
+            </Button>
+          )
+        )}
+      </div>
+    );
+  }
+
+  function renderCustomRow(cp: CustomProvider) {
+    const testRes = testResults[cp.id];
+    const confirming = confirmDeleteApiId === cp.id;
+    return (
+      <div key={cp.id} className="px-4 py-3">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-start gap-3">
+            <span className="mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-lg border border-border bg-muted/40 text-info">
+              <Globe className="size-4" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13px] font-medium text-foreground">{cp.name}</span>
+                {cp.model && (
+                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    {cp.model}
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
+                {cp.base_url}
+                {cp.has_api_key ? ` · ${cp.api_key_hint}` : ' · no key'}
+              </div>
+            </div>
+          </div>
+          {testRes && (
+            <Badge variant={testRes.ok ? 'success' : 'destructive'} className="shrink-0">
+              {testRes.ok ? 'OK' : 'Failed'}
+            </Badge>
+          )}
+        </div>
+        {testRes && (
+          <div
+            className={cn(
+              'mt-1.5 pl-11 text-[11px]',
+              testRes.ok ? 'text-success' : 'text-destructive',
+            )}
+          >
+            {testRes.message}
+          </div>
+        )}
+        <div className="mt-2.5 flex flex-wrap items-center gap-2 pl-11">
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={testingId === cp.id}
+            onClick={() => void handleTestCustomProvider(cp.id)}
+          >
+            {testingId === cp.id ? (
+              <Loader2 className="size-3 animate-spin" />
+            ) : (
+              <Zap className="size-3" />
+            )}
+            Test connection
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            onClick={() => startEditCustomProvider(cp)}
+          >
+            <Pencil className="size-3" />
+            Edit
+          </Button>
+          {confirming ? (
+            <>
+              <Button
+                size="xs"
+                variant="destructive"
+                disabled={busyId === cp.id}
+                onClick={() => void handleDeleteCustomProvider(cp.id)}
+              >
+                Confirm delete
+              </Button>
+              <Button
+                size="xs"
+                variant="ghost"
+                onClick={() => setConfirmDeleteApiId(null)}
+              >
+                Cancel
+              </Button>
+            </>
+          ) : (
+            <Button
+              size="xs"
+              variant="ghost"
+              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+              onClick={() => setConfirmDeleteApiId(cp.id)}
+            >
+              <Trash2 className="size-3" />
+              Remove
+            </Button>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  const navItems: { id: FilterTab; label: string; count: number; icon: React.ReactNode }[] = [
+    {
+      id: 'all',
+      label: 'All Providers',
+      count: grouped.counts.all,
+      icon: <LayoutGrid className="size-4 text-info" />,
+    },
+    {
+      id: 'official',
+      label: 'Official',
+      count: grouped.counts.official,
+      icon: <ShieldCheck className="size-4 text-success" />,
+    },
+    {
+      id: 'community',
+      label: 'Community',
+      count: grouped.counts.community,
+      icon: <Users className="size-4 text-muted-foreground" />,
+    },
+    {
+      id: 'custom',
+      label: 'Custom',
+      count: grouped.counts.custom,
+      icon: <Box className="size-4 text-indigo-400" />,
+    },
+  ];
+
+  const showOfficial = (filter === 'all' || filter === 'official') && grouped.official.length > 0;
+  const showCommunity =
+    (filter === 'all' || filter === 'community') && grouped.community.length > 0;
+  const showCustom =
+    filter === 'all' || filter === 'custom'
+      ? !query || grouped.customApi.length > 0
+      : false;
+  const showOther =
+    (filter === 'all' || filter === 'custom') && grouped.other.length > 0;
+
   return (
     <Dialog
       title="Agent accounts"
       description="Manage sign-in scopes for each agent CLI."
       onClose={onClose}
-      className="flex max-h-[85vh] max-w-[600px] flex-col"
+      className="flex h-[min(86vh,700px)] max-w-[920px] flex-col"
     >
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-5 text-xs">
-        {error && (
-          <div className="rounded-md border border-destructive/20 bg-destructive/10 px-3 py-2 text-destructive">
-            {error}
-          </div>
-        )}
-
-        {activeTerm && (
-          <div className="overflow-hidden rounded-lg border border-border bg-[#0a0a0a]">
-            <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
-              <span className="truncate font-mono">
-                {activeTerm.cmd}{' '}
-                <span className="text-muted-foreground/70">
-                  (
-                  {activeTerm.mode === 'install'
-                    ? termClosed
-                      ? 'finished'
-                      : 'installing'
-                    : activeTerm.provider === 'omp'
-                      ? 'global ~/.omp'
-                      : 'isolated'}
-                  )
-                </span>
-              </span>
-              <span className="flex shrink-0 items-center gap-2">
-                <span>{termClosed ? 'finished' : state}</span>
-                <button
-                  type="button"
-                  title="Close terminal"
-                  onClick={() => {
-                    setActiveTerm(null);
-                    setTermClosed(false);
-                  }}
-                  className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-                >
-                  <X className="size-3.5" />
-                </button>
-              </span>
-            </div>
-            <div className="h-52 overflow-hidden p-2">
-              <div ref={termContainerRef} className="h-full w-full" />
-            </div>
-            {activeTerm.mode === 'login' && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const trimmed = loginInput.trim();
-                  if (!trimmed) return;
-                  sendInput(trimmed + '\r');
-                  setLoginInput('');
-                }}
-                className="flex items-center gap-2 border-t border-border bg-card/60 px-2.5 py-2"
-              >
-                <input
-                  value={loginInput}
-                  onChange={(e) => setLoginInput(e.target.value)}
-                  placeholder="Paste authorization code or redirect URL…"
-                  className="min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-muted-foreground focus:border-ring"
-                />
-                <Button type="submit" size="xs" disabled={!loginInput.trim() || state !== 'open'}>
-                  Send
-                </Button>
-              </form>
-            )}
-          </div>
-        )}
-
-        {loading ? (
-          <div className="flex items-center justify-center gap-2 py-8 text-muted-foreground">
-            <Loader2 className="size-4 animate-spin" />
-            Loading providers…
-          </div>
-        ) : (
-          <div className="space-y-4">
-            <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card/40">
-              {accounts.map((acc) => {
-                const busy = busyId === acc.id;
-                const confirmingLogout = confirmLogoutId === acc.id;
-                const isLoggingIn =
-                  activeTerm?.provider === acc.id && activeTerm.mode === 'login' && !termClosed;
-                const isInstalling =
-                  activeTerm?.provider === acc.id && activeTerm.mode === 'install' && !termClosed;
-                const isGlobal = acc.id === 'omp';
-
+      <div className="flex min-h-0 flex-1 flex-col sm:flex-row">
+        {/* Sidebar */}
+        <aside className="flex shrink-0 flex-col justify-between border-b border-border bg-card/30 p-3 sm:w-52 sm:border-r sm:border-b-0">
+          <nav className="flex gap-1 overflow-x-auto sm:flex-col sm:overflow-visible">
+            {navItems.map((item) => {
+              const active = filter === item.id;
               return (
-                <div
-                  key={acc.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40">
-                      <ProviderMark mark={acc.mark} />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[12.5px] font-medium text-foreground">
-                          {acc.name}
-                        </span>
-                        <Badge
-                          variant={
-                            !acc.installed ? 'outline' : acc.authenticated ? 'success' : 'warning'
-                          }
-                          className="shrink-0 px-1.5 py-0 text-[10px]"
-                        >
-                          {!acc.installed
-                            ? 'Not installed'
-                            : acc.authenticated
-                              ? 'Signed in'
-                              : 'Not signed in'}
-                        </Badge>
-                      </div>
-                      <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted-foreground">
-                        {!acc.installed
-                          ? `${acc.command} not found on PATH`
-                          : isGlobal
-                            ? `Uses global ${acc.global_config}`
-                            : acc.scope_dir}
-                      </div>
-                    </div>
-                  </div>
-
-                  {acc.installed ? (
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {confirmingLogout ? (
-                        <>
-                          <Button
-                            size="xs"
-                            variant="destructive"
-                            disabled={busy}
-                            onClick={() => void handleLogout(acc)}
-                          >
-                            {busy ? (
-                              <Loader2 className="size-3 animate-spin" />
-                            ) : (
-                              <LogOut className="size-3" />
-                            )}
-                            Confirm
-                          </Button>
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={busy}
-                            onClick={() => setConfirmLogoutId(null)}
-                          >
-                            Cancel
-                          </Button>
-                        </>
-                      ) : (
-                        <>
-                          <Button
-                            size="xs"
-                            variant={acc.authenticated ? 'outline' : 'default'}
-                            disabled={busy || isLoggingIn}
-                            onClick={() => void handleLogin(acc)}
-                          >
-                            {busy || isLoggingIn ? (
-                              <Loader2 className="size-3 animate-spin" />
-                            ) : (
-                              <LogIn className="size-3" />
-                            )}
-                            {acc.authenticated ? 'Re-auth' : 'Sign in'}
-                          </Button>
-                          {acc.authenticated && !isGlobal && (
-                            <Button
-                              size="xs"
-                              variant="ghost"
-                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              disabled={busy}
-                              title="Sign out"
-                              onClick={() => setConfirmLogoutId(acc.id)}
-                            >
-                              <LogOut className="size-3" />
-                            </Button>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    acc.install_cmd && (
-                      <Button
-                        size="xs"
-                        variant="default"
-                        disabled={busy || isInstalling}
-                        onClick={() => void handleInstall(acc)}
-                        title={acc.install_cmd}
-                      >
-                        {busy || isInstalling ? (
-                          <Loader2 className="size-3 animate-spin" />
-                        ) : (
-                          <Download className="size-3" />
-                        )}
-                        {isInstalling ? 'Installing…' : 'Install'}
-                      </Button>
-                    )
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setFilter(item.id)}
+                  className={cn(
+                    'flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-[12.5px] font-medium transition-colors',
+                    active
+                      ? 'border border-info/40 bg-info/15 text-foreground'
+                      : 'border border-transparent text-muted-foreground hover:bg-muted/50 hover:text-foreground',
                   )}
-                </div>
+                >
+                  <span className="flex items-center gap-2">
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </span>
+                  <span
+                    className={cn(
+                      'rounded-full px-1.5 py-0.5 text-[10.5px] tabular-nums',
+                      active
+                        ? 'bg-info/25 text-info'
+                        : 'bg-muted text-muted-foreground',
+                    )}
+                  >
+                    {item.count}
+                  </span>
+                </button>
               );
             })}
-            </div>
+          </nav>
 
-            <div className="border-t border-border pt-4">
-              <div className="mb-2.5 flex items-center justify-between gap-2">
-                <div>
-                  <div className="text-[12px] font-medium text-foreground">
-                    Custom API endpoints
-                  </div>
-                  <div className="text-[11px] text-muted-foreground">
-                    OpenAI-compatible Base URL &amp; API key stored locally in SQLite.
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    if (showAddApi) resetApiForm();
-                    else {
-                      setEditingApiId(null);
-                      setApiName('');
-                      setApiBaseUrl('');
-                      setApiKey('');
-                      setShowAddApi(true);
-                    }
-                  }}
-                >
-                  <Plus className="size-3.5" />
-                  {showAddApi ? 'Close' : 'Add endpoint'}
-                </Button>
+          <div className="mt-3 hidden space-y-2.5 sm:block">
+            <Button
+              size="sm"
+              variant="outline"
+              className="w-full justify-center"
+              onClick={() => openAddForm('custom')}
+            >
+              <Plus className="size-3.5" />
+              Add Provider
+            </Button>
+            <div className="rounded-lg border border-border/70 bg-muted/20 p-3 text-[11px] leading-relaxed text-muted-foreground">
+              <div className="mb-1 flex items-center gap-1.5 font-medium text-foreground">
+                <Info className="size-3.5 text-info" />
+                More providers?
               </div>
+              Add your own OpenAI-compatible endpoints or categorize experimental routers under
+              Other.
+            </div>
+          </div>
+        </aside>
 
-              {showAddApi && (
-                <form
-                  onSubmit={(e) => void handleSaveCustomProvider(e)}
-                  className="mb-3 space-y-2.5 rounded-lg border border-border bg-card/50 p-3"
-                >
+        {/* Main Content */}
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {/* Toolbar */}
+          <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
+            <div className="relative min-w-[180px] flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search providers..."
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+            <div className="flex h-8 shrink-0 items-center rounded-md border border-input bg-background/80 pl-2.5 text-xs text-muted-foreground transition-colors hover:bg-accent/50">
+              <ArrowUpDown className="mr-1.5 size-3 shrink-0" />
+              <span className="hidden sm:inline">Sort by:</span>
+              <Select
+                value={sortBy}
+                onValueChange={(v) => setSortBy(v as SortMode)}
+                options={[
+                  { value: 'name', label: 'Name' },
+                  { value: 'status', label: 'Status' },
+                ]}
+                label="Sort by"
+                ariaLabel="Sort providers by"
+                align="right"
+                size="sm"
+                className="h-full border-0 bg-transparent pl-1.5 pr-2 shadow-none hover:bg-transparent focus-visible:ring-0"
+                contentClassName="min-w-[140px]"
+              />
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="sm:hidden"
+              onClick={() => openAddForm('custom')}
+            >
+              <Plus className="size-3.5" />
+              Add
+            </Button>
+          </div>
+
+          {/* Scrollable body */}
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+            {error && (
+              <div className="rounded-md border border-destructive/20 bg-destructive/10 px-3 py-2 text-destructive">
+                {error}
+              </div>
+            )}
+
+            {activeTerm && (
+              <div className="overflow-hidden rounded-lg border border-border bg-[#0a0a0a]">
+                <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
+                  <span className="truncate font-mono">
+                    {activeTerm.cmd}{' '}
+                    <span className="text-muted-foreground/70">
+                      (
+                      {activeTerm.mode === 'install'
+                        ? termClosed
+                          ? 'finished'
+                          : 'installing'
+                        : activeTerm.provider === 'omp'
+                          ? 'global ~/.omp'
+                          : 'isolated'}
+                      )
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    <span>{termClosed ? 'finished' : state}</span>
+                    <button
+                      type="button"
+                      title="Close terminal"
+                      onClick={() => {
+                        setActiveTerm(null);
+                        setTermClosed(false);
+                      }}
+                      className="cursor-pointer rounded p-0.5 text-muted-foreground hover:bg-muted/40 hover:text-foreground"
+                    >
+                      <X className="size-3.5" />
+                    </button>
+                  </span>
+                </div>
+                <div className="h-52 overflow-hidden p-2">
+                  <div ref={termContainerRef} className="h-full w-full" />
+                </div>
+                {activeTerm.mode === 'login' && (
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const trimmed = loginInput.trim();
+                      if (!trimmed) return;
+                      sendInput(trimmed + '\r');
+                      setLoginInput('');
+                    }}
+                    className="flex items-center gap-2 border-t border-border bg-card/60 px-2.5 py-2"
+                  >
+                    <input
+                      value={loginInput}
+                      onChange={(e) => setLoginInput(e.target.value)}
+                      placeholder="Paste authorization code or redirect URL…"
+                      className="min-w-0 flex-1 rounded-md border border-input bg-background px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-muted-foreground focus:border-ring"
+                    />
+                    <Button type="submit" size="xs" disabled={!loginInput.trim() || state !== 'open'}>
+                      Send
+                    </Button>
+                  </form>
+                )}
+              </div>
+            )}
+
+            {showAddApi && (
+              <form
+                onSubmit={(e) => void handleSaveCustomProvider(e)}
+                className="space-y-2.5 rounded-lg border border-info/40 bg-card/60 p-3.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[12.5px] font-medium text-foreground">
+                    {editingApiId ? 'Edit custom provider' : 'Add custom provider'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={resetApiForm}
+                    className="cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2">
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted-foreground">Name</label>
                     <Input
-                      placeholder="OpenRouter / Ollama"
+                      placeholder="DeepSeek / OpenRouter"
                       value={apiName}
                       onChange={(e) => setApiName(e.target.value)}
                       required
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="text-[11px] text-muted-foreground">Base URL</label>
-                    <Input
-                      placeholder="https://api.openai.com/v1"
-                      value={apiBaseUrl}
-                      onChange={(e) => setApiBaseUrl(e.target.value)}
-                      required
+                    <label className="text-[11px] text-muted-foreground">Category</label>
+                    <Select
+                      value={apiCategory}
+                      onValueChange={(v) => setApiCategory(v as 'custom' | 'other')}
+                      options={[
+                        { value: 'custom', label: 'Custom API Endpoint' },
+                        { value: 'other', label: 'Other / Experimental' },
+                      ]}
+                      ariaLabel="Provider category"
+                      align="left"
+                      size="default"
+                      wrapperClassName="w-full"
+                      className="h-9 w-full px-3"
                     />
                   </div>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[11px] text-muted-foreground">Base URL</label>
+                  <Input
+                    placeholder="https://api.deepseek.com/v1"
+                    value={apiBaseUrl}
+                    onChange={(e) => setApiBaseUrl(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="grid gap-2.5 sm:grid-cols-2">
                   <div className="space-y-1">
                     <label className="text-[11px] text-muted-foreground">
                       API Key{' '}
                       <span className="opacity-60">
-                        {editingApiId
-                          ? '(leave blank to keep current)'
-                          : '(optional for local endpoints)'}
+                        {editingApiId ? '(blank keeps current)' : '(optional)'}
                       </span>
                     </label>
                     <Input
@@ -604,134 +956,215 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                       onChange={(e) => setApiKey(e.target.value)}
                     />
                   </div>
-                  <div className="flex items-center justify-end gap-2 pt-1">
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => resetApiForm()}
-                    >
-                      Cancel
-                    </Button>
-                    <Button type="submit" size="sm" disabled={savingApi}>
-                      {savingApi && <Loader2 className="size-3.5 animate-spin" />}
-                      {editingApiId ? 'Update endpoint' : 'Save endpoint'}
-                    </Button>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-muted-foreground">
+                      Default Model <span className="opacity-60">(optional)</span>
+                    </label>
+                    <Input
+                      placeholder="deepseek-chat"
+                      value={apiModel}
+                      onChange={(e) => setApiModel(e.target.value)}
+                    />
                   </div>
-                </form>
-              )}
-
-              {customProviders.length === 0 && !showAddApi ? (
-                <div className="rounded-lg border border-dashed border-border px-3.5 py-4 text-center text-[11px] text-muted-foreground">
-                  No custom API endpoints yet. Add OpenAI-compatible URLs (OpenRouter, Groq, Ollama, LiteLLM, etc.).
                 </div>
-              ) : (
-                <div className="space-y-2">
-                  {customProviders.map((cp) => {
-                    const testRes = testResults[cp.id];
-                    const confirming = confirmDeleteApiId === cp.id;
-                    return (
-                      <div
-                        key={cp.id}
-                        className="rounded-lg border border-border bg-card/40 px-3.5 py-2.5"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="flex min-w-0 items-start gap-2.5">
-                            <span className="mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border border-border bg-muted/40 text-info">
-                              <Globe className="size-3.5" />
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <Button type="button" size="sm" variant="ghost" onClick={resetApiForm}>
+                    Cancel
+                  </Button>
+                  <Button type="submit" size="sm" disabled={savingApi}>
+                    {savingApi && <Loader2 className="size-3.5 animate-spin" />}
+                    {editingApiId ? 'Update endpoint' : 'Save endpoint'}
+                  </Button>
+                </div>
+              </form>
+            )}
+
+            {loading ? (
+              <div className="flex items-center justify-center gap-2 py-12 text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                Loading providers…
+              </div>
+            ) : (
+              <>
+                {showOfficial && (
+                  <section className="overflow-hidden rounded-lg border border-border bg-card/40">
+                    <button
+                      type="button"
+                      onClick={() => toggleSection('official')}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-muted/20"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <Star className="mt-0.5 size-4 shrink-0 fill-amber-400 text-amber-400" />
+                        <div>
+                          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-foreground">
+                            Official Providers
+                            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                              {grouped.official.length}
                             </span>
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="text-[12.5px] font-medium text-foreground">
-                                  {cp.name}
-                                </span>
-                                {cp.model && (
-                                  <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                                    {cp.model}
-                                  </span>
-                                )}
-                              </div>
-                              <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-                                {cp.base_url}
-                                {cp.has_api_key ? ` · ${cp.api_key_hint}` : ' · no key'}
-                              </div>
-                            </div>
                           </div>
-                          {testRes && (
-                            <Badge variant={testRes.ok ? 'success' : 'destructive'} className="shrink-0">
-                              {testRes.ok ? 'OK' : 'Failed'}
-                            </Badge>
-                          )}
-                        </div>
-                        {testRes && (
-                          <div
-                            className={`mt-1.5 pl-8 text-[11px] ${
-                              testRes.ok ? 'text-success' : 'text-destructive'
-                            }`}
-                          >
-                            {testRes.message}
+                          <div className="text-[11px] text-muted-foreground">
+                            Trusted and officially supported agents.
                           </div>
-                        )}
-                        <div className="mt-2 flex items-center gap-2 pl-8">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={testingId === cp.id}
-                            onClick={() => void handleTestCustomProvider(cp.id)}
-                          >
-                            {testingId === cp.id ? (
-                              <Loader2 className="size-3.5 animate-spin" />
-                            ) : (
-                              <Zap className="size-3.5" />
-                            )}
-                            Test connection
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => startEditCustomProvider(cp)}
-                          >
-                            <Pencil className="size-3.5" />
-                            Edit
-                          </Button>
-                          {confirming ? (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                disabled={busyId === cp.id}
-                                onClick={() => void handleDeleteCustomProvider(cp.id)}
-                              >
-                                Confirm delete
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => setConfirmDeleteApiId(null)}
-                              >
-                                Cancel
-                              </Button>
-                            </>
-                          ) : (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                              onClick={() => setConfirmDeleteApiId(cp.id)}
-                            >
-                              <Trash2 className="size-3.5" />
-                              Remove
-                            </Button>
-                          )}
                         </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+                      {collapsed.official ? (
+                        <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronUp className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                    </button>
+                    {!collapsed.official && (
+                      <div className="divide-y divide-border border-t border-border">
+                        {grouped.official.map(renderAccountRow)}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {showCommunity && (
+                  <section className="overflow-hidden rounded-lg border border-border bg-card/40">
+                    <button
+                      type="button"
+                      onClick={() => toggleSection('community')}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-muted/20"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <Box className="mt-0.5 size-4 shrink-0 text-indigo-400" />
+                        <div>
+                          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-foreground">
+                            Community Providers
+                            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                              {grouped.community.length}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            Community maintained and third-party agents.
+                          </div>
+                        </div>
+                      </div>
+                      {collapsed.community ? (
+                        <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronUp className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                    </button>
+                    {!collapsed.community && (
+                      <div className="divide-y divide-border border-t border-border">
+                        {grouped.community.map(renderAccountRow)}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {showCustom && (
+                  <section className="overflow-hidden rounded-lg border border-border bg-card/40">
+                    <div className="flex items-center justify-between gap-3 px-4 py-2.5">
+                      <button
+                        type="button"
+                        onClick={() => toggleSection('custom')}
+                        className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 text-left"
+                      >
+                        <Code2 className="mt-0.5 size-4 shrink-0 text-emerald-400" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-foreground">
+                            Custom API Endpoints
+                            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                              {grouped.customApi.length}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            Your own API endpoints with OpenAI-compatible services.
+                          </div>
+                        </div>
+                      </button>
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        onClick={() => openAddForm('custom')}
+                      >
+                        <Plus className="size-3" />
+                        Add endpoint
+                      </Button>
+                    </div>
+                    {!collapsed.custom && (
+                      <div className="divide-y divide-border border-t border-border">
+                        {grouped.customApi.length === 0 ? (
+                          <div className="px-4 py-5 text-center text-[11px] text-muted-foreground">
+                            No custom API endpoints yet. Add OpenAI-compatible URLs (DeepSeek,
+                            OpenRouter, Groq, Ollama, LiteLLM, etc.).
+                          </div>
+                        ) : (
+                          grouped.customApi.map(renderCustomRow)
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {showOther && (
+                  <section className="overflow-hidden rounded-lg border border-border bg-card/40">
+                    <button
+                      type="button"
+                      onClick={() => toggleSection('other')}
+                      className="flex w-full cursor-pointer items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-muted/20"
+                    >
+                      <div className="flex items-start gap-2.5">
+                        <Box className="mt-0.5 size-4 shrink-0 text-indigo-400" />
+                        <div>
+                          <div className="flex items-center gap-2 text-[12.5px] font-semibold text-foreground">
+                            Other Providers
+                            <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                              {grouped.other.length}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-muted-foreground">
+                            Experimental or special providers.
+                          </div>
+                        </div>
+                      </div>
+                      {collapsed.other ? (
+                        <ChevronDown className="size-4 shrink-0 text-muted-foreground" />
+                      ) : (
+                        <ChevronUp className="size-4 shrink-0 text-muted-foreground" />
+                      )}
+                    </button>
+                    {!collapsed.other && (
+                      <div className="divide-y divide-border border-t border-border">
+                        {grouped.other.map(renderCustomRow)}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {!showOfficial && !showCommunity && !showCustom && !showOther && (
+                  <div className="rounded-lg border border-dashed border-border px-4 py-10 text-center text-[12px] text-muted-foreground">
+                    No providers match “{search.trim()}”.
+                  </div>
+                )}
+              </>
+            )}
           </div>
-        )}
+        </div>
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-between gap-3 border-t border-border bg-card/30 px-5 py-3">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <CheckCircle2 className="size-4 text-success" />
+          <span>
+            {grouped.configuredCount}{' '}
+            {grouped.configuredCount === 1 ? 'provider' : 'providers'} configured
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button size="sm" variant="outline" onClick={onClose}>
+            Close
+          </Button>
+          <Button size="sm" onClick={onClose}>
+            <Check className="size-3.5" />
+            Done
+          </Button>
+        </div>
       </div>
     </Dialog>
   );

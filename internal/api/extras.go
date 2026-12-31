@@ -28,6 +28,7 @@ type ProviderInfo struct {
 	Command    string `json:"command"`
 	LaunchCmd  string `json:"launch_cmd"`
 	Kind       string `json:"kind"`
+	Category   string `json:"category"`
 	Mark       string `json:"mark,omitempty"`
 	InstallCmd string `json:"install_cmd,omitempty"`
 	Installed  bool   `json:"installed"`
@@ -37,6 +38,7 @@ type ProviderAccount struct {
 	ID             string `json:"id"`
 	Name           string `json:"name"`
 	Command        string `json:"command"`
+	Category       string `json:"category"`
 	Mark           string `json:"mark,omitempty"`
 	GlobalConfig   string `json:"global_config"`
 	ScopeDir       string `json:"scope_dir"`
@@ -55,6 +57,7 @@ type providerDef struct {
 	cmd          string
 	launchCmd    string
 	kind         string // "acp" | "cli"
+	category     string // "official" | "community"
 	mark         string
 	promptFlag   string
 	globalConfig string
@@ -65,11 +68,11 @@ type providerDef struct {
 }
 
 var knownProviders = []providerDef{
-	{"agy", "Antigravity (agy)", "agy", "agy acp --stdio", "acp", "", "-i", "~/.gemini", ".gemini", "agy acp --login", "Google", ""},
-	{"omp", "OMP (Oh My Pi)", "omp", "omp --mode=acp", "acp", "Om", "", "~/.omp", ".omp", "omp", "OMP", "curl -fsSL https://omp.sh/install | sh"},
-	{"codex", "Codex", "codex", "codex app-server --stdio", "acp", "Cx", "", "~/.codex", ".codex", "codex login", "OpenAI", "npm install -g @openai/codex"},
-	{"claude", "Claude Code", "claude", "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio", "acp", "Cl", "", "~/.claude", ".claude", "claude auth login", "Anthropic", "curl -fsSL https://claude.ai/install.sh | bash"},
-	{"opencode", "OpenCode", "opencode", "opencode acp", "acp", "Oc", "--prompt", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode", "curl -fsSL https://opencode.ai/v2/install | bash"},
+	{"agy", "Antigravity (agy)", "agy", "agy acp --stdio", "acp", "official", "", "-i", "~/.gemini", ".gemini", "agy acp --login", "Google", ""},
+	{"omp", "OMP (Oh My Pi)", "omp", "omp --mode=acp", "acp", "official", "Om", "", "~/.omp", ".omp", "omp", "OMP", "curl -fsSL https://omp.sh/install | sh"},
+	{"codex", "Codex", "codex", "codex app-server --stdio", "acp", "official", "Cx", "", "~/.codex", ".codex", "codex login", "OpenAI", "npm install -g @openai/codex"},
+	{"claude", "Claude Code", "claude", "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio", "acp", "official", "Cl", "", "~/.claude", ".claude", "claude auth login", "Anthropic", "curl -fsSL https://claude.ai/install.sh | bash"},
+	{"opencode", "OpenCode", "opencode", "opencode acp", "acp", "community", "Oc", "--prompt", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode", "curl -fsSL https://opencode.ai/v2/install | bash"},
 }
 
 func findProvider(id string) (providerDef, bool) {
@@ -318,6 +321,7 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 			Command:    p.cmd,
 			LaunchCmd:  p.launchCmd,
 			Kind:       p.kind,
+			Category:   p.category,
 			Mark:       p.mark,
 			InstallCmd: p.installCmd,
 			Installed:  err == nil,
@@ -330,12 +334,17 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 				mark = strings.ToUpper(name[:2])
 			}
 			launchCmd := pty.OpenAIAPICommandPrefix + cp.ID
+			category := cp.Category
+			if category != "other" {
+				category = "custom"
+			}
 			out = append(out, ProviderInfo{
 				ID:        "custom:" + cp.ID,
 				Name:      cp.Name,
 				Command:   launchCmd,
 				LaunchCmd: launchCmd,
 				Kind:      "acp",
+				Category:  category,
 				Mark:      mark,
 				Installed: true,
 			})
@@ -363,6 +372,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 			ID:             p.id,
 			Name:           p.name,
 			Command:        p.cmd,
+			Category:       p.category,
 			Mark:           p.mark,
 			GlobalConfig:   p.globalConfig,
 			ScopeDir:       scopeDir,

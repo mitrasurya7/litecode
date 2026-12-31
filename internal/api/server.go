@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -67,12 +68,16 @@ type Server struct {
 func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Server {
 	acpMgr := pty.NewACPManager()
 	acpMgr.SetPersistHandler(func(sessionID string, ev pty.ACPEvent) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if ev.Type == "turn_done" {
+			_ = store.CompactSessionTurnEvents(ctx, sessionID)
+			return
+		}
 		raw, err := json.Marshal(ev)
 		if err != nil {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
 		_ = store.AppendSessionEvent(ctx, sessionID, string(raw))
 	})
 	liveBrowser := newLiveBrowserManager()
@@ -132,6 +137,9 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 			r.Get("/remote/pairing", s.handleGetRemotePairing)
 			r.Post("/remote/token", s.handleGenerateRemoteToken)
 			r.Delete("/remote/token", s.handleDeleteRemoteToken)
+			r.Get("/remote/devices", s.handleListPairedDevices)
+			r.Post("/remote/devices", s.handleCreatePairedDevice)
+			r.Delete("/remote/devices/{id}", s.handleDeletePairedDevice)
 			r.Post("/remote/tailscale", s.handleStartTailscaleServe)
 			r.Post("/app/quit", s.handleAppQuit)
 			r.Post("/update/apply", s.handleUpdateApply)
@@ -209,6 +217,7 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Post("/sessions/{id}/report-to-parent", s.handleReportToParent)
 		r.Post("/sessions/{id}/btw", s.handleSessionBtw)
 		r.Get("/sessions/{id}/events", s.handleSessionEvents)
+		r.Get("/sessions/{id}/export", s.handleSessionExport)
 		r.Get("/sessions/{id}/stream", s.handleSessionStream)
 		r.Post("/sessions/{id}/resume", s.handleResumeSession)
 		r.Post("/sessions/{id}/stop", s.handleStopSession)
@@ -223,10 +232,17 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		r.Delete("/sessions/{id}/shells/{shellId}", s.handleSessionShellStop)
 		r.Get("/sessions/{id}/files", s.handleSessionFiles)
 		r.Get("/sessions/{id}/search-files", s.handleSessionSearchFiles)
+		r.Get("/sessions/{id}/grep-files", s.handleSessionGrepFiles)
 		r.Get("/sessions/{id}/file", s.handleSessionFile)
 		r.Put("/sessions/{id}/file", s.handleUpdateSessionFile)
 		r.Get("/sessions/{id}/file/raw", s.handleSessionFileRaw)
 		r.Post("/sessions/{id}/merge", s.handleSessionMerge)
+		r.Get("/sessions/{id}/merge-check", s.handleSessionMergeCheck)
+		r.Post("/sessions/{id}/rebase", s.handleSessionRebase)
+		r.Post("/sessions/{id}/stage", s.handleSessionStage)
+		r.Post("/sessions/{id}/discard", s.handleSessionDiscard)
+		r.Post("/sessions/{id}/checkpoint", s.handleSessionCheckpoint)
+		r.Post("/sessions/{id}/rewind", s.handleSessionRewind)
 		r.Delete("/sessions/{id}", s.handleDeleteSession)
 		r.Get("/worktrees/stats", s.handleWorktreeStats)
 		r.Post("/worktrees/prune", s.handleWorktreePrune)
@@ -826,6 +842,7 @@ func (s *Server) handleDeleteWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	go s.cleanupOrphanAttachments(context.Background(), 10*time.Minute)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1017,6 +1034,17 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	if req.AgentCommand == "" {
 		writeError(w, http.StatusBadRequest, "agent_command is required")
+		return
+	}
+
+	if parentSess != nil {
+		if status, err := s.checkSubagentDepthQuota(r.Context(), parentSess.ID); err != nil {
+			writeError(w, status, err.Error())
+			return
+		}
+	}
+	if status, err := s.checkConcurrencyQuota(r.Context()); err != nil {
+		writeError(w, status, err.Error())
 		return
 	}
 
@@ -1715,6 +1743,62 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, sess)
 }
 
+const (
+	defaultMaxConcurrentRunningSessions = 5
+	defaultMaxSubagentDepth             = 2
+	wsPingInterval                      = 25 * time.Second
+	wsPongWait                          = 60 * time.Second
+)
+
+func envIntQuota(key string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+		return v
+	}
+	return fallback
+}
+
+func (s *Server) checkConcurrencyQuota(ctx context.Context) (int, error) {
+	maxRunning := envIntQuota("LITECODE_MAX_CONCURRENT_SESSIONS", defaultMaxConcurrentRunningSessions)
+	running, err := s.store.CountRunningSessions(ctx)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	if running >= maxRunning {
+		return http.StatusTooManyRequests, fmt.Errorf("concurrency limit reached: %d/%d running sessions", running, maxRunning)
+	}
+	return 0, nil
+}
+
+func (s *Server) checkSubagentDepthQuota(ctx context.Context, parentID string) (int, error) {
+	maxDepth := envIntQuota("LITECODE_MAX_SUBAGENT_DEPTH", defaultMaxSubagentDepth)
+	depth := 1
+	curID := parentID
+	visited := map[string]bool{}
+	for curID != "" {
+		if visited[curID] {
+			break
+		}
+		visited[curID] = true
+		p, err := s.store.GetSession(ctx, curID)
+		if err != nil {
+			break
+		}
+		if strings.TrimSpace(p.ParentSessionID) == "" {
+			break
+		}
+		depth++
+		curID = p.ParentSessionID
+	}
+	if depth > maxDepth {
+		return http.StatusTooManyRequests, fmt.Errorf("sub-agent depth limit reached (max %d)", maxDepth)
+	}
+	return 0, nil
+}
+
 func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	if _, err := s.store.GetSession(r.Context(), id); errors.Is(err, db.ErrNotFound) {
@@ -1722,6 +1806,77 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	q := r.URL.Query()
+	usePaged := q.Get("paged") == "1" || q.Has("before_id") || q.Has("after_id") || q.Has("limit")
+	if usePaged {
+		var beforeID, afterID int64
+		limit := 200
+		if raw := strings.TrimSpace(q.Get("before_id")); raw != "" {
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || v < 0 {
+				writeError(w, http.StatusBadRequest, "invalid before_id")
+				return
+			}
+			beforeID = v
+		}
+		if raw := strings.TrimSpace(q.Get("after_id")); raw != "" {
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || v < 0 {
+				writeError(w, http.StatusBadRequest, "invalid after_id")
+				return
+			}
+			afterID = v
+		}
+		if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				writeError(w, http.StatusBadRequest, "invalid limit")
+				return
+			}
+			if v > 500 {
+				v = 500
+			}
+			limit = v
+		}
+
+		records, err := s.store.ListSessionEventsPage(r.Context(), id, beforeID, afterID, limit+1)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		hasMore := len(records) > limit
+		if hasMore {
+			if afterID > 0 {
+				records = records[:limit]
+			} else {
+				records = records[len(records)-limit:]
+			}
+		}
+
+		items := make([]map[string]any, 0, len(records))
+		for _, rec := range records {
+			items = append(items, map[string]any{
+				"id":         rec.ID,
+				"payload":    json.RawMessage(rec.Payload),
+				"created_at": rec.CreatedAt,
+			})
+		}
+		var nextBeforeID, lastID int64
+		if len(records) > 0 {
+			if hasMore && afterID == 0 {
+				nextBeforeID = records[0].ID
+			}
+			lastID = records[len(records)-1].ID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"events":         items,
+			"next_before_id": nextBeforeID,
+			"last_id":        lastID,
+			"has_more":       hasMore,
+		})
 		return
 	}
 
@@ -1735,6 +1890,110 @@ func (s *Server) handleSessionEvents(w http.ResponseWriter, r *http.Request) {
 		events = append(events, json.RawMessage(raw))
 	}
 	writeJSON(w, http.StatusOK, events)
+}
+
+func (s *Server) handleSessionExport(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	records, err := s.store.ListSessionEventsWithID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	if format != "json" && format != "md" {
+		writeError(w, http.StatusBadRequest, "format must be 'json' or 'md'")
+		return
+	}
+
+	if format == "md" {
+		var b strings.Builder
+		title := strings.TrimSpace(sess.Title)
+		if title == "" {
+			title = sess.ID
+		}
+		fmt.Fprintf(&b, "# %s\n\n", title)
+		fmt.Fprintf(&b, "- **Session ID:** `%s`\n", sess.ID)
+		fmt.Fprintf(&b, "- **Status:** `%s`\n", sess.Status)
+		if sess.BranchName != "" {
+			fmt.Fprintf(&b, "- **Branch:** `%s`\n", sess.BranchName)
+		}
+		if sess.ModelID != "" {
+			fmt.Fprintf(&b, "- **Model:** `%s`\n", sess.ModelID)
+		}
+		b.WriteString("\n---\n\n")
+
+		var lastRole string
+		for _, rec := range records {
+			var ev pty.ACPEvent
+			if json.Unmarshal([]byte(rec.Payload), &ev) != nil {
+				continue
+			}
+			switch ev.Type {
+			case "user":
+				b.WriteString("## User\n\n")
+				b.WriteString(ev.Text)
+				b.WriteString("\n\n")
+				lastRole = "user"
+			case "assistant_chunk":
+				if lastRole != "assistant" {
+					b.WriteString("## Assistant\n\n")
+					lastRole = "assistant"
+				}
+				b.WriteString(ev.Text)
+			case "tool_call":
+				if lastRole == "assistant" {
+					b.WriteString("\n\n")
+				}
+				label := strings.TrimSpace(ev.Title)
+				if label == "" {
+					label = "Tool call"
+				}
+				fmt.Fprintf(&b, "> **Tool:** %s (%s)\n\n", label, ev.Status)
+				lastRole = "tool"
+			case "error":
+				if lastRole == "assistant" {
+					b.WriteString("\n\n")
+				}
+				fmt.Fprintf(&b, "> **Error:** %s\n\n", ev.Text)
+				lastRole = "error"
+			}
+		}
+		if lastRole == "assistant" {
+			b.WriteString("\n")
+		}
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="litecode-%s.md"`, sess.ID))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(b.String()))
+		return
+	}
+
+	out := make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		out = append(out, map[string]any{
+			"id":         rec.ID,
+			"payload":    json.RawMessage(rec.Payload),
+			"created_at": rec.CreatedAt,
+		})
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="litecode-%s.json"`, sess.ID))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": sess,
+		"events":  out,
+	})
 }
 
 type wsClientMessage struct {
@@ -1839,23 +2098,44 @@ func (s *Server) handleSessionStream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID string, proc *pty.ACPProcess) {
+	var sinceSeq int64
+	if raw := strings.TrimSpace(r.URL.Query().Get("since_seq")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			sinceSeq = v
+		}
+	}
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
 
+	_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+	})
+
 	snapshot, ch, unsub := proc.SubscribeWithHistory(func() []pty.ACPEvent {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		rawList, err := s.store.ListSessionEvents(ctx, sessionID)
-		if err != nil || len(rawList) == 0 {
+		var (
+			records []db.SessionEventRecord
+			err     error
+		)
+		if sinceSeq > 0 {
+			records, err = s.store.ListSessionEventsPage(ctx, sessionID, 0, sinceSeq, 1000)
+		} else {
+			records, err = s.store.ListSessionEventsWithID(ctx, sessionID)
+		}
+		if err != nil || len(records) == 0 {
 			return nil
 		}
-		events := make([]pty.ACPEvent, 0, len(rawList))
-		for _, raw := range rawList {
+		events := make([]pty.ACPEvent, 0, len(records))
+		for _, rec := range records {
 			var ev pty.ACPEvent
-			if json.Unmarshal([]byte(raw), &ev) == nil {
+			if json.Unmarshal([]byte(rec.Payload), &ev) == nil {
+				ev.Seq = rec.ID
 				events = append(events, ev)
 			}
 		}
@@ -1870,6 +2150,12 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
 		return conn.WriteJSON(v)
 	}
+	writePing := func() error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		return conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+	}
 
 	writeDone := make(chan struct{})
 	go func() {
@@ -1882,16 +2168,28 @@ func (s *Server) streamACP(w http.ResponseWriter, r *http.Request, sessionID str
 		if err := writeJSON(pty.ACPEvent{Type: "snapshot_done"}, 10*time.Second); err != nil {
 			return
 		}
-		for ev := range ch {
-			if err := writeJSON(ev, 10*time.Second); err != nil {
-				return
+		pingTicker := time.NewTicker(wsPingInterval)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					_ = conn.WriteControl(
+						websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session ended"),
+						time.Now().Add(2*time.Second),
+					)
+					return
+				}
+				if err := writeJSON(ev, 10*time.Second); err != nil {
+					return
+				}
+			case <-pingTicker.C:
+				if err := writePing(); err != nil {
+					return
+				}
 			}
 		}
-		_ = conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "session ended"),
-			time.Now().Add(2*time.Second),
-		)
 	}()
 
 	for {
@@ -2079,6 +2377,213 @@ type mergeSessionRequest struct {
 	Target  string `json:"target,omitempty"` // "parent" (default for sub-agents with isolated parent) or "main"
 }
 
+func (s *Server) handleSessionMergeCheck(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	originRepo := sessionOriginRepo(ws.RepoPath, sess)
+	if sess.BranchName == "" || git.ValidateRepo(r.Context(), originRepo) != nil {
+		writeJSON(w, http.StatusOK, git.MergeCheckResult{Clean: true})
+		return
+	}
+	res, err := git.CheckMerge(r.Context(), originRepo, sess.BranchName)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSessionRebase(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		TargetBranch string `json:"target_branch"`
+		Abort        bool   `json:"abort"`
+	}
+	_ = decodeJSON(w, r, &req)
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.Abort {
+		if err := git.AbortRebase(r.Context(), sess.WorktreePath); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"aborted": true})
+		return
+	}
+	target := strings.TrimSpace(req.TargetBranch)
+	if target == "" {
+		ws, err := s.store.GetWorkspace(r.Context(), sess.WorkspaceID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		originRepo := sessionOriginRepo(ws.RepoPath, sess)
+		cur, err := git.CurrentBranch(r.Context(), originRepo)
+		if err != nil || cur == "" {
+			writeError(w, http.StatusBadRequest, "could not determine target branch")
+			return
+		}
+		target = cur
+	}
+	conflicts, err := git.RebaseWorktree(r.Context(), sess.WorktreePath, target)
+	if err != nil {
+		if len(conflicts) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":     err.Error(),
+				"conflicts": conflicts,
+			})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rebased": true, "target_branch": target})
+}
+
+func (s *Server) handleSessionStage(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		Files   []string `json:"files"`
+		Unstage bool     `json:"unstage"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.Files) == 0 {
+		writeError(w, http.StatusBadRequest, "files is required")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if req.Unstage {
+		err = git.UnstageFiles(r.Context(), sess.WorktreePath, req.Files)
+	} else {
+		err = git.StageFiles(r.Context(), sess.WorktreePath, req.Files)
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files": req.Files, "unstaged": req.Unstage})
+}
+
+func (s *Server) handleSessionDiscard(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		Files []string `json:"files"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.Files) == 0 {
+		writeError(w, http.StatusBadRequest, "files is required")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := git.DiscardFiles(r.Context(), sess.WorktreePath, req.Files); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"discarded": true, "files": req.Files})
+}
+
+func (s *Server) handleSessionCheckpoint(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		TurnID string `json:"turn_id"`
+	}
+	_ = decodeJSON(w, r, &req)
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	turnID := strings.TrimSpace(req.TurnID)
+	if turnID == "" {
+		turnID = newID()
+	}
+	treeSHA, err := git.CreateCheckpoint(r.Context(), sess.WorktreePath, sess.ID, turnID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"turn_id":  turnID,
+		"tree_sha": treeSHA,
+	})
+}
+
+func (s *Server) handleSessionRewind(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	var req struct {
+		TurnID string `json:"turn_id"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	turnID := strings.TrimSpace(req.TurnID)
+	if turnID == "" {
+		writeError(w, http.StatusBadRequest, "turn_id is required")
+		return
+	}
+	sess, err := s.store.GetSession(r.Context(), id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := git.RestoreCheckpoint(r.Context(), sess.WorktreePath, sess.ID, turnID); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rewound": true, "turn_id": turnID})
+}
+
 func (s *Server) handleSessionMerge(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	sess, err := s.store.GetSession(r.Context(), id)
@@ -2230,6 +2735,7 @@ func (s *Server) deleteSession(ctx context.Context, id string) (int, error) {
 	if err := s.store.DeleteSession(ctx, sess.ID); err != nil {
 		return http.StatusInternalServerError, err
 	}
+	go s.cleanupOrphanAttachments(context.Background(), 10*time.Minute)
 	return http.StatusNoContent, nil
 }
 

@@ -4,14 +4,18 @@ import { api } from '../api';
 import { FileIcon, FolderIcon } from '../components/FileIcon';
 import { Button } from '../components/ui/button';
 import { cn } from '../lib/utils';
-import type { FileEntry } from '../types/api';
+import type { FileEntry, FileSearchMatch, FileSearchMode } from '../types/api';
 
 interface WorktreeFileTreeProps {
   sessionId: string;
   selectedPath: string | null;
   onSelectFile: (path: string) => void;
+  /** Optional callback when a content/symbol match is clicked. */
+  onSelectMatch?: (path: string, line: number) => void;
   /** Optional external filter query; when non-empty, renders flat search results. */
   searchQuery?: string;
+  /** Search mode when searchQuery is non-empty. */
+  searchMode?: FileSearchMode;
   /** Hides the built-in header row when embedded in a parent with its own toolbar. */
   hideHeader?: boolean;
   /** Increment to force a tree refresh from a parent toolbar. */
@@ -22,7 +26,9 @@ export function WorktreeFileTree({
   sessionId,
   selectedPath,
   onSelectFile,
+  onSelectMatch,
   searchQuery = '',
+  searchMode = 'files',
   hideHeader = false,
   refreshKey = 0,
 }: WorktreeFileTreeProps) {
@@ -30,6 +36,7 @@ export function WorktreeFileTree({
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState<Set<string>>(new Set());
   const [searchResults, setSearchResults] = useState<FileEntry[] | null>(null);
+  const [grepResults, setGrepResults] = useState<FileSearchMatch[] | null>(null);
   const [searching, setSearching] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -63,29 +70,46 @@ export function WorktreeFileTree({
     const q = searchQuery.trim();
     if (!q) {
       setSearchResults(null);
+      setGrepResults(null);
       setSearching(false);
       return;
     }
     let cancelled = false;
     setSearching(true);
     const t = window.setTimeout(() => {
-      void api
-        .searchSessionFiles(sessionId, q)
-        .then((res) => {
-          if (!cancelled) setSearchResults(res.entries ?? []);
-        })
-        .catch(() => {
-          if (!cancelled) setSearchResults([]);
-        })
-        .finally(() => {
-          if (!cancelled) setSearching(false);
-        });
-    }, 100);
+      if (searchMode === 'files') {
+        setGrepResults(null);
+        void api
+          .searchSessionFiles(sessionId, q)
+          .then((res) => {
+            if (!cancelled) setSearchResults(res.entries ?? []);
+          })
+          .catch(() => {
+            if (!cancelled) setSearchResults([]);
+          })
+          .finally(() => {
+            if (!cancelled) setSearching(false);
+          });
+      } else {
+        setSearchResults(null);
+        void api
+          .grepSessionFiles(sessionId, q, searchMode)
+          .then((res) => {
+            if (!cancelled) setGrepResults(res.matches ?? []);
+          })
+          .catch(() => {
+            if (!cancelled) setGrepResults([]);
+          })
+          .finally(() => {
+            if (!cancelled) setSearching(false);
+          });
+      }
+    }, searchMode === 'files' ? 100 : 180);
     return () => {
       cancelled = true;
       window.clearTimeout(t);
     };
-  }, [sessionId, searchQuery]);
+  }, [sessionId, searchQuery, searchMode]);
 
   function toggleDir(path: string) {
     setExpanded((prev) => {
@@ -175,7 +199,67 @@ export function WorktreeFileTree({
       )}
 
       <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
-        {searchResults !== null ? (
+        {grepResults !== null ? (
+          searching && grepResults.length === 0 ? (
+            <div className="flex items-center gap-2 px-2 py-4 text-xs text-muted-foreground">
+              <Loader2 className="size-3.5 animate-spin" />
+              Searching…
+            </div>
+          ) : grepResults.length === 0 ? (
+            <p className="px-2 py-4 text-center text-[11px] text-muted-foreground">
+              {searchMode === 'symbols' ? 'No matching symbols.' : 'No matching lines.'}
+            </p>
+          ) : (
+            <div className="space-y-0.5">
+              {grepResults.map((match, idx) => {
+                const fileName = match.path.split('/').pop() || match.path;
+                const active = selectedPath === match.path;
+                return (
+                  <button
+                    key={`${match.path}:${match.line}:${idx}`}
+                    type="button"
+                    title={`${match.path}:${match.line}\n${match.snippet}`}
+                    onClick={() => (onSelectMatch ? onSelectMatch(match.path, match.line) : onSelectFile(match.path))}
+                    className={cn(
+                      'flex w-full cursor-pointer flex-col gap-0.5 rounded-md px-2 py-1.5 text-left transition-colors',
+                      active
+                        ? 'bg-accent/80 text-foreground'
+                        : 'text-muted-foreground hover:bg-accent/50 hover:text-foreground',
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      {searchMode === 'symbols' && match.kind ? (
+                        <span
+                          className={cn(
+                            'shrink-0 rounded px-1 py-px font-mono text-[9px] font-medium uppercase',
+                            match.kind === 'fn'
+                              ? 'bg-sky-500/15 text-sky-400'
+                              : match.kind === 'type'
+                                ? 'bg-amber-500/15 text-amber-400'
+                                : 'bg-emerald-500/15 text-emerald-400',
+                          )}
+                        >
+                          {match.kind}
+                        </span>
+                      ) : (
+                        <FileIcon name={fileName} className="size-3 shrink-0" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground/90">
+                        {searchMode === 'symbols' && match.symbol ? match.symbol : fileName}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted-foreground/70">
+                        :{match.line}
+                      </span>
+                    </div>
+                    <div className="truncate pl-0.5 font-mono text-[10px] text-muted-foreground/80">
+                      {searchMode === 'symbols' ? match.path : match.snippet}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )
+        ) : searchResults !== null ? (
           searching && searchResults.length === 0 ? (
             <div className="flex items-center gap-2 px-2 py-4 text-xs text-muted-foreground">
               <Loader2 className="size-3.5 animate-spin" />

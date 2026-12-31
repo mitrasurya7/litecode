@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -285,6 +287,125 @@ func (s *Server) searchFilesInDir(w http.ResponseWriter, r *http.Request, root s
 	writeJSON(w, http.StatusOK, sessionFilesResponse{Path: "", Entries: entries})
 }
 
+type fileSearchMatch struct {
+	Path    string `json:"path"`
+	Line    int    `json:"line"`
+	Snippet string `json:"snippet"`
+	Symbol  string `json:"symbol,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+}
+
+type sessionGrepResponse struct {
+	Mode    string            `json:"mode"`
+	Matches []fileSearchMatch `json:"matches"`
+}
+
+var symbolDeclRe = regexp.MustCompile(`(?i)^\s*(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?(func|function|def|fn|class|struct|interface|type|enum|trait|const|let)\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)`)
+
+func extractSymbolMeta(snippet string) (symbol, kind string, ok bool) {
+	m := symbolDeclRe.FindStringSubmatch(snippet)
+	if len(m) < 3 {
+		return "", "", false
+	}
+	kw := strings.ToLower(m[1])
+	name := m[2]
+	switch kw {
+	case "func", "function", "def", "fn":
+		return name, "fn", true
+	case "class", "struct", "interface", "type", "enum", "trait":
+		return name, "type", true
+	default:
+		if strings.Contains(snippet, "=>") || strings.Contains(snippet, "function(") || strings.Contains(snippet, "function ") {
+			return name, "fn", true
+		}
+		return name, "var", true
+	}
+}
+
+func (s *Server) handleSessionGrepFiles(w http.ResponseWriter, r *http.Request) {
+	root, ok := s.sessionWorktree(w, r)
+	if !ok {
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+	if mode != "symbols" {
+		mode = "text"
+	}
+	if q == "" {
+		writeJSON(w, http.StatusOK, sessionGrepResponse{Mode: mode, Matches: []fileSearchMatch{}})
+		return
+	}
+	const maxMatches = 60
+
+	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+	defer cancel()
+
+	args := []string{"-C", root, "grep", "-n", "-I", "--no-color", "-i", "--max-count=10"}
+	if mode == "symbols" {
+		escaped := regexp.QuoteMeta(q)
+		pattern := `^\s*(export\s+(default\s+)?)?(pub(\([^)]+\))?\s+)?(async\s+)?(func|function|def|fn|class|struct|interface|type|enum|trait|const|let)\s+(\([^)]+\)\s+)?[A-Za-z0-9_]*` + escaped
+		args = append(args, "-E", "-e", pattern)
+	} else {
+		args = append(args, "-F", "-e", q)
+	}
+	args = append(args, "--", ".", ":(exclude).litecode")
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			writeJSON(w, http.StatusOK, sessionGrepResponse{Mode: mode, Matches: []fileSearchMatch{}})
+			return
+		}
+		if len(out) == 0 {
+			writeJSON(w, http.StatusOK, sessionGrepResponse{Mode: mode, Matches: []fileSearchMatch{}})
+			return
+		}
+	}
+
+	ql := strings.ToLower(q)
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	matches := make([]fileSearchMatch, 0, min(len(lines), maxMatches))
+	for _, raw := range lines {
+		if raw == "" {
+			continue
+		}
+		parts := strings.SplitN(raw, ":", 3)
+		if len(parts) < 3 {
+			continue
+		}
+		lineNum, err := strconv.Atoi(parts[1])
+		if err != nil || lineNum <= 0 {
+			continue
+		}
+		snippet := strings.TrimSpace(parts[2])
+		if len(snippet) > 160 {
+			snippet = snippet[:160]
+		}
+		match := fileSearchMatch{
+			Path:    strings.TrimPrefix(filepath.ToSlash(parts[0]), "./"),
+			Line:    lineNum,
+			Snippet: snippet,
+		}
+		if mode == "symbols" {
+			sym, kind, ok := extractSymbolMeta(parts[2])
+			if !ok || !strings.Contains(strings.ToLower(sym), ql) {
+				continue
+			}
+			match.Symbol = sym
+			match.Kind = kind
+		}
+		matches = append(matches, match)
+		if len(matches) >= maxMatches {
+			break
+		}
+	}
+
+	writeJSON(w, http.StatusOK, sessionGrepResponse{Mode: mode, Matches: matches})
+}
+
 func (s *Server) handleSessionFile(w http.ResponseWriter, r *http.Request) {
 	root, ok := s.sessionWorktree(w, r)
 	if !ok {
@@ -536,6 +657,39 @@ func (s *Server) attachmentsDir() string {
 		}
 	}
 	return filepath.Join(base, "attachments")
+}
+
+// cleanupOrphanAttachments removes uploaded attachment files older than minAge
+// that are no longer referenced by any persisted session event.
+func (s *Server) cleanupOrphanAttachments(ctx context.Context, minAge time.Duration) int {
+	dir := s.attachmentsDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	cutoff := time.Now().Add(-minAge)
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || strings.HasPrefix(name, ".") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || (minAge > 0 && info.ModTime().After(cutoff)) {
+			continue
+		}
+		referenced, err := s.store.IsAttachmentReferenced(ctx, name)
+		if err != nil || referenced {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, name)) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 func (s *Server) saveAttachment(data []byte, origName string) (map[string]any, int, string) {

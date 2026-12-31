@@ -137,6 +137,21 @@ export interface SessionFileResponse {
   truncated: boolean;
 }
 
+export type FileSearchMode = 'files' | 'text' | 'symbols';
+
+export interface FileSearchMatch {
+  path: string;
+  line: number;
+  snippet: string;
+  symbol?: string;
+  kind?: 'fn' | 'type' | 'var';
+}
+
+export interface SessionGrepResponse {
+  mode: 'text' | 'symbols';
+  matches: FileSearchMatch[];
+}
+
 export interface UploadedAttachment {
   id: string;
   name: string;
@@ -177,12 +192,15 @@ export interface ACPStatus {
   login_running: boolean;
 }
 
+export type ProviderCategory = 'official' | 'community' | 'custom' | 'other';
+
 export interface ProviderInfo {
   id: string;
   name: string;
   command: string;
   launch_cmd: string;
   kind: 'acp' | 'cli';
+  category?: ProviderCategory;
   mark?: string;
   install_cmd?: string;
   installed: boolean;
@@ -192,6 +210,7 @@ export interface ProviderAccount {
   id: string;
   name: string;
   command: string;
+  category?: ProviderCategory;
   mark?: string;
   global_config: string;
   scope_dir: string;
@@ -209,6 +228,7 @@ export interface CustomProvider {
   name: string;
   base_url: string;
   model: string;
+  category?: 'custom' | 'other';
   has_api_key: boolean;
   api_key_hint: string;
   created_at: string;
@@ -219,6 +239,7 @@ export interface CreateCustomProviderRequest {
   base_url: string;
   api_key?: string;
   model?: string;
+  category?: 'custom' | 'other';
 }
 
 export type SkillScope = 'global' | 'workspace';
@@ -267,7 +288,22 @@ export interface CreateSkillRequest {
   enabled?: boolean;
 }
 
+export interface PairedDevice {
+  id: string;
+  name: string;
+  last_seen_at?: string;
+  expires_at?: string;
+  created_at: string;
+}
+
+export interface MergeCheckResult {
+  clean: boolean;
+  target_dirty?: boolean;
+  conflicts?: string[];
+}
+
 export interface ACPEvent {
+  seq?: number;
   type:
     | 'status'
     | 'meta'

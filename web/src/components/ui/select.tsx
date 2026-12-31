@@ -21,6 +21,7 @@ export interface SelectProps {
   align?: 'left' | 'right';
   size?: 'default' | 'sm' | 'xs';
   className?: string;
+  wrapperClassName?: string;
   contentClassName?: string;
   disabled?: boolean;
 }
@@ -51,6 +52,7 @@ export function Select({
   align = 'right',
   size = 'sm',
   className,
+  wrapperClassName,
   contentClassName,
   disabled = false,
 }: SelectProps) {
@@ -148,7 +150,7 @@ export function Select({
   }
 
   return (
-    <div className="relative inline-flex shrink-0">
+    <div className={cn('relative inline-flex shrink-0', wrapperClassName)}>
       <button
         ref={triggerRef}
         type="button"

@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -19,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 
 	"litecode/internal/db"
 )
@@ -265,16 +268,49 @@ func extractBearerToken(r *http.Request) string {
 	return strings.TrimSpace(auth[7:])
 }
 
+func hashRemoteToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Server) validBearerToken(r *http.Request) bool {
-	expected, _ := s.currentRemoteToken()
-	if expected == "" {
-		return false
-	}
 	got := extractBearerToken(r)
 	if got == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1
+	if expected, _ := s.currentRemoteToken(); expected != "" {
+		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) == 1 {
+			return true
+		}
+	}
+	if s.store != nil {
+		if dev, err := s.store.GetPairedDeviceByTokenHash(r.Context(), hashRemoteToken(got)); err == nil {
+			now := time.Now()
+			if !dev.IsExpired(now) {
+				if dev.LastSeenAt == nil || now.Sub(*dev.LastSeenAt) > 5*time.Minute {
+					go func(id string) {
+						ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+						defer cancel()
+						_ = s.store.TouchPairedDeviceLastSeen(ctx, id)
+					}(dev.ID)
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) hasRemoteAuthConfigured(ctx context.Context) bool {
+	if tok, _ := s.currentRemoteToken(); tok != "" {
+		return true
+	}
+	if s.store != nil {
+		if devices, err := s.store.ListPairedDevices(ctx); err == nil && len(devices) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -442,7 +478,7 @@ func (s *Server) requestGuard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if tok, _ := s.currentRemoteToken(); tok != "" {
+		if s.hasRemoteAuthConfigured(r.Context()) {
 			now := time.Now()
 			clientIP := extractRemoteClientIP(r)
 			if s.authLimiter.isLimited(clientIP, now) {
@@ -841,4 +877,88 @@ func (s *Server) handleDeleteRemoteToken(w http.ResponseWriter, r *http.Request)
 	s.stopTailscaleServe(r.Context())
 
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": false})
+}
+
+type pairedDeviceView struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+func toPairedDeviceView(d db.PairedDevice) pairedDeviceView {
+	return pairedDeviceView{
+		ID:         d.ID,
+		Name:       d.Name,
+		LastSeenAt: d.LastSeenAt,
+		ExpiresAt:  d.ExpiresAt,
+		CreatedAt:  d.CreatedAt,
+	}
+}
+
+func (s *Server) handleListPairedDevices(w http.ResponseWriter, r *http.Request) {
+	devices, err := s.store.ListPairedDevices(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]pairedDeviceView, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, toPairedDeviceView(d))
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleCreatePairedDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name        string `json:"name"`
+		ExpiresDays int    `json:"expires_days"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = "Paired Device"
+	}
+	rawToken, err := generateRemoteToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var expiresAt *time.Time
+	if req.ExpiresDays > 0 {
+		t := time.Now().UTC().Add(time.Duration(req.ExpiresDays) * 24 * time.Hour)
+		expiresAt = &t
+	}
+	dev, err := s.store.CreatePairedDevice(r.Context(), db.PairedDevice{
+		ID:        newID(),
+		Name:      name,
+		TokenHash: hashRemoteToken(rawToken),
+		ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	info := s.buildPairingInfo(r.Context())
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"device":     toPairedDeviceView(dev),
+		"token":      rawToken,
+		"qr_payload": buildQRPayload(info.URL, rawToken),
+	})
+}
+
+func (s *Server) handleDeletePairedDevice(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if err := s.store.DeletePairedDevice(r.Context(), id); errors.Is(err, db.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "paired device not found")
+		return
+	} else if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

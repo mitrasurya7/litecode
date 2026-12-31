@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LiteCode — Lightweight Local AI Coding Orchestrator</title>
+  <meta name="description" content="Run AI coding agents (Antigravity agy, Claude Code, Codex, or local shell) in isolated git worktrees inside a single Go binary. Under 40 MB idle RAM, no Electron or Chromium." />
+  <meta property="og:title" content="LiteCode — Lightweight Local AI Coding Orchestrator" />
+  <meta property="og:description" content="Single Go binary orchestrator for AI coding agents with git worktree isolation, streaming chat, diff review, and terminal PTY." />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="./screenshot.png" />
+  <link rel="icon" type="image/png" href="./icon.png" />
+  <style>
+    :root {
+      --bg: #0c0c0c;
+      --bg-elev: #141414;
+      --bg-card: #161616;
+      --border: #262626;
+      --border-hover: #3f3f46;
+      --text: #f4f4f5;
+      --text-muted: #a1a1aa;
+      --text-dim: #71717a;
+      --accent: #e4e4e7;
+      --accent-ink: #09090b;
+      --radius: 12px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+
+    body {
+      margin: 0;
+      line-height: 1.6;
+      background:
+        radial-gradient(ellipse 80% 50% at 50% -15%, rgba(255, 255, 255, 0.06), transparent 60%),
+        var(--bg);
+    }
+
+    a {
+      color: inherit;
+      text-decoration: none;
+    }
+
+    a:focus-visible,
+    button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Navbar */
+    .navbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      background: rgba(12, 12, 12, 0.8);
+      border-bottom: 1px solid rgba(38, 38, 38, 0.7);
+    }
+
+    .nav-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 60px;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    .nav-links a:hover {
+      color: var(--text);
+    }
+
+    .nav-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--bg-elev);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 500;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .nav-cta:hover {
+      border-color: var(--border-hover);
+      background: #1c1c1e;
+    }
+
+    /* Hero */
+    .hero {
+      padding: 80px 0 48px;
+      text-align: center;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      margin-bottom: 24px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+    }
+
+    .badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #22c55e;
+    }
+
+    h1 {
+      margin: 0 auto 20px;
+      max-width: 760px;
+      font-size: clamp(2.1rem, 5vw, 3.6rem);
+      font-weight: 700;
+      line-height: 1.08;
+      letter-spacing: -0.035em;
+      color: var(--text);
+    }
+
+    .hero-sub {
+      margin: 0 auto 32px;
+      max-width: 620px;
+      font-size: 17px;
+      color: var(--text-muted);
+      line-height: 1.65;
+    }
+
+    .hero-sub strong {
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 56px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 20px;
+      font-size: 14px;
+      font-weight: 500;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    .btn-primary:hover {
+      opacity: 0.9;
+    }
+
+    .btn-secondary {
+      background: var(--bg-elev);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .btn-secondary:hover {
+      border-color: var(--border-hover);
+      background: #1c1c1e;
+    }
+
+    .screenshot-frame {
+      margin: 0 auto;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+      background: var(--bg-elev);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+    }
+
+    .screenshot-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* Metrics */
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 16px;
+      padding: 48px 0 24px;
+    }
+
+    .metric {
+      padding: 22px 20px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      text-align: center;
+    }
+
+    .metric-val {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      font-family: var(--font-mono);
+      color: var(--text);
+    }
+
+    .metric-label {
+      margin-top: 4px;
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    /* Sections */
+    .section {
+      padding: 72px 0;
+    }
+
+    .section-head {
+      margin-bottom: 40px;
+    }
+
+    .section-kicker {
+      font-size: 12px;
+      font-family: var(--font-mono);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+      margin-bottom: 8px;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: clamp(1.6rem, 3vw, 2.2rem);
+      font-weight: 650;
+      letter-spacing: -0.025em;
+    }
+
+    .section-desc {
+      margin: 0;
+      max-width: 600px;
+      color: var(--text-muted);
+      font-size: 15px;
+    }
+
+    /* Features */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      padding: 24px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      transition: border-color 0.15s ease;
+    }
+
+    .card:hover {
+      border-color: var(--border-hover);
+    }
+
+    .card-tag {
+      display: inline-block;
+      margin-bottom: 12px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+
+    .card p {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    /* Code blocks */
+    .quickstart-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+
+    .code-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      background: var(--bg-card);
+      overflow: hidden;
+    }
+
+    .code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      font-size: 13px;
+      color: var(--text-muted);
+    }
+
+    .copy-btn {
+      padding: 4px 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      color: var(--text);
+      border-color: var(--border-hover);
+    }
+
+    pre {
+      margin: 0;
+      padding: 16px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--text);
+    }
+
+    .comment {
+      color: var(--text-dim);
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+
+    pre code {
+      padding: 0;
+      background: none;
+      border: none;
+      font-size: inherit;
+    }
+
+    /* Footer */
+    footer {
+      margin-top: 32px;
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+
+    .footer-inner {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .footer-links a:hover {
+      color: var(--text);
+    }
+
+    /* Responsive */
+    @media (max-width: 900px) {
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .quickstart-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 600px) {
+      .nav-links { display: none; }
+      .hero { padding: 56px 0 32px; }
+      .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .grid-3 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header class="navbar">
+    <div class="container nav-inner">
+      <a class="brand" href="#top" aria-label="LiteCode home">
+        <img src="./icon.png" alt="LiteCode logo" width="24" height="24" />
+        <span>LiteCode</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#features">Features</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#quickstart">Quick Start</a>
+      </nav>
+      <a class="nav-cta" href="https://github.com/mitrasurya7/litecode" target="_blank" rel="noopener noreferrer">
+        GitHub
+        <span aria-hidden="true">&#8599;</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <div class="badge">
+          <span class="badge-dot" aria-hidden="true"></span>
+          Single Go Binary &middot; No Electron &middot; MIT License
+        </div>
+        <h1>Orchestrate AI coding agents without the RAM tax.</h1>
+        <p class="hero-sub">
+          A lightweight local workspace for running <strong>Google Antigravity (<code>agy</code>)</strong>,
+          <strong>Claude Code</strong>, <strong>Codex</strong>, or a local shell in isolated
+          <code>git worktree</code>s—shipped as one native binary.
+        </p>
+        <div class="hero-actions">
+          <a class="btn btn-primary" href="#quickstart">Get Started</a>
+          <a class="btn btn-secondary" href="https://github.com/mitrasurya7/litecode" target="_blank" rel="noopener noreferrer">
+            View on GitHub
+          </a>
+        </div>
+        <div class="screenshot-frame">
+          <img src="./screenshot.png" alt="LiteCode interface showing workspace sidebar, thread prompt composer, and file explorer" loading="eager" />
+        </div>
+      </div>
+    </section>
+
+    <section class="container" aria-label="Performance targets">
+      <div class="metrics">
+        <div class="metric">
+          <div class="metric-val">&lt; 40 MB</div>
+          <div class="metric-label">Idle RAM target</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">&lt; 200 ms</div>
+          <div class="metric-label">Startup to UI ready</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">&lt; 25 MB</div>
+          <div class="metric-label">Single binary size</div>
+        </div>
+        <div class="metric">
+          <div class="metric-val">0</div>
+          <div class="metric-label">Bundled Chromium runtimes</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Features</div>
+          <h2>Built for parallel local coding workflows</h2>
+          <p class="section-desc">
+            Keep your main branch clean while running multiple agent sessions, reviewing diffs, and shipping PRs from one fast local UI.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-tag">git worktree</span>
+            <h3>Local Mode &amp; Isolation</h3>
+            <p>Start in local mode (even non-git folders) or switch any thread to an isolated worktree under <code>.litecode/worktrees/</code> with automatic cleanup.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">ACP / PTY</span>
+            <h3>Multi-Provider Streaming</h3>
+            <p>Stream sessions from <code>agy</code>, Claude Code, Codex, or local shells with tool logs, permission approvals, collapsible thinking blocks, and auto-resume.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">subagents</span>
+            <h3>Subagents &amp; /btw Sidechat</h3>
+            <p>Delegate parallel tasks to subagents with approval cards, ask quick side questions via <code>/btw</code>, or launch standalone research chats.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">diff &amp; pr</span>
+            <h3>Visual Diff Viewer &amp; PR</h3>
+            <p>Inspect unified or side-by-side split diffs with inline comments, merge back to your branch, or open a pull request directly with the <code>gh</code> CLI.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">workspace</span>
+            <h3>Terminal Drawer &amp; Files</h3>
+            <p>Multi-shell PTY tabs beneath your chat, lazy-loaded file tree, syntax-highlighted inline editing, and sandboxed image preview.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">workflow</span>
+            <h3>MCP, Skills &amp; Open in IDE</h3>
+            <p>Manage MCP servers and skills from the UI, use <code>/</code> slash commands and <code>@</code> mentions, and jump to Zed, Cursor, VS Code, or Windsurf.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Architecture</div>
+          <h2>Simple, self-contained stack</h2>
+          <p class="section-desc">
+            No Electron, no Node runtime at execution time, and no CGO required for the core server binary.
+          </p>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-tag">backend</span>
+            <h3>Go + chi + creack/pty</h3>
+            <p>Serves REST and WebSocket endpoints, orchestrates agent CLIs via PTYs, and runs Git worktree, diff, and merge operations with <code>os/exec</code>.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">storage</span>
+            <h3>Pure-Go SQLite</h3>
+            <p>Stores workspaces, sessions, and runner configs locally using <code>modernc.org/sqlite</code> for clean cross-platform compilation.</p>
+          </article>
+
+          <article class="card">
+            <span class="card-tag">frontend</span>
+            <h3>React + Vite (Embedded)</h3>
+            <p>React 19, TypeScript, and Tailwind CSS compiled to <code>web/dist</code> and embedded right into the binary via <code>//go:embed</code>.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-kicker">Quick Start</div>
+          <h2>Build and run in seconds</h2>
+          <p class="section-desc">
+            Requires Go 1.26+, Node.js 18+, and Git. Optional agent CLIs (<code>agy</code>, <code>claude</code>, <code>codex</code>) and <code>gh</code> on your <code>PATH</code>.
+          </p>
+        </div>
+
+        <div class="quickstart-grid">
+          <div class="code-card">
+            <div class="code-head">
+              <span>Build single binary</span>
+              <button class="copy-btn" type="button" data-copy="git clone https://github.com/mitrasurya7/litecode.git&#10;cd litecode&#10;make build&#10;./bin/litecode">Copy</button>
+            </div>
+            <pre><code>git clone https://github.com/mitrasurya7/litecode.git
+cd litecode
+make build
+./bin/litecode</code></pre>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span>Install &amp; launch as standalone window</span>
+              <button class="copy-btn" type="button" data-copy="install -m 755 bin/litecode ~/.local/bin/litecode&#10;litecode -open">Copy</button>
+            </div>
+            <pre><code>install -m 755 bin/litecode ~/.local/bin/litecode
+litecode -open          <span class="comment"># auto-exits when closed</span>
+litecode -install-autostart  <span class="comment"># optional systemd user unit</span></code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container footer-inner">
+      <div>LiteCode &middot; Open source under the MIT License.</div>
+      <div class="footer-links">
+        <a href="https://github.com/mitrasurya7/litecode" target="_blank" rel="noopener noreferrer">Repository</a>
+        <a href="https://github.com/mitrasurya7/litecode/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
+        <a href="https://github.com/mitrasurya7/litecode/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+        <a href="https://github.com/mitrasurya7/litecode/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll('.copy-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var text = btn.getAttribute('data-copy');
+        if (!navigator.clipboard || !text) return;
+        navigator.clipboard.writeText(text).then(function () {
+          var prev = btn.textContent;
+          btn.textContent = 'Copied';
+          setTimeout(function () { btn.textContent = prev; }, 1400);
+        });
+      });
+    });
+  </script>
+</body>
+</html>

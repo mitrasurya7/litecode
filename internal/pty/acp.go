@@ -93,6 +93,7 @@ func buildACPMCPServers(servers []MCPServer) []any {
 }
 
 type ACPEvent struct {
+	Seq                   int64                 `json:"seq,omitempty"`
 	Type                  string                `json:"type"`
 	ID                    string                `json:"id,omitempty"`
 	Text                  string                `json:"text,omitempty"`
@@ -586,7 +587,18 @@ func (m *ACPManager) buildExecCmd(workDir string, fields []string) *exec.Cmd {
 			bin = resolved
 		}
 	}
-	cmd := exec.Command(bin, fields[1:]...)
+	cmdArgs := fields[1:]
+	if sandboxEnv := strings.ToLower(strings.TrimSpace(os.Getenv("LITECODE_SANDBOX"))); sandboxEnv == "1" || sandboxEnv == "true" {
+		if wrappedBin, wrappedArgs, err := WrapSandboxedCommand(SandboxConfig{
+			Enabled:      true,
+			WorktreePath: workDir,
+			AllowNetwork: true,
+		}, bin, cmdArgs...); err == nil {
+			bin = wrappedBin
+			cmdArgs = wrappedArgs
+		}
+	}
+	cmd := exec.Command(bin, cmdArgs...)
 	cmd.Dir = workDir
 	setProcessGroup(cmd)
 	if isOMPCommand(fields) {
@@ -1037,7 +1049,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.2.2",
+			"version": "0.2.3",
 		},
 	}, 20*time.Second)
 	if err != nil {
@@ -1969,6 +1981,7 @@ func (p *ACPProcess) emit(ev ACPEvent) {
 			p.onPersist(p.id, ev)
 		case "turn_done":
 			p.flushLocked()
+			p.onPersist(p.id, ev)
 		}
 	}
 

@@ -112,6 +112,12 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 	if err != nil {
 		return db.Session{}, http.StatusInternalServerError, err
 	}
+	if status, err := s.checkSubagentDepthQuota(ctx, parent.ID); err != nil {
+		return db.Session{}, status, err
+	}
+	if status, err := s.checkConcurrencyQuota(ctx); err != nil {
+		return db.Session{}, status, err
+	}
 
 	ws, err := s.store.GetWorkspace(ctx, parent.WorkspaceID)
 	if errors.Is(err, db.ErrNotFound) {

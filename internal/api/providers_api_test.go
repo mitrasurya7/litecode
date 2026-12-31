@@ -69,8 +69,40 @@ func TestCustomProvidersCRUDAndTest(t *testing.T) {
 	if !created.HasAPIKey || created.APIKeyHint != "sk-••••1234" {
 		t.Fatalf("unexpected api key view: %+v", created)
 	}
+	if created.Category != "custom" {
+		t.Fatalf("expected default category 'custom', got %q", created.Category)
+	}
 	if strings.HasSuffix(created.BaseURL, "/") {
 		t.Fatalf("expected trailing slash trimmed, got %q", created.BaseURL)
+	}
+
+	// Reject invalid category.
+	badCatBody := `{"name":"BadCat","base_url":"https://example.com/v1","category":"unknown"}`
+	req = newLocalRequest(http.MethodPost, "/api/custom-providers", strings.NewReader(badCatBody))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid category, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Update category to 'other' while keeping existing API key.
+	updateBody, _ := json.Marshal(map[string]string{
+		"name":     "Local Mock",
+		"base_url": mockAPI.URL + "/v1",
+		"category": "other",
+	})
+	req = newLocalRequest(http.MethodPut, "/api/custom-providers/"+created.ID, bytes.NewReader(updateBody))
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on update, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var updated customProviderView
+	if err := json.Unmarshal(rec.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("unmarshal updated: %v", err)
+	}
+	if updated.Category != "other" || !updated.HasAPIKey {
+		t.Fatalf("expected category 'other' and preserved api key, got %+v", updated)
 	}
 
 	// Test endpoint connection.
@@ -190,11 +222,14 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	if provByID["claude"].Kind != "acp" || !strings.Contains(provByID["claude"].LaunchCmd, "stream-json") || provByID["claude"].Mark != "Cl" {
 		t.Fatalf("unexpected claude provider info: %+v", provByID["claude"])
 	}
-	if provByID["opencode"].Kind != "acp" || provByID["opencode"].LaunchCmd != "opencode acp" || provByID["opencode"].Mark != "Oc" {
+	if provByID["opencode"].Kind != "acp" || provByID["opencode"].LaunchCmd != "opencode acp" || provByID["opencode"].Mark != "Oc" || provByID["opencode"].Category != "community" {
 		t.Fatalf("unexpected opencode provider info: %+v", provByID["opencode"])
 	}
-	if provByID["omp"].Kind != "acp" || provByID["omp"].LaunchCmd != "omp --mode=acp" {
+	if provByID["omp"].Kind != "acp" || provByID["omp"].LaunchCmd != "omp --mode=acp" || provByID["omp"].Category != "official" {
 		t.Fatalf("unexpected omp provider info: %+v", provByID["omp"])
+	}
+	if byID["agy"].Category != "official" || byID["codex"].Category != "official" || byID["claude"].Category != "official" || byID["opencode"].Category != "community" {
+		t.Fatalf("unexpected account categories: %+v", byID)
 	}
 
 	// Unknown provider -> 404.

@@ -10,6 +10,8 @@ import type {
   CreateSubagentRequest,
   CreateWorkspaceRequest,
   IDEInfo,
+  PairedDevice,
+  MergeCheckResult,
   MCPServer,
   RemotePairingInfo,
   ReportToParentResponse,
@@ -17,6 +19,7 @@ import type {
   SessionDiffResponse,
   SessionFileResponse,
   SessionFilesResponse,
+  SessionGrepResponse,
   Skill,
   SkillsResponse,
   UpdateApplyResponse,
@@ -141,6 +144,17 @@ export const api = {
     request<RemotePairingInfo>('/api/remote/tailscale', {
       method: 'POST',
     }),
+  listPairedDevices: () => request<PairedDevice[]>('/api/remote/devices'),
+  createPairedDevice: (name: string, expiresDays?: number) =>
+    request<{ device: PairedDevice; token: string; qr_payload: string }>(
+      '/api/remote/devices',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name, ...(expiresDays ? { expires_days: expiresDays } : {}) }),
+      },
+    ),
+  deletePairedDevice: (id: string) =>
+    request<void>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getACPStatus: () => request<ACPStatus>('/api/acp/status'),
   getACPModels: () =>
     request<{
@@ -527,6 +541,23 @@ export const api = {
     }),
   getSessionEvents: (id: string) =>
     request<ACPEvent[]>(`/api/sessions/${encodeURIComponent(id)}/events`),
+  getSessionEventsPage: (
+    id: string,
+    opts?: { beforeId?: number; afterId?: number; limit?: number },
+  ) => {
+    const params = new URLSearchParams({ paged: '1' });
+    if (opts?.beforeId && opts.beforeId > 0) params.set('before_id', String(opts.beforeId));
+    if (opts?.afterId && opts.afterId > 0) params.set('after_id', String(opts.afterId));
+    if (opts?.limit && opts.limit > 0) params.set('limit', String(opts.limit));
+    return request<{
+      events: Array<{ id: number; payload: ACPEvent; created_at: string }>;
+      next_before_id: number;
+      last_id: number;
+      has_more: boolean;
+    }>(`/api/sessions/${encodeURIComponent(id)}/events?${params.toString()}`);
+  },
+  getSessionExportUrl: (id: string, format: 'md' | 'json' = 'md') =>
+    `/api/sessions/${encodeURIComponent(id)}/export?format=${format}`,
   getSessionDiff: (id: string) =>
     request<SessionDiffResponse>(`/api/sessions/${encodeURIComponent(id)}/diff`),
   listSessionFiles: (id: string, path = '') =>
@@ -538,6 +569,10 @@ export const api = {
   searchSessionFiles: (id: string, query: string) =>
     request<SessionFilesResponse>(
       `/api/sessions/${encodeURIComponent(id)}/search-files?q=${encodeURIComponent(query)}`,
+    ),
+  grepSessionFiles: (id: string, query: string, mode: 'text' | 'symbols' = 'text') =>
+    request<SessionGrepResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/grep-files?q=${encodeURIComponent(query)}&mode=${mode}`,
     ),
   readSessionFile: (id: string, path: string) =>
     request<SessionFileResponse>(
@@ -560,6 +595,48 @@ export const api = {
           cleanup,
           ...(target ? { target } : {}),
         }),
+      },
+    ),
+  checkSessionMerge: (id: string) =>
+    request<MergeCheckResult>(`/api/sessions/${encodeURIComponent(id)}/merge-check`),
+  rebaseSession: (id: string, targetBranch?: string, abort = false) =>
+    request<{ rebased?: boolean; aborted?: boolean; target_branch?: string; conflicts?: string[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/rebase`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ target_branch: targetBranch ?? '', abort }),
+      },
+    ),
+  stageSessionFiles: (id: string, files: string[], unstage = false) =>
+    request<{ ok: boolean; files: string[]; unstaged: boolean }>(
+      `/api/sessions/${encodeURIComponent(id)}/stage`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ files, unstage }),
+      },
+    ),
+  discardSessionFiles: (id: string, files: string[]) =>
+    request<{ discarded: boolean; files: string[] }>(
+      `/api/sessions/${encodeURIComponent(id)}/discard`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ files }),
+      },
+    ),
+  createSessionCheckpoint: (id: string, turnId?: string) =>
+    request<{ turn_id: string; tree_sha: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/checkpoint`,
+      {
+        method: 'POST',
+        body: JSON.stringify(turnId ? { turn_id: turnId } : {}),
+      },
+    ),
+  rewindSession: (id: string, turnId: string) =>
+    request<{ rewound: boolean; turn_id: string }>(
+      `/api/sessions/${encodeURIComponent(id)}/rewind`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ turn_id: turnId }),
       },
     ),
   deleteSession: (id: string) =>

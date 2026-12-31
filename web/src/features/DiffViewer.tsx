@@ -270,7 +270,8 @@ export function DiffViewer({
   const acp = isAcpSession(session);
   const [data, setData] = useState<SessionDiffResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState<'merge' | 'discard' | null>(null);
+  const [busy, setBusy] = useState<'merge' | 'discard' | 'check' | 'rebase' | null>(null);
+  const [mergeCheckNotice, setMergeCheckNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState('');
   const [cleanup, setCleanup] = useState(defaultCleanup);
@@ -752,6 +753,43 @@ export function DiffViewer({
     }
   }
 
+  async function handleCheckMerge() {
+    setBusy('check');
+    setError(null);
+    setMergeCheckNotice(null);
+    try {
+      const res = await api.checkSessionMerge(session.id);
+      if (res.clean && !res.target_dirty) {
+        setMergeCheckNotice({ ok: true, text: 'Clean merge — no conflicts detected.' });
+      } else if (res.conflicts && res.conflicts.length > 0) {
+        setMergeCheckNotice({ ok: false, text: `Conflicts: ${res.conflicts.join(', ')}` });
+      } else if (res.target_dirty) {
+        setMergeCheckNotice({ ok: false, text: 'Target repo has uncommitted changes.' });
+      } else {
+        setMergeCheckNotice({ ok: false, text: 'Merge may conflict.' });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to check merge status');
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRebase() {
+    setBusy('rebase');
+    setError(null);
+    setMergeCheckNotice(null);
+    try {
+      await api.rebaseSession(session.id);
+      setMergeCheckNotice({ ok: true, text: 'Rebased cleanly onto target branch.' });
+      await loadDiff({ silent: true });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to rebase session');
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleMerge() {
     setBusy('merge');
     setError(null);
@@ -887,6 +925,26 @@ export function DiffViewer({
               <Button
                 variant="outline"
                 size="sm"
+                onClick={() => void handleCheckMerge()}
+                disabled={busy !== null}
+                title="Zero-touch conflict check (git merge-tree)"
+              >
+                {busy === 'check' ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                Check
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleRebase()}
+                disabled={busy !== null || isBusy}
+                title="Rebase worktree branch onto target branch"
+              >
+                {busy === 'rebase' ? <Loader2 className="size-3.5 animate-spin" /> : null}
+                Rebase
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
                 onClick={() => setConfirmDiscard(true)}
                 disabled={busy !== null}
                 className="hover:text-destructive"
@@ -917,6 +975,23 @@ export function DiffViewer({
           )}
         </div>
       </div>
+      {mergeCheckNotice && (
+        <div
+          className={cn(
+            'flex items-center justify-between border-b border-border px-4 py-1.5 text-xs',
+            mergeCheckNotice.ok ? 'bg-success/10 text-success' : 'bg-warning/10 text-warning',
+          )}
+        >
+          <span>{mergeCheckNotice.text}</span>
+          <button
+            type="button"
+            onClick={() => setMergeCheckNotice(null)}
+            className="cursor-pointer opacity-70 hover:opacity-100"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Queued review comments bar */}
       {comments.length > 0 && !isBusy && (

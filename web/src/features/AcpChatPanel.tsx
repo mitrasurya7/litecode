@@ -426,6 +426,8 @@ export function AcpChatPanel({
   const turnRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const seqRef = useRef(0);
+  const lastServerSeqRef = useRef(0);
+  const [visibleBlocks, setVisibleBlocks] = useState(80);
   const turnStartRef = useRef<number | null>(null);
   const lastSessionIdRef = useRef<string | null>(null);
   const forceConnectRef = useRef(false);
@@ -491,6 +493,8 @@ export function AcpChatPanel({
       setModes([]);
       setCurrentMode('');
       seqRef.current = 0;
+      lastServerSeqRef.current = 0;
+      setVisibleBlocks(80);
       turnStartRef.current = null;
       btwAbortRef.current?.abort();
       btwAbortRef.current = null;
@@ -526,7 +530,11 @@ export function AcpChatPanel({
     forceConnectRef.current = false;
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
+    const sinceSeq = !sessionChanged && lastServerSeqRef.current > 0 ? lastServerSeqRef.current : 0;
+    const url =
+      sinceSeq > 0
+        ? `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream?since_seq=${sinceSeq}`
+        : `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
     setConnState('connecting');
 
     let opened = false;
@@ -576,12 +584,23 @@ export function AcpChatPanel({
       }
       if (ev.type === 'snapshot_done') {
         replaying = false;
-        const committed =
-          agentStatusRef.current === 'thinking'
-            ? replayItems
-            : settleTools(replayItems, 'completed');
+        if (sinceSeq > 0) {
+          if (replayItems.length > 0) {
+            setItems((prev) => {
+              const merged = [...prev, ...replayItems];
+              return agentStatusRef.current === 'thinking'
+                ? merged
+                : settleTools(merged, 'completed');
+            });
+          }
+        } else {
+          const committed =
+            agentStatusRef.current === 'thinking'
+              ? replayItems
+              : settleTools(replayItems, 'completed');
+          setItems(committed);
+        }
         replayItems = [];
-        setItems(committed);
         if (agentStatusRef.current === 'thinking' && turnStartRef.current === null) {
           turnStartRef.current = Date.now();
           setElapsedSec(0);
@@ -658,6 +677,10 @@ export function AcpChatPanel({
           ws.send(JSON.stringify({ type: 'prompt', text: next.text }));
         }
         return;
+      }
+      if (typeof ev.seq === 'number' && ev.seq > 0) {
+        if (ev.seq <= lastServerSeqRef.current) return;
+        lastServerSeqRef.current = ev.seq;
       }
       const seq = ++seqRef.current;
       if (
@@ -810,6 +833,99 @@ export function AcpChatPanel({
       return `${prev}${sep}${quotedBlock}`;
     });
     setComposerFocusNonce((n) => n + 1);
+  }
+
+  function jumpToQuotedText(quote: string, userBlockKey: string) {
+    const normalize = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+    const needle = normalize(quote);
+    if (!needle) return;
+    const shortNeedle = needle.length > 48 ? needle.slice(0, 48).trim() : needle;
+    const firstLine = normalize(quote.split('\n').find((l) => l.trim().length > 0) ?? '');
+
+    const matchesText = (raw: string) => {
+      const hay = normalize(raw);
+      return (
+        hay.includes(needle) ||
+        (shortNeedle.length >= 6 && hay.includes(shortNeedle)) ||
+        (firstLine.length >= 6 && hay.includes(firstLine))
+      );
+    };
+
+    const flashEl = (target: HTMLElement) => {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const prevOutline = target.style.outline;
+      const prevBg = target.style.backgroundColor;
+      const prevRadius = target.style.borderRadius;
+      const prevTransition = target.style.transition;
+      target.style.transition = 'background-color 250ms ease, outline-color 250ms ease';
+      target.style.outline = '1px solid rgba(56, 189, 248, 0.7)';
+      target.style.backgroundColor = 'rgba(56, 189, 248, 0.14)';
+      target.style.borderRadius = target.style.borderRadius || '6px';
+      window.setTimeout(() => {
+        target.style.outline = prevOutline;
+        target.style.backgroundColor = prevBg;
+        target.style.borderRadius = prevRadius;
+        target.style.transition = prevTransition;
+      }, 1800);
+    };
+
+    const userIdx = blocks.findIndex((b) => b.key === userBlockKey);
+    const searchStart = userIdx >= 0 ? userIdx - 1 : blocks.length - 1;
+    let matchIdx = -1;
+    for (let i = searchStart; i >= 0; i--) {
+      const b = blocks[i];
+      if (b.kind !== 'assistant' && b.kind !== 'user' && b.kind !== 'error') continue;
+      if (matchesText(b.text)) {
+        matchIdx = i;
+        break;
+      }
+    }
+
+    const highlightTarget = (blockKey: string) => {
+      const root = scrollRef.current;
+      if (!root) return;
+      const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(blockKey)
+        : blockKey.replace(/["\\]/g, '\\$&');
+      const blockEl = root.querySelector<HTMLElement>(`[data-block-key="${escaped}"]`);
+      if (!blockEl) return;
+
+      // Prefer the deepest semantic element containing the quoted text so we jump to the exact line/paragraph.
+      const candidates = blockEl.querySelectorAll<HTMLElement>('p, li, pre, code, blockquote, h1, h2, h3, h4, td, tr, div');
+      let target: HTMLElement = blockEl;
+      for (const el of candidates) {
+        if (matchesText(el.textContent ?? '')) {
+          target = el;
+        }
+      }
+      flashEl(target);
+    };
+
+    if (matchIdx >= 0) {
+      const matchKey = blocks[matchIdx].key;
+      if (matchIdx < hiddenBlockCount) {
+        setVisibleBlocks((prev) => Math.max(prev, blocks.length - matchIdx + 5));
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => highlightTarget(matchKey));
+        });
+      } else {
+        highlightTarget(matchKey);
+      }
+      return;
+    }
+
+    // Fallback: scan rendered selectable DOM nodes (handles stripped Markdown formatting).
+    const root = scrollRef.current;
+    if (!root) return;
+    const nodes = root.querySelectorAll<HTMLElement>(
+      '[data-chat-selectable="assistant"] p, [data-chat-selectable="assistant"] li, [data-chat-selectable="assistant"] pre, [data-chat-selectable="assistant"] blockquote, [data-chat-selectable="user"]',
+    );
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      if (matchesText(nodes[i].textContent ?? '')) {
+        flashEl(nodes[i]);
+        break;
+      }
+    }
   }
 
   async function askBtw(question: string) {
@@ -1353,6 +1469,8 @@ export function AcpChatPanel({
   }, [lightboxImage]);
 
   const blocks = groupActivity(items);
+  const hiddenBlockCount = Math.max(0, blocks.length - visibleBlocks);
+  const renderedBlocks = hiddenBlockCount > 0 ? blocks.slice(hiddenBlockCount) : blocks;
   const turns = extractTurns(items);
   const lastBlock = blocks[blocks.length - 1];
 
@@ -1463,7 +1581,17 @@ export function AcpChatPanel({
             </p>
           )}
 
-          {blocks.map((block) => {
+          {hiddenBlockCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setVisibleBlocks((n) => n + 80)}
+              className="mx-auto rounded-full border border-border bg-card px-3 py-1 text-[11.5px] font-medium text-muted-foreground transition hover:border-foreground/30 hover:text-foreground"
+            >
+              Load earlier messages ({hiddenBlockCount} hidden)
+            </button>
+          )}
+
+          {renderedBlocks.map((block) => {
             if (block.kind === 'activity') {
               const isLive =
                 isWorking &&
@@ -1494,6 +1622,7 @@ export function AcpChatPanel({
               return (
                 <div
                   key={item.key}
+                  data-block-key={item.key}
                   ref={(el) => {
                     if (el) turnRefs.current.set(item.key, el);
                     else turnRefs.current.delete(item.key);
@@ -1534,7 +1663,12 @@ export function AcpChatPanel({
                       >
                         {quotedUser ? (
                           <>
-                            <div className="mb-2 rounded-r-md border-l-2 border-info/70 bg-background/55 px-2.5 py-1.5 text-xs text-muted-foreground">
+                            <button
+                              type="button"
+                              onClick={() => jumpToQuotedText(quotedUser.quote, item.key)}
+                              title="Jump to quoted text"
+                              className="mb-2 block w-full cursor-pointer rounded-r-md border-l-2 border-info/70 bg-background/55 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition hover:border-info hover:bg-background/85 hover:text-foreground"
+                            >
                               <div className="mb-0.5 flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-info/90">
                                 <Quote className="size-2.5" />
                                 <span>Quoted</span>
@@ -1542,7 +1676,7 @@ export function AcpChatPanel({
                               <p className="max-h-32 overflow-y-auto whitespace-pre-wrap leading-snug">
                                 {quotedUser.quote}
                               </p>
-                            </div>
+                            </button>
                             <div className="whitespace-pre-wrap">
                               {renderUserTextWithImageRefs(quotedUser.body, userImages, (img) => {
                                 setLightboxZoomed(false);
@@ -1581,7 +1715,7 @@ export function AcpChatPanel({
               const { cleanText, tasks: spawnTasks } = parseSpawnProposals(item.text, subRepos);
               const questions = isLastAssistant && spawnTasks.length === 0 ? parseQuestions(cleanText) : [];
               return (
-                <div key={item.key} className="group flex flex-col gap-1">
+                <div key={item.key} data-block-key={item.key} className="group flex flex-col gap-1">
                   {cleanText && (
                     <div data-chat-selectable="assistant">
                       <MarkdownMessage

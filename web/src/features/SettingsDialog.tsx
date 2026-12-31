@@ -12,7 +12,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import type { LiteCodePrefs, ThemeMode } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, PairedDevice, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
 
 export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'worktrees' | 'keybindings' | 'about';
 
@@ -589,7 +589,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.2.2';
+  const currentVersion = status?.current_version || '0.2.3';
 
   return (
     <div className="space-y-4 text-[13px]">
@@ -1634,18 +1634,54 @@ function RemotePairingSection() {
   const [tsBusy, setTsBusy] = useState(false);
   const [copied, setCopied] = useState<'token' | 'payload' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [devices, setDevices] = useState<PairedDevice[]>([]);
+  const [deviceName, setDeviceName] = useState('');
+  const [deviceBusy, setDeviceBusy] = useState(false);
+  const [newDeviceToken, setNewDeviceToken] = useState<{ name: string; token: string } | null>(null);
 
   const load = async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.getRemotePairing();
+      const [data, list] = await Promise.all([
+        api.getRemotePairing(),
+        api.listPairedDevices().catch(() => [] as PairedDevice[]),
+      ]);
       setInfo(data);
+      setDevices(list);
       setUrlInput(data.url ?? data.lan_url ?? data.tailscale_url ?? '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load remote pairing status');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleAddDevice = async () => {
+    setDeviceBusy(true);
+    setError(null);
+    try {
+      const res = await api.createPairedDevice(deviceName.trim() || 'Phone / Tablet');
+      setDevices((prev) => [res.device, ...prev]);
+      setNewDeviceToken({ name: res.device.name, token: res.token });
+      setDeviceName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create paired device');
+    } finally {
+      setDeviceBusy(false);
+    }
+  };
+
+  const handleRevokeDevice = async (id: string) => {
+    setDeviceBusy(true);
+    setError(null);
+    try {
+      await api.deletePairedDevice(id);
+      setDevices((prev) => prev.filter((d) => d.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke device');
+    } finally {
+      setDeviceBusy(false);
     }
   };
 
@@ -1922,6 +1958,68 @@ function RemotePairingSection() {
           </div>
         </div>
       )}
+
+      <div className="space-y-3 rounded-lg border border-border bg-secondary/20 p-4">
+        <div>
+          <p className="text-[13px] font-medium">Paired Devices</p>
+          <p className="text-xs text-muted-foreground">
+            Issue per-device Bearer tokens stored as SHA-256 hashes and revoke them individually.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            value={deviceName}
+            onChange={(e) => setDeviceName(e.target.value)}
+            placeholder="Device name (e.g. Pixel 9)"
+            className="h-8 max-w-xs text-xs"
+          />
+          <Button size="sm" variant="outline" onClick={() => void handleAddDevice()} disabled={deviceBusy}>
+            {deviceBusy ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Add device
+          </Button>
+        </div>
+        {newDeviceToken && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-info/40 bg-info/10 px-3 py-2 text-xs">
+            <span className="truncate font-mono">
+              <strong>{newDeviceToken.name}:</strong> {newDeviceToken.token}
+            </span>
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => void copyText('token', newDeviceToken.token)}
+            >
+              {copied === 'token' ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
+              Copy
+            </Button>
+          </div>
+        )}
+        {devices.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No per-device tokens paired yet.</p>
+        ) : (
+          <div className="divide-y divide-border rounded-md border border-border bg-background/60">
+            {devices.map((dev) => (
+              <div key={dev.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                <div className="min-w-0">
+                  <p className="truncate font-medium">{dev.name}</p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Added {new Date(dev.created_at).toLocaleDateString()}
+                    {dev.last_seen_at ? ` · Last seen ${new Date(dev.last_seen_at).toLocaleString()}` : ''}
+                  </p>
+                </div>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  className="hover:text-destructive"
+                  disabled={deviceBusy}
+                  onClick={() => void handleRevokeDevice(dev.id)}
+                >
+                  Revoke
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

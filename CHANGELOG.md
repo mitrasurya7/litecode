@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-31
+
+### Added
+
+- Content and symbol search endpoint (`GET /api/sessions/{id}/grep-files?q=&mode=text|symbols`) powered by `git grep` with symbol metadata extraction (`fn` / `type` / `var`).
+- Sidebar **Files** / **Text** / **Symbols** search mode toggle with click-to-jump and line highlight in the file viewer.
+- Floating `Ctrl/Cmd+F` in-file search bar (`Enter` / `Shift+Enter` navigation, `Esc` to close) and `Ctrl/Cmd+Shift+F` shortcut to jump straight to **Text** search.
+- Lightweight symbol autocomplete in file viewer edit mode combining local draft declarations and repo symbols (`Tab`/`Enter` auto-insert, `Ctrl+Space` manual trigger).
+
 ## [0.2.2] - 2026-12-31
 
 ### Added
@@ -151,7 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/mitrasurya7/litecode/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/mitrasurya7/litecode/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/mitrasurya7/litecode/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/mitrasurya7/litecode/compare/v0.1.9...v0.2.0

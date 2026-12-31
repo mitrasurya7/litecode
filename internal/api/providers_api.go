@@ -87,17 +87,34 @@ type customProviderView struct {
 	Name       string    `json:"name"`
 	BaseURL    string    `json:"base_url"`
 	Model      string    `json:"model"`
+	Category   string    `json:"category"`
 	HasAPIKey  bool      `json:"has_api_key"`
 	APIKeyHint string    `json:"api_key_hint"`
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+func normalizeProviderCategory(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "custom":
+		return "custom", nil
+	case "other":
+		return "other", nil
+	default:
+		return "", errors.New("category must be 'custom' or 'other'")
+	}
+}
+
 func toCustomProviderView(p db.CustomProvider) customProviderView {
+	cat := p.Category
+	if cat != "other" {
+		cat = "custom"
+	}
 	return customProviderView{
 		ID:         p.ID,
 		Name:       p.Name,
 		BaseURL:    p.BaseURL,
 		Model:      p.Model,
+		Category:   cat,
 		HasAPIKey:  p.APIKey != "",
 		APIKeyHint: maskAPIKey(p.APIKey),
 		CreatedAt:  p.CreatedAt,
@@ -127,10 +144,11 @@ func validateBaseURL(raw string) (string, error) {
 }
 
 type createCustomProviderRequest struct {
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	APIKey  string `json:"api_key"`
-	Model   string `json:"model"`
+	Name     string `json:"name"`
+	BaseURL  string `json:"base_url"`
+	APIKey   string `json:"api_key"`
+	Model    string `json:"model"`
+	Category string `json:"category"`
 }
 
 func (s *Server) handleListCustomProviders(w http.ResponseWriter, r *http.Request) {
@@ -163,14 +181,20 @@ func (s *Server) handleCreateCustomProvider(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	category, err := normalizeProviderCategory(req.Category)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	id := newID()
 	created, err := s.store.CreateCustomProvider(r.Context(), db.CustomProvider{
-		ID:      id,
-		Name:    name,
-		BaseURL: baseURL,
-		APIKey:  strings.TrimSpace(req.APIKey),
-		Model:   model,
+		ID:       id,
+		Name:     name,
+		BaseURL:  baseURL,
+		APIKey:   strings.TrimSpace(req.APIKey),
+		Model:    model,
+		Category: category,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -192,10 +216,11 @@ func (s *Server) handleUpdateCustomProvider(w http.ResponseWriter, r *http.Reque
 	}
 
 	var req struct {
-		Name    string  `json:"name"`
-		BaseURL string  `json:"base_url"`
-		APIKey  *string `json:"api_key"`
-		Model   *string `json:"model"`
+		Name     string  `json:"name"`
+		BaseURL  string  `json:"base_url"`
+		APIKey   *string `json:"api_key"`
+		Model    *string `json:"model"`
+		Category *string `json:"category"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
@@ -220,13 +245,22 @@ func (s *Server) handleUpdateCustomProvider(w http.ResponseWriter, r *http.Reque
 	if req.Model != nil {
 		model = strings.TrimSpace(*req.Model)
 	}
+	category := existing.Category
+	if req.Category != nil {
+		category, err = normalizeProviderCategory(*req.Category)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 
 	updated, err := s.store.UpdateCustomProvider(r.Context(), db.CustomProvider{
-		ID:      id,
-		Name:    name,
-		BaseURL: baseURL,
-		APIKey:  apiKey,
-		Model:   model,
+		ID:       id,
+		Name:     name,
+		BaseURL:  baseURL,
+		APIKey:   apiKey,
+		Model:    model,
+		Category: category,
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

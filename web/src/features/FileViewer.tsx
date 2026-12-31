@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   Code2,
   Copy,
   Download,
@@ -14,6 +16,7 @@ import {
   Plus,
   RefreshCw,
   Save,
+  Search,
   WrapText,
   X,
 } from 'lucide-react';
@@ -24,7 +27,7 @@ import { OpenInIDEMenu } from '../components/OpenInIDEMenu';
 import { Button } from '../components/ui/button';
 import { getLang, highlightLine, isImageFile } from '../lib/highlight';
 import { cn } from '../lib/utils';
-import type { Session, SessionFileResponse } from '../types/api';
+import type { FileSearchMode, Session, SessionFileResponse } from '../types/api';
 import { WorktreeFileTree } from './WorktreeFileTree';
 
 interface FileViewerProps {
@@ -43,6 +46,52 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+interface CompletionItem {
+  label: string;
+  kind: 'fn' | 'type' | 'var';
+  source: string;
+}
+
+const LOCAL_SYMBOL_RE =
+  /^\s*(?:export\s+(?:default\s+)?)?(?:pub(?:\([^)]+\))?\s+)?(?:async\s+)?(func|function|def|fn|class|struct|interface|type|enum|trait|const|let)\s+(?:\([^)]+\)\s+)?([A-Za-z_][A-Za-z0-9_]*)/;
+
+function extractLocalSymbols(content: string): CompletionItem[] {
+  const seen = new Set<string>();
+  const items: CompletionItem[] = [];
+  for (const line of content.split(/\r?\n/)) {
+    const m = LOCAL_SYMBOL_RE.exec(line);
+    if (!m) continue;
+    const kw = m[1].toLowerCase();
+    const label = m[2];
+    if (seen.has(label)) continue;
+    seen.add(label);
+    let kind: CompletionItem['kind'] = 'var';
+    if (kw === 'func' || kw === 'function' || kw === 'def' || kw === 'fn') {
+      kind = 'fn';
+    } else if (
+      kw === 'class' ||
+      kw === 'struct' ||
+      kw === 'interface' ||
+      kw === 'type' ||
+      kw === 'enum' ||
+      kw === 'trait'
+    ) {
+      kind = 'type';
+    } else if (line.includes('=>') || line.includes('function(') || line.includes('function ')) {
+      kind = 'fn';
+    }
+    items.push({ label, kind, source: 'file' });
+  }
+  return items;
+}
+
+function getWordPrefixAtCursor(text: string, cursorPos: number): { prefix: string; start: number } {
+  const before = text.slice(0, cursorPos);
+  const m = /([A-Za-z_][A-Za-z0-9_]*)$/.exec(before);
+  if (!m) return { prefix: '', start: cursorPos };
+  return { prefix: m[1], start: cursorPos - m[1].length };
 }
 
 // Track fenced code blocks inside Markdown files so bash/ts/go/text blocks highlight properly.
@@ -84,12 +133,28 @@ export function FileViewer({
   const [openTabs, setOpenTabs] = useState<string[]>([path]);
   const [treeOpen, setTreeOpen] = useState(true);
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchMode, setSearchMode] = useState<FileSearchMode>('files');
   const [refreshKey, setRefreshKey] = useState(0);
   const [wordWrap, setWordWrap] = useState(false);
   const [mdPreview, setMdPreview] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState('');
+  const [findIdx, setFindIdx] = useState(0);
+  const [highlightedLine, setHighlightedLine] = useState<number | null>(null);
+  const [compPrefix, setCompPrefix] = useState('');
+  const [compStart, setCompStart] = useState(0);
+  const [compCursor, setCompCursor] = useState(0);
+  const [compOpen, setCompOpen] = useState(false);
+  const [compIndex, setCompIndex] = useState(0);
+  const [remoteSymbols, setRemoteSymbols] = useState<CompletionItem[]>([]);
+  const viewerRef = useRef<HTMLDivElement | null>(null);
+  const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const activeTabRef = useRef<HTMLDivElement | null>(null);
+  const pendingLineRef = useRef<number | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const isImage = isImageFile(path);
   const lang = getLang(path);
@@ -201,10 +266,198 @@ export function FileViewer({
     return window.confirm('Discard unsaved changes?');
   }
 
+  const jumpToLine = useCallback((line: number) => {
+    const container = codeScrollRef.current;
+    if (!container) return false;
+    const el = container.querySelector<HTMLElement>(`[data-line="${line}"]`);
+    if (!el) return false;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    setHighlightedLine(line);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedLine(null);
+      highlightTimerRef.current = null;
+    }, 1800);
+    return true;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingLineRef.current || !data || data.binary || isImage || mdPreview) return;
+    const target = pendingLineRef.current;
+    const raf = window.requestAnimationFrame(() => {
+      if (jumpToLine(target)) {
+        pendingLineRef.current = null;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [data, path, isImage, mdPreview, jumpToLine]);
+
   function handleSelectFile(nextPath: string) {
     if (nextPath === path) return;
     if (!confirmDiscard()) return;
     onSelectPath(nextPath);
+  }
+
+  function handleSelectMatch(nextPath: string, line: number) {
+    if (nextPath === path) {
+      setMdPreview(false);
+      if (!jumpToLine(line)) {
+        pendingLineRef.current = line;
+      }
+      return;
+    }
+    if (!confirmDiscard()) return;
+    pendingLineRef.current = line;
+    onSelectPath(nextPath);
+  }
+
+  // Ctrl/Cmd+F for in-file find; Ctrl/Cmd+Shift+F for workspace text search.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'f') return;
+      const active = document.activeElement;
+      const insideViewer =
+        !active || active === document.body || (viewerRef.current?.contains(active) ?? false);
+      if (!insideViewer) return;
+      e.preventDefault();
+      if (e.shiftKey) {
+        setTreeOpen(true);
+        setSearchMode('text');
+        window.setTimeout(() => searchInputRef.current?.focus(), 20);
+      } else {
+        setFindOpen(true);
+        setMdPreview(false);
+        window.setTimeout(() => findInputRef.current?.focus(), 10);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const findMatchLines = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!findOpen || !q) return [];
+    const source = isEditing ? draft : (data?.content ?? '');
+    if (!source) return [];
+    const lines = source.split(/\r?\n/);
+    const hits: number[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i].toLowerCase().includes(q)) hits.push(i + 1);
+    }
+    return hits;
+  }, [findOpen, findQuery, isEditing, draft, data]);
+
+  useEffect(() => {
+    if (findMatchLines.length === 0) {
+      setFindIdx(0);
+      return;
+    }
+    const clamped = findIdx % findMatchLines.length;
+    if (clamped !== findIdx) {
+      setFindIdx(clamped);
+      return;
+    }
+    jumpToLine(findMatchLines[clamped]);
+  }, [findMatchLines, findIdx, jumpToLine]);
+
+  const localSymbols = useMemo(() => {
+    if (!isEditing) return [];
+    return extractLocalSymbols(draft);
+  }, [isEditing, draft]);
+
+  useEffect(() => {
+    if (!isEditing || !compOpen || compPrefix.length < 2) {
+      setRemoteSymbols([]);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void api
+        .grepSessionFiles(session.id, compPrefix, 'symbols')
+        .then((res) => {
+          if (cancelled) return;
+          const mapped: CompletionItem[] = [];
+          const seen = new Set<string>();
+          for (const m of res.matches ?? []) {
+            if (!m.symbol || seen.has(m.symbol)) continue;
+            seen.add(m.symbol);
+            mapped.push({
+              label: m.symbol,
+              kind: m.kind ?? 'var',
+              source: m.path.split('/').pop() || m.path,
+            });
+          }
+          setRemoteSymbols(mapped);
+        })
+        .catch(() => {
+          if (!cancelled) setRemoteSymbols([]);
+        });
+    }, 140);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [isEditing, compOpen, compPrefix, session.id]);
+
+  const completionItems = useMemo(() => {
+    if (!isEditing || !compOpen || !compPrefix) return [];
+    const pl = compPrefix.toLowerCase();
+    const seen = new Set<string>();
+    const out: CompletionItem[] = [];
+    for (const item of [...localSymbols, ...remoteSymbols]) {
+      if (item.label === compPrefix) continue;
+      if (!item.label.toLowerCase().includes(pl)) continue;
+      if (seen.has(item.label)) continue;
+      seen.add(item.label);
+      out.push(item);
+      if (out.length >= 8) break;
+    }
+    out.sort((a, b) => {
+      const aStarts = a.label.toLowerCase().startsWith(pl) ? 0 : 1;
+      const bStarts = b.label.toLowerCase().startsWith(pl) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return a.label.localeCompare(b.label);
+    });
+    return out;
+  }, [isEditing, compOpen, compPrefix, localSymbols, remoteSymbols]);
+
+  function updateCompletionFromInput(value: string, cursorPos: number, force = false) {
+    const { prefix, start } = getWordPrefixAtCursor(value, cursorPos);
+    if (force ? prefix.length >= 1 : prefix.length >= 2) {
+      setCompPrefix(prefix);
+      setCompStart(start);
+      setCompCursor(cursorPos);
+      setCompIndex(0);
+      setCompOpen(true);
+    } else {
+      setCompOpen(false);
+    }
+  }
+
+  function applyCompletion(item: CompletionItem) {
+    const nextChar = draft[compCursor] ?? '';
+    const appendParens = item.kind === 'fn' && nextChar !== '(';
+    const inserted = appendParens ? `${item.label}()` : item.label;
+    const nextDraft = draft.slice(0, compStart) + inserted + draft.slice(compCursor);
+    const nextPos = compStart + item.label.length + (appendParens ? 1 : 0);
+    setDraft(nextDraft);
+    setCompOpen(false);
+    window.requestAnimationFrame(() => {
+      const el = editorRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextPos, nextPos);
+    });
   }
 
   function handleCloseViewer() {
@@ -292,7 +545,7 @@ export function FileViewer({
   const fullAbsPath = `${session.worktree_path.replace(/\/$/, '')}/${path}`;
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-background">
+    <div ref={viewerRef} className="flex min-h-0 flex-1 flex-col bg-background">
       {/* Top Tab Bar */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border px-2">
         <div
@@ -607,7 +860,66 @@ export function FileViewer({
             </div>
           )}
 
-          <div className="min-h-0 flex-1 overflow-auto">
+          <div ref={codeScrollRef} className="relative min-h-0 flex-1 overflow-auto">
+            {findOpen && !isImage && (
+              <div className="sticky top-2 z-20 ml-auto mr-3 flex w-fit items-center gap-1 rounded-md border border-border bg-popover/95 px-2 py-1 shadow-md backdrop-blur">
+                <Search className="size-3 text-muted-foreground" />
+                <input
+                  ref={findInputRef}
+                  value={findQuery}
+                  onChange={(e) => {
+                    setFindQuery(e.target.value);
+                    setFindIdx(0);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setFindOpen(false);
+                    } else if (e.key === 'Enter' && findMatchLines.length > 0) {
+                      e.preventDefault();
+                      setFindIdx((i) =>
+                        e.shiftKey
+                          ? (i - 1 + findMatchLines.length) % findMatchLines.length
+                          : (i + 1) % findMatchLines.length,
+                      );
+                    }
+                  }}
+                  placeholder="Find in file"
+                  className="w-40 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                />
+                <span className="min-w-[38px] text-center font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {findMatchLines.length === 0 ? '0/0' : `${findIdx + 1}/${findMatchLines.length}`}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="Previous match (Shift+Enter)"
+                  disabled={findMatchLines.length === 0}
+                  onClick={() =>
+                    setFindIdx((i) => (i - 1 + findMatchLines.length) % findMatchLines.length)
+                  }
+                >
+                  <ChevronUp className="size-3" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="Next match (Enter)"
+                  disabled={findMatchLines.length === 0}
+                  onClick={() => setFindIdx((i) => (i + 1) % findMatchLines.length)}
+                >
+                  <ChevronDown className="size-3" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  title="Close find (Esc)"
+                  onClick={() => setFindOpen(false)}
+                >
+                  <X className="size-3" />
+                </Button>
+              </div>
+            )}
             {isImage ? (
               <div
                 className="flex min-h-full items-center justify-center p-6"
@@ -665,21 +977,35 @@ export function FileViewer({
                   aria-hidden={isEditing || undefined}
                   className={cn('py-2', isEditing && 'pointer-events-none select-none')}
                 >
-                  {(isEditing ? draftLines : renderedLines).map((node, i) => (
-                    <div key={i} className={cn('flex', !isEditing && 'hover:bg-accent/25')}>
-                      <span className="w-12 shrink-0 select-none pl-1 pr-3 text-right text-[11px] leading-[20px] tabular-nums text-muted-foreground/45">
-                        {i + 1}
-                      </span>
-                      <span
+                  {(isEditing ? draftLines : renderedLines).map((node, i) => {
+                    const lineNum = i + 1;
+                    const isHighlighted = highlightedLine === lineNum;
+                    const isFindHit = findOpen && findQuery.trim() !== '' && findMatchLines.includes(lineNum);
+                    return (
+                      <div
+                        key={i}
+                        data-line={lineNum}
                         className={cn(
-                          'pl-1 pr-6 text-foreground/90',
-                          wordWrap ? 'min-w-0 flex-1 whitespace-pre-wrap break-words' : 'whitespace-pre',
+                          'flex transition-colors duration-300',
+                          !isEditing && 'hover:bg-accent/25',
+                          isFindHit && 'bg-amber-500/10',
+                          isHighlighted && 'bg-sky-500/20',
                         )}
                       >
-                        {node}
-                      </span>
-                    </div>
-                  ))}
+                        <span className="w-12 shrink-0 select-none pl-1 pr-3 text-right text-[11px] leading-[20px] tabular-nums text-muted-foreground/45">
+                          {lineNum}
+                        </span>
+                        <span
+                          className={cn(
+                            'pl-1 pr-6 text-foreground/90',
+                            wordWrap ? 'min-w-0 flex-1 whitespace-pre-wrap break-words' : 'whitespace-pre',
+                          )}
+                        >
+                          {node}
+                        </span>
+                      </div>
+                    );
+                  })}
                 </div>
                 {isEditing && (
                   <textarea
@@ -687,12 +1013,47 @@ export function FileViewer({
                     aria-label={`Edit ${path}`}
                     value={draft}
                     wrap={wordWrap ? 'soft' : 'off'}
-                    onChange={(e) => setDraft(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setDraft(next);
+                      updateCompletionFromInput(next, e.target.selectionStart ?? next.length);
+                    }}
                     onKeyDown={(e) => {
                       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
                         e.preventDefault();
                         void handleSave();
+                        return;
                       }
+                      if (e.ctrlKey && e.code === 'Space') {
+                        e.preventDefault();
+                        updateCompletionFromInput(draft, e.currentTarget.selectionStart ?? draft.length, true);
+                        return;
+                      }
+                      if (compOpen && completionItems.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setCompIndex((i) => (i + 1) % completionItems.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setCompIndex((i) => (i - 1 + completionItems.length) % completionItems.length);
+                          return;
+                        }
+                        if (e.key === 'Tab' || e.key === 'Enter') {
+                          e.preventDefault();
+                          applyCompletion(completionItems[compIndex] ?? completionItems[0]);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setCompOpen(false);
+                          return;
+                        }
+                      }
+                    }}
+                    onBlur={() => {
+                      window.setTimeout(() => setCompOpen(false), 120);
                     }}
                     spellCheck={false}
                     className={cn(
@@ -701,6 +1062,42 @@ export function FileViewer({
                     )}
                   />
                 )}
+              </div>
+            )}
+            {isEditing && compOpen && completionItems.length > 0 && (
+              <div className="sticky bottom-2 z-20 ml-12 w-72 max-w-[calc(100%-3.5rem)] rounded-md border border-border bg-popover/95 p-1 shadow-lg backdrop-blur">
+                {completionItems.map((item, idx) => (
+                  <button
+                    key={`${item.label}:${item.source}`}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applyCompletion(item);
+                    }}
+                    className={cn(
+                      'flex w-full cursor-pointer items-center gap-2 rounded px-2 py-1 text-left text-xs transition-colors',
+                      idx === compIndex ? 'bg-accent text-foreground' : 'text-muted-foreground hover:bg-accent/50',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'shrink-0 rounded px-1 py-px font-mono text-[9px] font-medium uppercase',
+                        item.kind === 'fn'
+                          ? 'bg-sky-500/15 text-sky-400'
+                          : item.kind === 'type'
+                            ? 'bg-amber-500/15 text-amber-400'
+                            : 'bg-emerald-500/15 text-emerald-400',
+                      )}
+                    >
+                      {item.kind}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-mono">
+                      {item.label}
+                      {item.kind === 'fn' ? '()' : ''}
+                    </span>
+                    <span className="shrink-0 truncate text-[10px] text-muted-foreground/70">{item.source}</span>
+                  </button>
+                ))}
               </div>
             )}
           </div>
@@ -728,7 +1125,13 @@ export function FileViewer({
                 ref={searchInputRef}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search files"
+                placeholder={
+                  searchMode === 'symbols'
+                    ? 'Search symbols'
+                    : searchMode === 'text'
+                      ? 'Search text'
+                      : 'Search files'
+                }
                 className="min-w-0 flex-1 bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
               />
               {searchQuery && (
@@ -737,11 +1140,30 @@ export function FileViewer({
                 </Button>
               )}
             </div>
+            <div className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-1">
+              {(['files', 'text', 'symbols'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setSearchMode(mode)}
+                  className={cn(
+                    'flex-1 cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-medium capitalize transition-colors',
+                    searchMode === mode
+                      ? 'bg-accent text-foreground'
+                      : 'text-muted-foreground hover:bg-accent/40 hover:text-foreground',
+                  )}
+                >
+                  {mode}
+                </button>
+              ))}
+            </div>
             <WorktreeFileTree
               sessionId={session.id}
               selectedPath={path}
               onSelectFile={handleSelectFile}
+              onSelectMatch={handleSelectMatch}
               searchQuery={searchQuery}
+              searchMode={searchMode}
               hideHeader
               refreshKey={refreshKey}
             />
