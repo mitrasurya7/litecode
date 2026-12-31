@@ -344,7 +344,7 @@ func (s *Server) handleSessionGrepFiles(w http.ResponseWriter, r *http.Request) 
 	args := []string{"-C", root, "grep", "-n", "-I", "--no-color", "-i", "--max-count=10"}
 	if mode == "symbols" {
 		escaped := regexp.QuoteMeta(q)
-		pattern := `^\s*(export\s+(default\s+)?)?(pub(\([^)]+\))?\s+)?(async\s+)?(func|function|def|fn|class|struct|interface|type|enum|trait|const|let)\s+(\([^)]+\)\s+)?[A-Za-z0-9_]*` + escaped
+		pattern := `^[[:space:]]*(export[[:space:]]+(default[[:space:]]+)?)?(pub(\([^)]+\))?[[:space:]]+)?(async[[:space:]]+)?(func|function|def|fn|class|struct|interface|type|enum|trait|const|let)[[:space:]]+(\([^)]+\)[[:space:]]+)?[A-Za-z0-9_]*` + escaped
 		args = append(args, "-E", "-e", pattern)
 	} else {
 		args = append(args, "-F", "-e", q)
