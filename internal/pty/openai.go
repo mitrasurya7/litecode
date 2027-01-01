@@ -22,6 +22,7 @@ import (
 const (
 	OpenAIAPICommandPrefix = "openai-api:"
 	maxOpenAIToolSteps     = 20
+	maxOpenAIToolStepsCap  = 200
 	maxOpenAIReadBytes     = 256 * 1024
 	maxOpenAICmdOutBytes   = 64 * 1024
 	maxOpenAIImageBytes    = 10 * 1024 * 1024
@@ -44,6 +45,18 @@ type OpenAIProviderConfig struct {
 	BaseURL string
 	APIKey  string
 	Model   string
+	// MaxToolSteps overrides the default per-turn tool-call limit when positive.
+	MaxToolSteps int
+}
+
+func effectiveOpenAIToolSteps(configured int) int {
+	if configured < 1 {
+		return maxOpenAIToolSteps
+	}
+	if configured > maxOpenAIToolStepsCap {
+		return maxOpenAIToolStepsCap
+	}
+	return configured
 }
 
 // IsOpenAIAPICommand returns true when command refers to a saved OpenAI-compatible provider.
@@ -786,7 +799,8 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 		return errors.New("no model configured for custom provider")
 	}
 
-	for step := 0; step < maxOpenAIToolSteps; step++ {
+	maxSteps := effectiveOpenAIToolSteps(p.openaiCfg.MaxToolSteps)
+	for step := 0; step < maxSteps; step++ {
 		p.mu.Lock()
 		msgsCopy := make([]openAIMessage, len(p.openaiMessages))
 		copy(msgsCopy, p.openaiMessages)
@@ -854,7 +868,7 @@ func (p *ACPProcess) openaiPromptTurn(userText string, timeout time.Duration) er
 			p.mu.Unlock()
 		}
 	}
-	return fmt.Errorf("exceeded maximum tool steps (%d)", maxOpenAIToolSteps)
+	return fmt.Errorf("exceeded maximum tool steps (%d)", maxSteps)
 }
 
 func (m *ACPManager) startOpenAISession(sessionID, workDir, command string, opts ACPStartOptions, onExit ExitHandler) (*ACPProcess, error) {

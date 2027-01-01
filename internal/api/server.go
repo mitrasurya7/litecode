@@ -107,12 +107,17 @@ func New(store *db.Store, ptyMgr *pty.Manager, staticHandler http.Handler) *Serv
 		if err != nil {
 			return pty.OpenAIProviderConfig{}, err
 		}
+		maxToolSteps := 0
+		if raw, settingErr := store.GetAppSetting(ctx, "openai_max_tool_steps"); settingErr == nil {
+			maxToolSteps, _ = strconv.Atoi(strings.TrimSpace(raw))
+		}
 		return pty.OpenAIProviderConfig{
-			ID:      cp.ID,
-			Name:    cp.Name,
-			BaseURL: cp.BaseURL,
-			APIKey:  cp.APIKey,
-			Model:   cp.Model,
+			ID:           cp.ID,
+			Name:         cp.Name,
+			BaseURL:      cp.BaseURL,
+			APIKey:       cp.APIKey,
+			Model:        cp.Model,
+			MaxToolSteps: maxToolSteps,
 		}, nil
 	})
 

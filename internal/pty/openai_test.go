@@ -30,6 +30,22 @@ func TestOpenAIAPICommandDetection(t *testing.T) {
 	}
 }
 
+func TestEffectiveOpenAIToolSteps(t *testing.T) {
+	for _, tc := range []struct {
+		configured int
+		want       int
+	}{
+		{0, 20},
+		{-1, 20},
+		{50, 50},
+		{999, 200},
+	} {
+		if got := effectiveOpenAIToolSteps(tc.configured); got != tc.want {
+			t.Fatalf("effectiveOpenAIToolSteps(%d) = %d, want %d", tc.configured, got, tc.want)
+		}
+	}
+}
+
 func TestResolveInWorkDir(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()

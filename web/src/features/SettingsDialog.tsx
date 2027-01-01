@@ -90,11 +90,31 @@ export function SettingsDialog({
   const [cssNotice, setCssNotice] = useState<string | null>(null);
   const [bgInput, setBgInput] = useState(() => (prefs.bgImage.startsWith('data:') ? '' : prefs.bgImage));
   const [bgError, setBgError] = useState<string | null>(null);
+  const [maxToolSteps, setMaxToolSteps] = useState('20');
+  const [savingMaxToolSteps, setSavingMaxToolSteps] = useState(false);
   const bgFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setBgInput(prefs.bgImage.startsWith('data:') ? '' : prefs.bgImage);
   }, [prefs.bgImage]);
+
+  useEffect(() => {
+    void api.getSettings().then((settings) => {
+      const value = settings.openai_max_tool_steps;
+      if (typeof value === 'number' && Number.isFinite(value)) setMaxToolSteps(String(value));
+    }).catch(() => {});
+  }, []);
+
+  const saveMaxToolSteps = async () => {
+    const value = Math.min(200, Math.max(1, Number.parseInt(maxToolSteps, 10) || 20));
+    setMaxToolSteps(String(value));
+    setSavingMaxToolSteps(true);
+    try {
+      await api.saveSettings({ openai_max_tool_steps: value });
+    } finally {
+      setSavingMaxToolSteps(false);
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -155,6 +175,25 @@ export function SettingsDialog({
                   {themeBtn('light', 'Light', <Sun className="size-3.5" />)}
                   {themeBtn('system', 'System', <Monitor className="size-3.5" />)}
                 </div>
+              </Field>
+              <Field
+                label="Maximum tool steps"
+                hint="Per-turn limit for OpenAI-compatible providers such as DeepSeek (1–200)."
+              >
+                <Input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={maxToolSteps}
+                  disabled={savingMaxToolSteps}
+                  onChange={(event) => setMaxToolSteps(event.target.value)}
+                  onBlur={() => void saveMaxToolSteps()}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void saveMaxToolSteps();
+                  }}
+                  className="w-20"
+                  aria-label="Maximum tool steps"
+                />
               </Field>
               <div className="border-b border-border py-3">
                 <div className="mb-2">
@@ -1180,7 +1219,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.3.0';
+  const currentVersion = status?.current_version || '0.3.1';
 
   return (
     <div className="space-y-4 text-[13px]">
