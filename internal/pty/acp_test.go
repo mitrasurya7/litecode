@@ -17,20 +17,8 @@ func TestIsACPCommand(t *testing.T) {
 	if !IsACPCommand("agy acp") {
 		t.Fatal("expected true for agy acp")
 	}
-	if !IsACPCommand("omp --mode=acp") {
-		t.Fatal("expected true for omp --mode=acp")
-	}
-	if !IsACPCommand("omp --mode acp") {
-		t.Fatal("expected true for omp --mode acp")
-	}
 	if !IsACPCommand("opencode acp") {
 		t.Fatal("expected true for opencode acp")
-	}
-	if IsACPCommand("omp --mode=text") {
-		t.Fatal("expected false for omp --mode=text")
-	}
-	if IsACPCommand("omp --mode") {
-		t.Fatal("expected false for omp --mode")
 	}
 	if IsACPCommand("agy --sandbox") {
 		t.Fatal("expected false for agy --sandbox")
@@ -47,11 +35,11 @@ for line in sys.stdin:
     m = msg.get("method")
     mid = msg.get("id")
     if m == "initialize":
-        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-omp"}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock-acp"}}}) + "\n")
         sys.stdout.flush()
     elif m == "session/new":
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
-            "sessionId":"sess-omp-1",
+            "sessionId":"sess-cfg-1",
             "configOptions":[
                 {"id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"},{"value":"plan","name":"Plan"}]},
                 {"id":"model","category":"model","currentValue":"m1","options":[{"value":"m1","name":"Model 1","description":"First"}]}
@@ -68,7 +56,7 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"error":{"code":-32603,"message":"Unknown ACP ext method: session/set_model"}}) + "\n")
         sys.stdout.flush()
 `
-	script := filepath.Join(t.TempDir(), "mock_omp_acp.py")
+	script := filepath.Join(t.TempDir(), "mock_cfg_acp.py")
 	if err := os.WriteFile(script, []byte(mock), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +64,7 @@ for line in sys.stdin:
 	mgr.SetHome(t.TempDir())
 	defer mgr.CloseAll()
 
-	proc, err := mgr.Start("omp-test", t.TempDir(), "python3 "+script, "", nil)
+	proc, err := mgr.Start("cfg-test", t.TempDir(), "python3 "+script, "", nil)
 	if err != nil {
 		t.Fatalf("start: %v", err)
 	}

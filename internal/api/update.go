@@ -28,7 +28,7 @@ import (
 
 // Version is the semantic version of this LiteCode build. Release builds
 // override it via -ldflags "-X litecode/internal/api.Version=x.y.z".
-var Version = "0.2.4"
+var Version = "0.3.0"
 
 // ReleasePublicKeyHex is an optional hex-encoded Ed25519 public key used to
 // verify checksums.txt.sig before applying self-updates. Release builds can

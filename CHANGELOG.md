@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- **Remote SSH hosts** management (`GET/POST/PUT/DELETE /api/remote/hosts`, test, bootstrap, connect/disconnect, reverse proxy, and active host selection) with AES-256-GCM encrypted `remote_token` storage (SQLite migration v7).
+- **Remote directory browser** (`GET /api/remote/hosts/{id}/ls`) using a POSIX `sh` listing loop with symlink-to-directory support, `~`/`~/...` expansion, `hidden_count` reporting, stale-response guarding, and a quick **Show hidden** action.
+- **SSH MCP tools** (`litecode_ssh_list_hosts`, `litecode_ssh_exec`, `litecode_ssh_read_file`, `litecode_ssh_write_file`) plus active SSH host context injection for local agents.
+- Persisted **spawn proposal states** (`spawn_proposal_states` table, SQLite migration v6, `GET/PUT /api/sessions/{id}/spawn-proposals`).
+- Native **Save File** dialog for downloads in the Linux desktop wrapper (`cmd/desktop/zoom_linux.go`).
+- Session permission status persistence (`UpdateSessionPermissionStatus`).
+
+### Changed
+
+- Removed the `omp` (Oh My Pi) provider integration and its bundled assets.
+- Improved **Add project** modal spacing and padding (`px-5 py-4`, `space-y-4`) and switched `useSessionStream` to use the shared `wsUrl` helper.
+- Automatically exclude `.litecode/` worktree paths via `.git/info/exclude`.
+
 ## [0.2.4] - 2026-12-31
 
 ### Added
@@ -174,7 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/mitrasurya7/litecode/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/mitrasurya7/litecode/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/mitrasurya7/litecode/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/mitrasurya7/litecode/compare/v0.2.1...v0.2.2

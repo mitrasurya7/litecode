@@ -69,7 +69,6 @@ type providerDef struct {
 
 var knownProviders = []providerDef{
 	{"agy", "Antigravity (agy)", "agy", "agy acp --stdio", "acp", "official", "", "-i", "~/.gemini", ".gemini", "agy acp --login", "Google", ""},
-	{"omp", "OMP (Oh My Pi)", "omp", "omp --mode=acp", "acp", "official", "Om", "", "~/.omp", ".omp", "omp", "OMP", "curl -fsSL https://omp.sh/install | sh"},
 	{"codex", "Codex", "codex", "codex app-server --stdio", "acp", "official", "Cx", "", "~/.codex", ".codex", "codex login", "OpenAI", "npm install -g @openai/codex"},
 	{"claude", "Claude Code", "claude", "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio", "acp", "official", "Cl", "", "~/.claude", ".claude", "claude auth login", "Anthropic", "curl -fsSL https://claude.ai/install.sh | bash"},
 	{"opencode", "OpenCode", "opencode", "opencode acp", "acp", "community", "Oc", "--prompt", "~/.config/opencode", ".config/opencode", "opencode auth login", "OpenCode", "curl -fsSL https://opencode.ai/v2/install | bash"},
@@ -255,14 +254,6 @@ func hasOpenCodeAuth(scopeDir string) bool {
 	return sqliteHasAnyRow(filepath.Join(dataDir, "opencode.db"), "credential", "account", "control_account")
 }
 
-func hasOMPAuth(homeDir string) bool {
-	agentDir := filepath.Join(homeDir, ".omp", "agent")
-	if sqliteHasAnyRow(filepath.Join(agentDir, "agent.db"), "auth_credentials") {
-		return true
-	}
-	return hasJSONCredentials(filepath.Join(agentDir, "auth.json"))
-}
-
 func hasProviderAuth(providerID, scopeDir string) bool {
 	switch providerID {
 	case "agy":
@@ -273,8 +264,6 @@ func hasProviderAuth(providerID, scopeDir string) bool {
 		return hasCodexAuth(scopeDir)
 	case "opencode":
 		return hasOpenCodeAuth(scopeDir)
-	case "omp":
-		return hasOMPAuth(scopeDir)
 	default:
 		return false
 	}
@@ -360,14 +349,7 @@ func (s *Server) handleListAccounts(w http.ResponseWriter, _ *http.Request) {
 		_, lookErr := pty.LookupCLI(p.cmd)
 		_, loginActiveErr := s.ptyMgr.Get(accountLoginSessionID(p.id))
 		_, installActiveErr := s.ptyMgr.Get(accountInstallSessionID(p.id))
-		auth := false
-		if p.id == "omp" {
-			if home, err := os.UserHomeDir(); err == nil && home != "" {
-				auth = hasProviderAuth(p.id, home)
-			}
-		} else {
-			auth = hasProviderAuth(p.id, scopeDir)
-		}
+		auth := hasProviderAuth(p.id, scopeDir)
 		out = append(out, ProviderAccount{
 			ID:             p.id,
 			Name:           p.name,
@@ -406,10 +388,7 @@ func (s *Server) handleAccountLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionID := accountLoginSessionID(p.id)
 	_ = s.ptyMgr.Stop(sessionID)
-	var env []string
-	if p.id != "omp" {
-		env = pty.ACPEnv(scopeDir)
-	}
+	env := pty.ACPEnv(scopeDir)
 	if _, err := s.ptyMgr.StartWithEnv(sessionID, scopeDir, p.loginCmd, env, nil); err != nil {
 		writeError(w, http.StatusInternalServerError, "start login: "+err.Error())
 		return
@@ -463,10 +442,6 @@ func (s *Server) handleAccountLogout(w http.ResponseWriter, r *http.Request) {
 	p, ok := findProvider(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "unknown provider")
-		return
-	}
-	if p.id == "omp" {
-		writeError(w, http.StatusBadRequest, "omp uses global ~/.omp credentials; manage login directly in omp")
 		return
 	}
 	_ = s.ptyMgr.Stop(accountLoginSessionID(p.id))

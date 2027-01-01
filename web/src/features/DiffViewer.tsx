@@ -19,7 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, wsUrl } from '../api';
 import { FileIcon } from '../components/FileIcon';
 import { MarkdownMessage } from '../components/MarkdownMessage';
 import { Button } from '../components/ui/button';
@@ -410,8 +410,7 @@ export function DiffViewer({
     forceConnectRef.current = false;
 
     let disposed = false;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
+    const url = wsUrl(`/api/sessions/${encodeURIComponent(session.id)}/stream`);
     setConnState('connecting');
 
     let replaying = true;

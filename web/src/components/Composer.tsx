@@ -282,7 +282,6 @@ function createModelMentionChip(raw: string, model: PickerModel): HTMLSpanElemen
     img.className = cn(
       'size-3.5 shrink-0 select-none object-contain',
       model.mark === 'Cx' && 'dark:invert',
-      model.mark === 'Om' && 'rounded-[3px]',
     );
     chip.append(img);
   } else if (model.mark === 'Oc') {

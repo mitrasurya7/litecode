@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, FolderGit2, GitFork, Loader2, Split, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { cn } from '../lib/utils';
-import type { CreateSubagentRequest } from '../types/api';
+import type { CreateSubagentRequest, SpawnProposalState } from '../types/api';
 
 export interface SpawnProposalTask {
   repo: string;
@@ -65,18 +65,45 @@ export function parseSpawnProposals(
   return { cleanText, tasks };
 }
 
+export function hashSpawnProposal(tasks: SpawnProposalTask[]): string {
+  const raw = tasks.map((t) => `${t.repo}\0${t.title}\0${t.prompt}`).join('\n');
+  let h = 5381;
+  for (let i = 0; i < raw.length; i++) {
+    h = ((h << 5) + h + raw.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36);
+}
+
 interface SpawnProposalCardProps {
   tasks: SpawnProposalTask[];
+  initialState?: SpawnProposalState;
+  onStateChange?: (state: SpawnProposalState) => void;
   onApprove: (requests: CreateSubagentRequest[]) => Promise<void>;
 }
 
-export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) {
+export function SpawnProposalCard({
+  tasks,
+  initialState,
+  onStateChange,
+  onApprove,
+}: SpawnProposalCardProps) {
   const [selected, setSelected] = useState<Set<number>>(() => new Set(tasks.map((_, i) => i)));
   const [useWorktree, setUseWorktree] = useState(true);
   const [spawning, setSpawning] = useState(false);
-  const [doneCount, setDoneCount] = useState<number | null>(null);
-  const [dismissed, setDismissed] = useState(false);
+  const [doneCount, setDoneCount] = useState<number | null>(
+    initialState?.status === 'spawned' ? initialState.count : null,
+  );
+  const [dismissed, setDismissed] = useState<boolean>(initialState?.status === 'dismissed');
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!initialState) return;
+    if (initialState.status === 'dismissed') {
+      setDismissed(true);
+    } else if (initialState.status === 'spawned') {
+      setDoneCount(initialState.count);
+    }
+  }, [initialState?.status, initialState?.count]);
 
   if (dismissed) return null;
 
@@ -106,6 +133,7 @@ export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) 
         inherit_context: true,
       }));
       await onApprove(reqs);
+      onStateChange?.({ status: 'spawned', count: reqs.length });
       setDoneCount(reqs.length);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to spawn threads');
@@ -209,7 +237,10 @@ export function SpawnProposalCard({ tasks, onApprove }: SpawnProposalCardProps) 
             size="sm"
             variant="ghost"
             disabled={spawning}
-            onClick={() => setDismissed(true)}
+            onClick={() => {
+              onStateChange?.({ status: 'dismissed', count: 0 });
+              setDismissed(true);
+            }}
           >
             <X className="size-3.5" />
             Dismiss

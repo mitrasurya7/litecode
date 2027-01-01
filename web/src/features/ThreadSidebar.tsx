@@ -10,6 +10,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitFork,
+  Laptop,
   Loader2,
   PanelLeftClose,
   Pencil,
@@ -17,6 +18,7 @@ import {
   PinOff,
   RefreshCw,
   Search,
+  Server,
   Settings,
   ShieldAlert,
   Sparkles,
@@ -30,11 +32,13 @@ import { AntigravityMark, ProviderMark } from '../components/ModelPickerPopover'
 import { Button } from '../components/ui/button';
 import { Dialog } from '../components/ui/dialog';
 import { Input, Kbd } from '../components/ui/input';
+import { Select } from '../components/ui/select';
 import { Tooltip } from '../components/ui/tooltip';
 import { cn, relativeTime } from '../lib/utils';
 import {
   RESEARCH_WORKSPACE_ID,
   type ACPStatus,
+  type RemoteHost,
   type Session,
   type SessionStatus,
   type UpdateStatus,
@@ -69,6 +73,11 @@ interface ThreadSidebarProps {
   onRestartUpdate?: () => void;
   restartingUpdate?: boolean;
   onCollapse: () => void;
+  remoteHosts?: RemoteHost[];
+  activeRemoteHostId?: string | null;
+  switchingEnv?: boolean;
+  onSwitchEnvironment?: (hostId: string | null) => void;
+  onManageRemoteHosts?: () => void;
 }
 
 const dotClass: Record<SessionStatus, string> = {
@@ -127,6 +136,11 @@ export function ThreadSidebar({
   onRestartUpdate,
   restartingUpdate = false,
   onCollapse,
+  remoteHosts = [],
+  activeRemoteHostId = null,
+  switchingEnv = false,
+  onSwitchEnvironment,
+  onManageRemoteHosts,
 }: ThreadSidebarProps) {
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -413,6 +427,65 @@ export function ThreadSidebar({
           <Kbd>{MOD_KEY}K</Kbd>
         </label>
       </div>
+
+      {/* Environment switcher (shown when at least one SSH host is configured) */}
+      {remoteHosts.length > 0 && onSwitchEnvironment && (
+        <div className="px-2 pb-2">
+          <Select
+            ariaLabel="Active environment"
+            value={activeRemoteHostId ?? ''}
+            disabled={switchingEnv}
+            align="left"
+            size="sm"
+            wrapperClassName="w-full"
+            className="w-full border-sidebar-border/80 bg-sidebar-accent/40"
+            leading={
+              switchingEnv ? (
+                <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" />
+              ) : undefined
+            }
+            options={[
+              {
+                value: '',
+                label: 'Local',
+                icon: <Laptop className="size-3.5 shrink-0 text-muted-foreground" />,
+              },
+              ...remoteHosts.map((h) => {
+                const isConnected = activeRemoteHostId === h.id || h.connected;
+                return {
+                  value: h.id,
+                  label: h.name,
+                  hint: isConnected ? 'connected' : 'ssh',
+                  icon: (
+                    <Server
+                      className={cn(
+                        'size-3.5 shrink-0',
+                        isConnected ? 'text-success' : 'text-muted-foreground',
+                      )}
+                    />
+                  ),
+                };
+              }),
+              ...(onManageRemoteHosts
+                ? [
+                    {
+                      value: '__manage__',
+                      label: 'Manage SSH hosts…',
+                      icon: <Settings className="size-3.5 shrink-0 text-muted-foreground" />,
+                    },
+                  ]
+                : []),
+            ]}
+            onValueChange={(val) => {
+              if (val === '__manage__') {
+                onManageRemoteHosts?.();
+                return;
+              }
+              onSwitchEnvironment(val || null);
+            }}
+          />
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto px-2 pb-2">
         {pinnedThreads.length > 0 && (
@@ -993,7 +1066,6 @@ function SectionLabel({ children }: { children: ReactNode }) {
 function renderAgentIcon(command: string) {
   const cmd = command.trim().toLowerCase();
   if (cmd.startsWith('agy')) return <AntigravityMark className="size-3.5" />;
-  if (cmd.startsWith('omp')) return <ProviderMark mark="Om" />;
   if (cmd.startsWith('codex')) return <ProviderMark mark="Cx" />;
   if (cmd.startsWith('claude')) return <ProviderMark mark="Cl" />;
   if (cmd.startsWith('opencode')) return <ProviderMark mark="Oc" />;

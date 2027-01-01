@@ -443,6 +443,93 @@ func (s *Store) AppendSessionEventWithID(ctx context.Context, sessionID, payload
 	return id, nil
 }
 
+// UpdateSessionPermissionStatus persists the resolution status/text on the most
+// recent unresolved permission_request event matching rawID for sessionID.
+func (s *Store) UpdateSessionPermissionStatus(ctx context.Context, sessionID string, rawID json.RawMessage, status, text string) error {
+	targetKey := normalizeRawIDKey(rawID)
+	if targetKey == "" || status == "" {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, payload FROM session_events WHERE session_id = ? AND payload LIKE '%"permission_request"%' ORDER BY id DESC`,
+		sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("query permission events: %w", err)
+	}
+	defer rows.Close()
+
+	var (
+		matchID      int64
+		matchPayload map[string]any
+	)
+	for rows.Next() {
+		var id int64
+		var payload string
+		if err := rows.Scan(&id, &payload); err != nil {
+			return fmt.Errorf("scan permission event: %w", err)
+		}
+		var obj map[string]any
+		dec := json.NewDecoder(strings.NewReader(payload))
+		dec.UseNumber()
+		if err := dec.Decode(&obj); err != nil {
+			continue
+		}
+		if typ, _ := obj["type"].(string); typ != "permission_request" {
+			continue
+		}
+		if curStatus, _ := obj["status"].(string); curStatus != "" {
+			continue
+		}
+		rawVal, ok := obj["raw_id"]
+		if !ok {
+			continue
+		}
+		rawBytes, err := json.Marshal(rawVal)
+		if err != nil {
+			continue
+		}
+		if normalizeRawIDKey(rawBytes) != targetKey {
+			continue
+		}
+		matchID = id
+		matchPayload = obj
+		break
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate permission events: %w", err)
+	}
+	if matchID == 0 {
+		return nil
+	}
+	_ = rows.Close()
+
+	matchPayload["status"] = status
+	if text != "" {
+		matchPayload["text"] = text
+	}
+	updated, err := json.Marshal(matchPayload)
+	if err != nil {
+		return fmt.Errorf("marshal permission event: %w", err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE session_events SET payload = ? WHERE id = ?`, string(updated), matchID); err != nil {
+		return fmt.Errorf("update permission event: %w", err)
+	}
+	return nil
+}
+
+func normalizeRawIDKey(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var s string
+	if json.Unmarshal([]byte(trimmed), &s) == nil {
+		return s
+	}
+	return trimmed
+}
+
 func (s *Store) CountRunningSessions(ctx context.Context) (int, error) {
 	var n int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM sessions WHERE status = 'running'`).Scan(&n); err != nil {
@@ -1186,6 +1273,52 @@ func (s *Store) DeletePairedDevice(ctx context.Context, id string) error {
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return ErrNotFound
+	}
+	return nil
+}
+
+type SpawnProposalState struct {
+	Status string `json:"status"`
+	Count  int    `json:"count"`
+}
+
+func (s *Store) ListSpawnProposalStates(ctx context.Context, sessionID string) (map[string]SpawnProposalState, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT proposal_key, status, spawned_count FROM spawn_proposal_states WHERE session_id = ?`,
+		sessionID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list spawn proposal states: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]SpawnProposalState)
+	for rows.Next() {
+		var key string
+		var st SpawnProposalState
+		if err := rows.Scan(&key, &st.Status, &st.Count); err != nil {
+			return nil, fmt.Errorf("scan spawn proposal state: %w", err)
+		}
+		out[key] = st
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate spawn proposal states: %w", err)
+	}
+	return out, nil
+}
+
+func (s *Store) UpsertSpawnProposalState(ctx context.Context, sessionID, proposalKey string, st SpawnProposalState) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO spawn_proposal_states (session_id, proposal_key, status, spawned_count, updated_at)
+		VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(session_id, proposal_key) DO UPDATE SET
+			status = excluded.status,
+			spawned_count = excluded.spawned_count,
+			updated_at = CURRENT_TIMESTAMP`,
+		sessionID, proposalKey, st.Status, st.Count,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert spawn proposal state: %w", err)
 	}
 	return nil
 }

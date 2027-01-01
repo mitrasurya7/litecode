@@ -10,7 +10,7 @@
 
 LiteCode has already moved well beyond the initial 4-week MVP defined in [PRD.md](./PRD.md):
 
-- **Multi-Provider Runtime:** Streaming ACP (`agy`, `opencode`, `omp`), Claude Code, Codex, and OpenAI-compatible custom providers (`internal/pty/`).
+- **Multi-Provider Runtime:** Streaming ACP (`agy`, `opencode`), Claude Code, Codex, and OpenAI-compatible custom providers (`internal/pty/`).
 - **Isolation & Orchestration:** Local mode, isolated `git worktree` sessions, multi-repo subfolder discovery, sub-agent spawning (`litecode` MCP), `/btw` sidechat, and standalone Research mode.
 - **Workspace Tooling:** Split/unified diff viewer, `gh`/`glab` PR/MR creation, inline file viewer/editor, image preview, live CDP browser preview (`litecode_browser`), multi-tab PTY drawer, and local Whisper/Piper voice.
 - **Distribution & Companion:** Remote Bearer auth + Tailscale Serve, Flutter Android companion app (`mobile/`), Wails WebKit2GTK Linux desktop wrapper (`cmd/desktop`), and GitHub Releases SHA-256 self-updater.

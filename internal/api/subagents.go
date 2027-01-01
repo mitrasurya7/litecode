@@ -198,28 +198,11 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 			branchName = "local"
 		}
 	}
+	cleanupWorktree := func() {}
 	if useWorktree {
-		branchName = "litecode/sub-" + id
-		worktreePath = filepath.Join(ws.RepoPath, ".litecode", "worktrees", id)
-		baseRef := ""
-		if parent.RepoSubpath == repoSubpath &&
-			isIsolatedWorktree(originRepo, parent.WorktreePath) &&
-			parent.BranchName != "" &&
-			parent.BranchName != "local" {
-			baseRef = parent.BranchName
-		}
-		if err := git.WorktreeAddFrom(ctx, originRepo, worktreePath, branchName, baseRef); err != nil {
-			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("create sub-agent worktree: %w", err)
-		}
-		if err := git.RunWorktreeBootstrap(ctx, originRepo, worktreePath); err != nil {
-			_ = git.WorktreeRemove(ctx, originRepo, worktreePath, branchName)
-			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("bootstrap sub-agent worktree: %w", err)
-		}
-	}
-
-	cleanupWorktree := func() {
-		if useWorktree {
-			_ = git.WorktreeRemove(ctx, originRepo, worktreePath, branchName)
+		worktreePath, branchName, cleanupWorktree, err = createIsolatedWorktree(ctx, ws.RepoPath, originRepo, repoSubpath, id, &parent)
+		if err != nil {
+			return db.Session{}, http.StatusInternalServerError, fmt.Errorf("sub-agent %w", err)
 		}
 	}
 
@@ -246,6 +229,7 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 		wsPrefix := buildWorkspaceContextPrefix(ctx, ws, repoSubpath, worktreePath)
 		ctxPrefix = combineContextPrefixes(wsPrefix, ctxPrefix)
 	}
+	ctxPrefix = combineContextPrefixes(s.buildActiveSSHContextPrefix(ctx), ctxPrefix)
 	var skillFPs map[string]string
 	if prompt != "" {
 		var skillPrefix string
@@ -526,7 +510,7 @@ func (s *Server) ownsWorktree(ctx context.Context, repoPath string, sess db.Sess
 	target := filepath.Clean(sess.WorktreePath)
 	all, err := s.store.ListSessions(ctx, sess.WorkspaceID)
 	if err != nil {
-		return true
+		return false
 	}
 	for _, other := range all {
 		if other.ID == sess.ID || deletingIDs[other.ID] {
@@ -537,4 +521,57 @@ func (s *Server) ownsWorktree(ctx context.Context, repoPath string, sess db.Sess
 		}
 	}
 	return true
+}
+
+func (s *Server) handleListSpawnProposals(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	if _, err := s.store.GetSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	states, err := s.store.ListSpawnProposalStates(r.Context(), sessionID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, states)
+}
+
+func (s *Server) handleUpsertSpawnProposal(w http.ResponseWriter, r *http.Request) {
+	sessionID := chi.URLParam(r, "id")
+	proposalKey := strings.TrimSpace(chi.URLParam(r, "key"))
+	if proposalKey == "" || len(proposalKey) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid proposal key")
+		return
+	}
+	var req db.SpawnProposalState
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return
+	}
+	if req.Status != "spawned" && req.Status != "dismissed" {
+		writeError(w, http.StatusBadRequest, "status must be 'spawned' or 'dismissed'")
+		return
+	}
+	if req.Count < 0 {
+		writeError(w, http.StatusBadRequest, "count must be non-negative")
+		return
+	}
+	if _, err := s.store.GetSession(r.Context(), sessionID); err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "session not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpsertSpawnProposalState(r.Context(), sessionID, proposalKey, req); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, req)
 }

@@ -83,15 +83,79 @@ func WorktreeAdd(ctx context.Context, repoPath, worktreePath, branchName string)
 
 // WorktreeAddFrom creates a new git worktree on a new branch branched from baseRef (or HEAD if empty).
 func WorktreeAddFrom(ctx context.Context, repoPath, worktreePath, branchName, baseRef string) error {
+	branchName = strings.TrimSpace(branchName)
+	if branchName == "" || strings.HasPrefix(branchName, "-") {
+		return fmt.Errorf("invalid branch name: %q", branchName)
+	}
+	ref := strings.TrimSpace(baseRef)
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("invalid base ref: %q", ref)
+	}
+	checkRef := "HEAD"
+	if ref != "" {
+		checkRef = ref
+	}
+	if _, err := run(ctx, repoPath, "rev-parse", "--verify", "--quiet", checkRef+"^{commit}"); err != nil {
+		if ref == "" {
+			return fmt.Errorf("repository has no commits yet: create an initial commit before using isolated worktrees")
+		}
+		return fmt.Errorf("invalid base ref %q: %w", ref, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(worktreePath), 0o755); err != nil {
 		return fmt.Errorf("create worktree parent dir: %w", err)
 	}
 	args := []string{"worktree", "add", "-b", branchName, worktreePath}
-	if ref := strings.TrimSpace(baseRef); ref != "" {
+	if ref != "" {
 		args = append(args, ref)
 	}
-	_, err := run(ctx, repoPath, args...)
-	return err
+	if _, err := run(ctx, repoPath, args...); err != nil {
+		return err
+	}
+	_ = ensureInfoExclude(ctx, repoPath, ".litecode/")
+	return nil
+}
+
+// ensureInfoExclude idempotently appends entry to the repo's local info/exclude file
+// (without touching the tracked .gitignore).
+func ensureInfoExclude(ctx context.Context, repoPath, entry string) error {
+	out, err := run(ctx, repoPath, "rev-parse", "--git-path", "info/exclude")
+	if err != nil {
+		return err
+	}
+	excludePath := strings.TrimSpace(out)
+	if excludePath == "" {
+		return nil
+	}
+	if !filepath.IsAbs(excludePath) {
+		excludePath = filepath.Join(repoPath, excludePath)
+	}
+	data, err := os.ReadFile(excludePath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	target := strings.TrimSpace(entry)
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == target {
+			return nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil {
+		return err
+	}
+	var prefix string
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		prefix = "\n"
+	}
+	f, err := os.OpenFile(excludePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	_, writeErr := f.WriteString(prefix + target + "\n")
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
 
 // WorktreeRemove forcibly removes a git worktree and deletes its temporary branch.

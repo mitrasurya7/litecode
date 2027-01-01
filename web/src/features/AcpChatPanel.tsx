@@ -30,7 +30,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { api } from '../api';
+import { api, wsUrl } from '../api';
 import {
   Composer,
   formatPromptWithAttachments,
@@ -49,7 +49,11 @@ import {
 } from '../components/ModelPickerPopover';
 import { PermissionPickerPopover } from '../components/PermissionPickerPopover';
 import { QuestionCard, parseQuestions } from '../components/QuestionCard';
-import { SpawnProposalCard, parseSpawnProposals } from '../components/SpawnProposalCard';
+import {
+  SpawnProposalCard,
+  hashSpawnProposal,
+  parseSpawnProposals,
+} from '../components/SpawnProposalCard';
 import { Button } from '../components/ui/button';
 import { Tooltip } from '../components/ui/tooltip';
 import { normalizeBrowserUrl, type ViewportMode } from './BrowserPanel';
@@ -388,6 +392,7 @@ export function AcpChatPanel({
   });
   const [autoReadNonce, setAutoReadNonce] = useState(0);
   const [items, setItems] = useState<ChatItem[]>([]);
+  const [spawnStates, setSpawnStates] = useState<Record<string, import('../types/api').SpawnProposalState>>({});
   const [models, setModels] = useState<ACPOption[]>([]);
   const [currentModel, setCurrentModel] = useState<string>(session.model_id ?? '');
   const [modes, setModes] = useState<ACPOption[]>([]);
@@ -501,9 +506,21 @@ export function AcpChatPanel({
       setBtwOpen(false);
       setBtwMessages([]);
       setBtwLoading(false);
+      setSpawnStates({});
     }
 
     let cancelled = false;
+
+    if (sessionChanged) {
+      api
+        .getSpawnProposalStates(session.id)
+        .then((states) => {
+          if (!cancelled && states) setSpawnStates(states);
+        })
+        .catch(() => {
+          // ignore if spawn proposal states cannot be fetched
+        });
+    }
 
     const loadPersistedHistory = async () => {
       try {
@@ -529,12 +546,8 @@ export function AcpChatPanel({
     }
     forceConnectRef.current = false;
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const sinceSeq = !sessionChanged && lastServerSeqRef.current > 0 ? lastServerSeqRef.current : 0;
-    const url =
-      sinceSeq > 0
-        ? `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream?since_seq=${sinceSeq}`
-        : `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(session.id)}/stream`;
+    const url = wsUrl(`/api/sessions/${encodeURIComponent(session.id)}/stream${sinceSeq > 0 ? `?since_seq=${sinceSeq}` : ''}`);
     setConnState('connecting');
 
     let opened = false;
@@ -1725,13 +1738,23 @@ export function AcpChatPanel({
                       />
                     </div>
                   )}
-                  {spawnTasks.length > 0 && onSpawnProposedSubagents && (
-                    <SpawnProposalCard
-                      key={`${item.key}-spawn`}
-                      tasks={spawnTasks}
-                      onApprove={onSpawnProposedSubagents}
-                    />
-                  )}
+                  {spawnTasks.length > 0 && onSpawnProposedSubagents && (() => {
+                    const proposalKey = hashSpawnProposal(spawnTasks);
+                    return (
+                      <SpawnProposalCard
+                        key={`${session.id}-${item.key}-spawn`}
+                        tasks={spawnTasks}
+                        initialState={spawnStates[proposalKey]}
+                        onStateChange={(state) => {
+                          setSpawnStates((prev) => ({ ...prev, [proposalKey]: state }));
+                          void api
+                            .setSpawnProposalState(session.id, proposalKey, state)
+                            .catch(() => {});
+                        }}
+                        onApprove={onSpawnProposedSubagents}
+                      />
+                    );
+                  })()}
                   {questions.length > 0 && (
                     <QuestionCard
                       key={`${item.key}-q`}

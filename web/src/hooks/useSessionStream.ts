@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { wsUrl } from '../api';
 import type { WsClientMessage } from '../types/api';
 
 export type StreamState = 'idle' | 'connecting' | 'open' | 'closed' | 'error';
@@ -25,8 +26,7 @@ export function useSessionStream({ sessionId, onData, onClose }: UseSessionStrea
     }
 
     let disposed = false;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/api/sessions/${encodeURIComponent(sessionId)}/stream`;
+    const url = wsUrl(`/api/sessions/${encodeURIComponent(sessionId)}/stream`);
     setState('connecting');
 
     const ws = new WebSocket(url);

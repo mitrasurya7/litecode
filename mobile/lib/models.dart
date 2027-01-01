@@ -296,7 +296,6 @@ String detectProviderIdFromCommand(String agentCommand) {
   if (bin == 'codex') return 'codex';
   if (bin == 'claude') return 'claude';
   if (bin == 'opencode') return 'opencode';
-  if (bin == 'omp') return 'omp';
   return 'agy';
 }
 

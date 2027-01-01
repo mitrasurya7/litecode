@@ -277,6 +277,53 @@ func litecodeMCPTools() []mcpToolDef {
 				"required": []string{"action"},
 			},
 		},
+		{
+			Name:        "litecode_ssh_list_hosts",
+			Description: "List saved SSH remote hosts configured in LiteCode and indicate which host (if any) is currently active.",
+			InputSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{},
+			},
+		},
+		{
+			Name:        "litecode_ssh_exec",
+			Description: "Run a shell command on a remote SSH host from the local agent (defaults to the active SSH host if host_id is omitted).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host_id":     map[string]any{"type": "string", "description": "Optional SSH host ID, name, or hostname. Defaults to the active SSH host."},
+					"command":     map[string]any{"type": "string", "description": "Shell command to execute on the remote host."},
+					"cwd":         map[string]any{"type": "string", "description": "Optional remote working directory to cd into before running the command."},
+					"timeout_sec": map[string]any{"type": "integer", "description": "Optional command timeout in seconds (default 30, max 120)."},
+				},
+				"required": []string{"command"},
+			},
+		},
+		{
+			Name:        "litecode_ssh_read_file",
+			Description: "Read a file from a remote SSH host (defaults to the active SSH host if host_id is omitted). Output is capped at 64 KB.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host_id": map[string]any{"type": "string", "description": "Optional SSH host ID, name, or hostname. Defaults to the active SSH host."},
+					"path":    map[string]any{"type": "string", "description": "Absolute or home-relative path on the remote host."},
+				},
+				"required": []string{"path"},
+			},
+		},
+		{
+			Name:        "litecode_ssh_write_file",
+			Description: "Write UTF-8 content to a file on a remote SSH host (creates parent directories if needed; defaults to the active SSH host if host_id is omitted).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"host_id": map[string]any{"type": "string", "description": "Optional SSH host ID, name, or hostname. Defaults to the active SSH host."},
+					"path":    map[string]any{"type": "string", "description": "Path to write on the remote host."},
+					"content": map[string]any{"type": "string", "description": "Full file content to write."},
+				},
+				"required": []string{"path", "content"},
+			},
+		},
 	}
 }
 
@@ -563,9 +610,146 @@ func (s *Server) execLiteCodeMCPTool(ctx context.Context, callerID, name string,
 	case "litecode_browser":
 		return s.execLiteCodeBrowserMCP(ctx, args)
 
+	case "litecode_ssh_list_hosts":
+		hosts, err := s.store.ListRemoteHosts(ctx)
+		if err != nil {
+			return map[string]string{"error": err.Error()}, true
+		}
+		activeID := s.activeRemoteHostID(ctx)
+		views := make([]RemoteHostView, 0, len(hosts))
+		for _, h := range hosts {
+			views = append(views, toRemoteHostView(h, activeID))
+		}
+		return map[string]any{
+			"active_host_id": activeID,
+			"hosts":          views,
+		}, false
+
+	case "litecode_ssh_exec":
+		return s.execLiteCodeSSHExecMCP(ctx, args)
+
+	case "litecode_ssh_read_file":
+		return s.execLiteCodeSSHReadFileMCP(ctx, args)
+
+	case "litecode_ssh_write_file":
+		return s.execLiteCodeSSHWriteFileMCP(ctx, args)
+
 	default:
 		return map[string]string{"error": "unknown tool: " + name}, true
 	}
+}
+
+func (s *Server) execLiteCodeSSHExecMCP(ctx context.Context, args map[string]any) (any, bool) {
+	command := mcpStringArg(args, "command")
+	if command == "" {
+		return map[string]string{"error": "command is required"}, true
+	}
+	host, err := s.resolveRemoteHost(ctx, mcpStringArg(args, "host_id"))
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	timeout := defaultSSHExecTimeout
+	if v, ok := args["timeout_sec"].(float64); ok && v > 0 {
+		t := time.Duration(v) * time.Second
+		if t > maxSSHExecTimeout {
+			t = maxSSHExecTimeout
+		}
+		timeout = t
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	remoteCmd := command
+	if cwd := mcpStringArg(args, "cwd"); cwd != "" {
+		remoteCmd = fmt.Sprintf("cd -- %s && %s", shellSingleQuote(cwd), command)
+	}
+	res, err := execSSHCommand(runCtx, host, remoteCmd, nil)
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	return map[string]any{
+		"host":      host.Name,
+		"host_id":   host.ID,
+		"stdout":    res.Stdout,
+		"stderr":    res.Stderr,
+		"exit_code": res.ExitCode,
+		"truncated": res.Truncated,
+	}, res.ExitCode != 0
+}
+
+func (s *Server) execLiteCodeSSHReadFileMCP(ctx context.Context, args map[string]any) (any, bool) {
+	remotePath := mcpStringArg(args, "path")
+	if remotePath == "" || hasControl(remotePath) {
+		return map[string]string{"error": "valid path is required"}, true
+	}
+	host, err := s.resolveRemoteHost(ctx, mcpStringArg(args, "host_id"))
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	runCtx, cancel := context.WithTimeout(ctx, defaultSSHExecTimeout)
+	defer cancel()
+
+	cmd := fmt.Sprintf("cat -- %s", shellSingleQuote(remotePath))
+	res, err := execSSHCommand(runCtx, host, cmd, nil)
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	if res.ExitCode != 0 {
+		return map[string]any{
+			"host":      host.Name,
+			"path":      remotePath,
+			"error":     res.Stderr,
+			"exit_code": res.ExitCode,
+		}, true
+	}
+	return map[string]any{
+		"host":      host.Name,
+		"host_id":   host.ID,
+		"path":      remotePath,
+		"content":   res.Stdout,
+		"truncated": res.Truncated,
+	}, false
+}
+
+func (s *Server) execLiteCodeSSHWriteFileMCP(ctx context.Context, args map[string]any) (any, bool) {
+	remotePath := mcpStringArg(args, "path")
+	if remotePath == "" || hasControl(remotePath) {
+		return map[string]string{"error": "valid path is required"}, true
+	}
+	rawContent, ok := args["content"].(string)
+	if !ok {
+		return map[string]string{"error": "content must be a string"}, true
+	}
+	if len(rawContent) > maxSSHWriteBytes {
+		return map[string]string{"error": fmt.Sprintf("content exceeds %d byte limit", maxSSHWriteBytes)}, true
+	}
+	host, err := s.resolveRemoteHost(ctx, mcpStringArg(args, "host_id"))
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	runCtx, cancel := context.WithTimeout(ctx, defaultSSHExecTimeout)
+	defer cancel()
+
+	quotedPath := shellSingleQuote(remotePath)
+	cmd := fmt.Sprintf(`dir=$(dirname -- %s) && mkdir -p -- "$dir" && cat > %s`, quotedPath, quotedPath)
+	res, err := execSSHCommand(runCtx, host, cmd, strings.NewReader(rawContent))
+	if err != nil {
+		return map[string]string{"error": err.Error()}, true
+	}
+	if res.ExitCode != 0 {
+		return map[string]any{
+			"host":      host.Name,
+			"path":      remotePath,
+			"error":     res.Stderr,
+			"exit_code": res.ExitCode,
+		}, true
+	}
+	return map[string]any{
+		"host":    host.Name,
+		"host_id": host.ID,
+		"path":    remotePath,
+		"bytes":   len(rawContent),
+	}, false
 }
 
 func (s *Server) execLiteCodeBrowserMCP(ctx context.Context, args map[string]any) (any, bool) {

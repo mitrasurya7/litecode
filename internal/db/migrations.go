@@ -144,6 +144,40 @@ CREATE INDEX IF NOT EXISTS idx_session_usage_session ON session_usage(session_id
 			return err
 		},
 	},
+	{
+		version: 6,
+		up: func(tx *sql.Tx, _ *SecretBox) error {
+			_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS spawn_proposal_states (
+    session_id TEXT NOT NULL,
+    proposal_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('spawned', 'dismissed')),
+    spawned_count INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, proposal_key),
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);`)
+			return err
+		},
+	},
+	{
+		version: 7,
+		up: func(tx *sql.Tx, _ *SecretBox) error {
+			_, err := tx.Exec(`
+CREATE TABLE IF NOT EXISTS remote_hosts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    user TEXT NOT NULL DEFAULT '',
+    identity_file TEXT NOT NULL DEFAULT '',
+    remote_port INTEGER NOT NULL DEFAULT 27480,
+    remote_token TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);`)
+			return err
+		},
+	},
 }
 
 func encryptProviderAPIKeys(tx *sql.Tx, box *SecretBox) error {
@@ -363,6 +397,28 @@ CREATE TABLE IF NOT EXISTS session_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_session_usage_workspace ON session_usage(workspace_id);
 CREATE INDEX IF NOT EXISTS idx_session_usage_session ON session_usage(session_id);
+
+CREATE TABLE IF NOT EXISTS spawn_proposal_states (
+    session_id TEXT NOT NULL,
+    proposal_key TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('spawned', 'dismissed')),
+    spawned_count INTEGER NOT NULL DEFAULT 0,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, proposal_key),
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS remote_hosts (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL DEFAULT 22,
+    user TEXT NOT NULL DEFAULT '',
+    identity_file TEXT NOT NULL DEFAULT '',
+    remote_port INTEGER NOT NULL DEFAULT 27480,
+    remote_token TEXT NOT NULL DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 `
 	if _, err := s.db.Exec(baseSchema); err != nil {
 		return fmt.Errorf("run base schema: %w", err)

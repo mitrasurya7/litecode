@@ -466,7 +466,6 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
       activeTerm?.provider === acc.id && activeTerm.mode === 'login' && !termClosed;
     const isInstalling =
       activeTerm?.provider === acc.id && activeTerm.mode === 'install' && !termClosed;
-    const isGlobal = acc.id === 'omp';
 
     return (
       <div
@@ -496,11 +495,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
               </Badge>
             </div>
             <div className="mt-0.5 truncate font-mono text-[11px] text-muted-foreground">
-              {!acc.installed
-                ? `${acc.command} not found on PATH`
-                : isGlobal
-                  ? `Uses global ${acc.global_config}`
-                  : acc.scope_dir}
+              {!acc.installed ? `${acc.command} not found on PATH` : acc.scope_dir}
             </div>
           </div>
         </div>
@@ -542,7 +537,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                   )}
                   {acc.authenticated ? 'Re-auth' : 'Sign in'}
                 </Button>
-                {acc.authenticated && !isGlobal && (
+                {acc.authenticated && (
                   <Button
                     size="xs"
                     variant="ghost"
@@ -839,9 +834,7 @@ export function AcpAccountModal({ status, onClose, onRefresh }: AcpAccountModalP
                         ? termClosed
                           ? 'finished'
                           : 'installing'
-                        : activeTerm.provider === 'omp'
-                          ? 'global ~/.omp'
-                          : 'isolated'}
+                        : 'isolated'}
                       )
                     </span>
                   </span>

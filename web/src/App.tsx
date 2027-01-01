@@ -23,7 +23,7 @@ import {
   SquareTerminal,
   X,
 } from 'lucide-react';
-import { api } from './api';
+import { api, getApiRemoteHost, setApiRemoteHost } from './api';
 import { ContextMenu } from './components/ContextMenu';
 import { OpenInIDEMenu } from './components/OpenInIDEMenu';
 import { SessionExtrasMenu } from './components/SessionExtrasMenu';
@@ -58,6 +58,7 @@ import {
   type CreateSubagentRequest,
   type IDEInfo,
   type ProviderInfo,
+  type RemoteHost,
   type Session,
   type SessionShell,
   type SessionStatus,
@@ -510,6 +511,23 @@ export function App() {
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [pickingFolder, setPickingFolder] = useState(false);
   const [repoError, setRepoError] = useState<string | null>(null);
+  const [remoteHosts, setRemoteHosts] = useState<RemoteHost[]>([]);
+  const [activeRemoteHostId, setActiveRemoteHostIdState] = useState<string | null>(null);
+  const [switchingEnv, setSwitchingEnv] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectEnv, setAddProjectEnv] = useState('');
+  const [addProjectPath, setAddProjectPath] = useState('');
+  const [addProjectName, setAddProjectName] = useState('');
+  const [addProjectSubmitting, setAddProjectSubmitting] = useState(false);
+  const [addProjectError, setAddProjectError] = useState<string | null>(null);
+  const [remoteDirCwd, setRemoteDirCwd] = useState('');
+  const [remoteDirParent, setRemoteDirParent] = useState('');
+  const [remoteDirItems, setRemoteDirItems] = useState<string[]>([]);
+  const [remoteDirLoading, setRemoteDirLoading] = useState(false);
+  const [remoteDirError, setRemoteDirError] = useState<string | null>(null);
+  const [remoteDirShowHidden, setRemoteDirShowHidden] = useState(false);
+  const [remoteDirHiddenCount, setRemoteDirHiddenCount] = useState(0);
+  const remoteDirReqSeqRef = useRef(0);
   const [acpStatus, setAcpStatus] = useState<ACPStatus | null>(null);
   const [acpModels, setAcpModels] = useState<ACPOption[]>([]);
   const [codexModels, setCodexModels] = useState<ACPOption[]>([]);
@@ -533,10 +551,49 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const prevStatusesRef = useRef<Map<string, SessionStatus>>(new Map());
   const prevWorkingRef = useRef<Map<string, boolean>>(new Map());
+  const envEpochRef = useRef(0);
+
+  const clearEnvironmentState = useCallback(() => {
+    setWorkspaces([]);
+    setSessions([]);
+    setWorkingSessionIds({});
+    setSelectedSessionId(null);
+    setSelectedWorkspaceId(null);
+    setSelectedSubpath('');
+    setSelectedFilePath(null);
+    setFileExpanded(false);
+    setBrowserOpen(false);
+    setBrowserExpanded(false);
+    setBrowserCommand(null);
+    setDrawerOpen(false);
+    setDrawerShells([]);
+    setActiveShellId(null);
+    setLocalShells([]);
+    setLocalTerminals([]);
+    setSubagentParent(null);
+    setDeleteTargetId(null);
+    setShowManualAdd(false);
+    setRepoError(null);
+    setAcpStatus(null);
+    setAcpModels([]);
+    setCodexModels([]);
+    setProviderModels({});
+    setAcpModes([]);
+    setProviders([]);
+    setSkills([]);
+    setSkillTemplates([]);
+    setSkillsDir('');
+    setActiveTab('main');
+    prevStatusesRef.current.clear();
+    prevWorkingRef.current.clear();
+    setInspectorRefreshTick((n) => n + 1);
+  }, []);
 
   const loadWorkspaces = useCallback(async () => {
+    const epoch = envEpochRef.current;
     try {
       const list = await api.listWorkspaces();
+      if (epoch !== envEpochRef.current) return;
       setWorkspaces(list);
       setSelectedWorkspaceId((prev) => {
         if (prev === RESEARCH_WORKSPACE_ID) return prev;
@@ -545,6 +602,7 @@ export function App() {
       });
       setError(null);
     } catch (err) {
+      if (epoch !== envEpochRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load repositories');
     }
   }, []);
@@ -561,8 +619,10 @@ export function App() {
   }, []);
 
   const loadAllSessions = useCallback(async () => {
+    const epoch = envEpochRef.current;
     try {
       const list = await api.listSessions();
+      if (epoch !== envEpochRef.current) return;
       setSessions(list);
       // Clear stale local working overrides for background sessions so the
       // server's live is_working flag remains the source of truth.
@@ -580,19 +640,23 @@ export function App() {
         return changed ? next : prev;
       });
     } catch (err) {
+      if (epoch !== envEpochRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to load threads');
     }
   }, []);
 
   const loadACPStatus = useCallback(async () => {
+    const epoch = envEpochRef.current;
     try {
       const s = await api.getACPStatus();
+      if (epoch !== envEpochRef.current) return;
       setAcpStatus(s);
     } catch {
       // ignore if backend unavailable
     }
     try {
       const m = await api.getACPModels();
+      if (epoch !== envEpochRef.current) return;
       setAcpModels(m.models ?? []);
       setAcpModes(m.modes ?? []);
       setCodexModels(m.codex_models ?? []);
@@ -602,18 +666,45 @@ export function App() {
     }
     try {
       const p = await api.listProviders();
+      if (epoch !== envEpochRef.current) return;
       setProviders(p.providers ?? []);
     } catch {
       // ignore if backend unavailable
     }
   }, []);
 
+  const loadRemoteHosts = useCallback(async (): Promise<boolean> => {
+    try {
+      const list = await api.listRemoteHosts();
+      setRemoteHosts(list);
+      const connected = list.find((h) => h.active && h.connected) ?? list.find((h) => h.connected);
+      const nextId = connected ? connected.id : null;
+      const changed = nextId !== getApiRemoteHost();
+      if (changed) {
+        envEpochRef.current += 1;
+        setApiRemoteHost(nextId);
+        setActiveRemoteHostIdState(nextId);
+        clearEnvironmentState();
+      }
+      return changed;
+    } catch {
+      return false;
+    }
+  }, [clearEnvironmentState]);
+
   useEffect(() => {
-    void Promise.allSettled([loadWorkspaces(), loadAllSessions()]).finally(() => {
-      setBootReady(true);
-    });
-    void loadACPStatus();
-  }, [loadWorkspaces, loadAllSessions, loadACPStatus]);
+    let cancelled = false;
+    void (async () => {
+      await loadRemoteHosts();
+      if (cancelled) return;
+      void loadACPStatus();
+      await Promise.allSettled([loadWorkspaces(), loadAllSessions()]);
+      if (!cancelled) setBootReady(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [loadWorkspaces, loadAllSessions, loadACPStatus, loadRemoteHosts]);
 
   // Check for application updates silently in the background after startup.
   useEffect(() => {
@@ -1217,7 +1308,52 @@ export function App() {
     }
   }
 
+  async function loadRemoteDirs(hostId: string, dirPath?: string, showHidden = remoteDirShowHidden) {
+    if (!hostId) return;
+    const seq = ++remoteDirReqSeqRef.current;
+    setRemoteDirLoading(true);
+    setRemoteDirError(null);
+    try {
+      const res = await api.listRemoteDirs(hostId, dirPath, showHidden);
+      if (seq !== remoteDirReqSeqRef.current) return;
+      setRemoteDirCwd(res.path);
+      setRemoteDirParent(res.parent);
+      setRemoteDirItems(res.dirs);
+      setRemoteDirHiddenCount(res.hidden_count ?? 0);
+      setAddProjectPath(res.path);
+    } catch (err) {
+      if (seq !== remoteDirReqSeqRef.current) return;
+      setRemoteDirError(err instanceof Error ? err.message : 'Failed to list remote folders');
+    } finally {
+      if (seq === remoteDirReqSeqRef.current) {
+        setRemoteDirLoading(false);
+      }
+    }
+  }
+
+  function openAddProjectModal(hostId: string) {
+    remoteDirReqSeqRef.current += 1;
+    setAddProjectEnv(hostId);
+    setAddProjectPath('');
+    setAddProjectName('');
+    setAddProjectError(null);
+    setRemoteDirCwd('');
+    setRemoteDirParent('');
+    setRemoteDirItems([]);
+    setRemoteDirError(null);
+    setRemoteDirShowHidden(false);
+    setRemoteDirHiddenCount(0);
+    setAddProjectOpen(true);
+    if (hostId) {
+      void loadRemoteDirs(hostId, undefined, false);
+    }
+  }
+
   async function handlePickFolder() {
+    if (activeRemoteHostId) {
+      openAddProjectModal(activeRemoteHostId);
+      return;
+    }
     setPickingFolder(true);
     setRepoError(null);
     setError(null);
@@ -1236,8 +1372,73 @@ export function App() {
     }
   }
 
+  async function handleSwitchEnvironment(hostId: string | null): Promise<boolean> {
+    if (hostId === activeRemoteHostId) return true;
+    setSwitchingEnv(true);
+    setError(null);
+    try {
+      if (hostId) {
+        await api.connectRemoteHost(hostId);
+      } else if (activeRemoteHostId) {
+        await api.disconnectRemoteHost(activeRemoteHostId);
+      }
+      envEpochRef.current += 1;
+      setApiRemoteHost(hostId);
+      setActiveRemoteHostIdState(hostId);
+      setRemoteHosts((prev) =>
+        prev.map((h) => ({
+          ...h,
+          active: h.id === hostId,
+          connected: hostId ? h.id === hostId : false,
+        })),
+      );
+      clearEnvironmentState();
+      await Promise.allSettled([loadWorkspaces(), loadAllSessions(), loadACPStatus()]);
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to switch environment');
+      return false;
+    } finally {
+      setSwitchingEnv(false);
+    }
+  }
+
   function handleOpenAddRepo() {
+    if (activeRemoteHostId) {
+      openAddProjectModal(activeRemoteHostId);
+      return;
+    }
     void handlePickFolder();
+  }
+
+  async function handleSubmitAddProject() {
+    const trimmedPath = addProjectPath.trim();
+    if (!trimmedPath) {
+      setAddProjectError('Folder path is required');
+      return;
+    }
+    setAddProjectSubmitting(true);
+    setAddProjectError(null);
+    try {
+      const targetEnv = addProjectEnv || null;
+      if (targetEnv !== activeRemoteHostId) {
+        const ok = await handleSwitchEnvironment(targetEnv);
+        if (!ok) {
+          setAddProjectError('Could not connect to selected environment');
+          return;
+        }
+      }
+      const derivedName =
+        addProjectName.trim() ||
+        trimmedPath.replace(/[\\/]+$/, '').split(/[\\/]/).pop() ||
+        trimmedPath;
+      await handleCreateWorkspace(derivedName, trimmedPath);
+      setAddProjectOpen(false);
+    } catch (err) {
+      setAddProjectError(err instanceof Error ? err.message : 'Failed to add project');
+    } finally {
+      setAddProjectSubmitting(false);
+    }
   }
 
   return (
@@ -1304,13 +1505,21 @@ export function App() {
           onRestartUpdate={() => void handleRestartStagedUpdate()}
           restartingUpdate={restartingUpdate}
           onCollapse={() => setSidebarOpen(false)}
+          remoteHosts={remoteHosts}
+          activeRemoteHostId={activeRemoteHostId}
+          switchingEnv={switchingEnv}
+          onSwitchEnvironment={(id) => void handleSwitchEnvironment(id)}
+          onManageRemoteHosts={() => {
+            setSettingsSection('remote');
+            setShowSettings(true);
+          }}
         />
       </div>
       <GlobalTooltipHost />
 
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-border px-3">
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
             {!sidebarOpen && (
               <Tooltip content="Show sidebar" side="bottom" triggerClassName="inline-flex shrink-0">
                 <Button variant="ghost" size="icon-sm" onClick={() => setSidebarOpen(true)}>
@@ -1320,7 +1529,7 @@ export function App() {
             )}
             {parentOfSelected && (
               <>
-                <Tooltip content={`Back to parent: ${parentOfSelected.title || parentOfSelected.branch_name}`} side="bottom" triggerClassName="inline-flex max-w-[160px] shrink-0">
+                <Tooltip content={`Back to parent: ${parentOfSelected.title || parentOfSelected.branch_name}`} side="bottom" triggerClassName="inline-flex min-w-0 max-w-[160px] shrink">
                   <button
                     type="button"
                     onClick={() => {
@@ -1328,22 +1537,22 @@ export function App() {
                       setSelectedFilePath(null);
                       setActiveTab('main');
                     }}
-                    className="inline-flex max-w-[160px] shrink-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                    className="inline-flex max-w-full cursor-pointer items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
                   >
                     <ArrowUpLeft className="size-3.5 shrink-0" />
                     <span className="truncate">{parentOfSelected.title || parentOfSelected.branch_name}</span>
                   </button>
                 </Tooltip>
-                <span className="text-muted-foreground/50">/</span>
+                <span className="shrink-0 text-muted-foreground/50">/</span>
               </>
             )}
             {selectedSession?.role && (
-              <Badge variant="outline" className="shrink-0">
-                <GitFork />
-                {selectedSession.role}
+              <Badge variant="outline" title={selectedSession.role} className="min-w-0 max-w-[160px] shrink">
+                <GitFork className="shrink-0" />
+                <span className="truncate">{selectedSession.role}</span>
               </Badge>
             )}
-            <h1 className="truncate text-[13px] font-medium">
+            <h1 className="min-w-0 truncate text-[13px] font-medium">
               {selectedSession
                 ? selectedSession.title || selectedSession.branch_name
                 : isResearchMode
@@ -1351,23 +1560,33 @@ export function App() {
                   : 'New thread'}
             </h1>
             {isResearchMode ? (
-              <Badge variant="outline" className="hidden sm:inline-flex">
-                <Brain />
+              <Badge variant="outline" className="hidden shrink-0 sm:inline-flex">
+                <Brain className="shrink-0" />
                 Research
               </Badge>
             ) : (
               selectedWorkspace && (
-                <Badge variant="outline" className="hidden sm:inline-flex">
-                  <Folder />
-                  {selectedWorkspace.name}
-                  {selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}
+                <Badge
+                  variant="outline"
+                  title={`${selectedWorkspace.name}${selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}`}
+                  className="hidden min-w-0 max-w-[200px] shrink sm:inline-flex"
+                >
+                  <Folder className="shrink-0" />
+                  <span className="truncate">
+                    {selectedWorkspace.name}
+                    {selectedSession?.repo_subpath ? ` / ${selectedSession.repo_subpath}` : ''}
+                  </span>
                 </Badge>
               )
             )}
             {isSelectedSessionGit && selectedSession && (
-              <Badge variant="outline" className="hidden font-mono md:inline-flex">
-                <GitBranch />
-                {selectedSession.branch_name}
+              <Badge
+                variant="outline"
+                title={selectedSession.branch_name}
+                className="hidden min-w-0 max-w-[200px] shrink font-mono md:inline-flex"
+              >
+                <GitBranch className="shrink-0" />
+                <span className="truncate">{selectedSession.branch_name}</span>
               </Badge>
             )}
           </div>
@@ -1382,7 +1601,11 @@ export function App() {
             {selectedSession && (
               <>
                 {parentOfSelected && (
-                  <Tooltip content="Send this sub-agent's output and file summary to the parent thread" side="bottom" triggerClassName="hidden lg:inline-flex shrink-0">
+                  <Tooltip
+                    content="Send this sub-agent's output and file summary to the parent thread"
+                    side="bottom"
+                    triggerClassName="hidden lg:inline-flex shrink-0"
+                  >
                     <Button
                       variant="outline"
                       size="sm"
@@ -1399,7 +1622,11 @@ export function App() {
                     </Button>
                   </Tooltip>
                 )}
-                <Tooltip content="Spawn a parallel sub-agent from this thread" side="bottom" triggerClassName="hidden md:inline-flex shrink-0">
+                <Tooltip
+                  content="Spawn a parallel sub-agent from this thread"
+                  side="bottom"
+                  triggerClassName="hidden md:inline-flex shrink-0"
+                >
                   <Button
                     variant="outline"
                     size="sm"
@@ -2034,7 +2261,14 @@ export function App() {
             quittingRef.current = true;
           }}
           onUpdatePrefs={updatePrefs}
-          onClose={() => setShowSettings(false)}
+          onClose={() => {
+            setShowSettings(false);
+            void loadRemoteHosts().then((changed) => {
+              if (changed) {
+                void Promise.allSettled([loadWorkspaces(), loadAllSessions(), loadACPStatus()]);
+              }
+            });
+          }}
           onOpenAccount={() => {
             setShowSettings(false);
             setShowAccountModal(true);
@@ -2293,6 +2527,239 @@ export function App() {
         </div>
       )}
       <ContextMenu />
+      {addProjectOpen && (
+        <Dialog
+          onClose={() => {
+            if (!addProjectSubmitting) setAddProjectOpen(false);
+          }}
+          title="Add project"
+          description="Choose an environment and point to a repository folder."
+        >
+          <div className="space-y-4 px-5 py-4">
+            <div className="space-y-1.5">
+              <label htmlFor="add-project-env" className="text-xs font-medium text-foreground">
+                Environment
+              </label>
+              <select
+                id="add-project-env"
+                value={addProjectEnv}
+                disabled={addProjectSubmitting}
+                onChange={(e) => {
+                  remoteDirReqSeqRef.current += 1;
+                  const next = e.target.value;
+                  setAddProjectEnv(next);
+                  setAddProjectError(null);
+                  setRemoteDirCwd('');
+                  setRemoteDirParent('');
+                  setRemoteDirItems([]);
+                  setRemoteDirError(null);
+                  setRemoteDirShowHidden(false);
+                  setRemoteDirHiddenCount(0);
+                  if (next) {
+                    void loadRemoteDirs(next, undefined, false);
+                  } else {
+                    setRemoteDirLoading(false);
+                  }
+                }}
+                className="flex h-8 w-full rounded-md border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+              >
+                <option value="">Local (this machine)</option>
+                {remoteHosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name} ({h.user ? `${h.user}@` : ''}
+                    {h.host})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {!addProjectEnv ? (
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={addProjectSubmitting || pickingFolder}
+                  onClick={() => {
+                    setAddProjectOpen(false);
+                    void (async () => {
+                      if (activeRemoteHostId) {
+                        const ok = await handleSwitchEnvironment(null);
+                        if (!ok) return;
+                      }
+                      await handlePickFolder();
+                    })();
+                  }}
+                >
+                  Browse local folder…
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-1.5 rounded-md border border-border bg-muted/20 p-2">
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <span className="truncate font-mono text-[11px] text-muted-foreground" title={remoteDirCwd || undefined}>
+                    {remoteDirCwd || 'Remote folders'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={remoteDirLoading || addProjectSubmitting}
+                    onClick={() => {
+                      const next = !remoteDirShowHidden;
+                      setRemoteDirShowHidden(next);
+                      void loadRemoteDirs(addProjectEnv, remoteDirCwd || addProjectPath || undefined, next);
+                    }}
+                    className={cn(
+                      'shrink-0 rounded px-1.5 py-0.5 text-[11px] transition-colors',
+                      remoteDirShowHidden
+                        ? 'bg-primary/15 text-primary'
+                        : 'text-muted-foreground hover:bg-muted hover:text-foreground',
+                    )}
+                  >
+                    {remoteDirShowHidden ? 'Hide hidden' : 'Show hidden'}
+                  </button>
+                </div>
+                {remoteDirError && (
+                  <p className="px-0.5 text-[11px] text-destructive">{remoteDirError}</p>
+                )}
+                <div className="max-h-56 overflow-y-auto rounded border border-border/60 bg-background py-1">
+                  {remoteDirCwd && remoteDirParent && remoteDirParent !== remoteDirCwd && (
+                    <button
+                      type="button"
+                      disabled={remoteDirLoading}
+                      onClick={() => void loadRemoteDirs(addProjectEnv, remoteDirParent)}
+                      className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                    >
+                      <ArrowUpLeft className="h-3.5 w-3.5 shrink-0" />
+                      <span className="font-mono">..</span>
+                    </button>
+                  )}
+                  {remoteDirItems.map((name) => {
+                    const nextPath =
+                      remoteDirCwd && remoteDirCwd !== '/'
+                        ? `${remoteDirCwd.replace(/\/+$/, '')}/${name}`
+                        : `/${name}`;
+                    const isHidden = name.startsWith('.');
+                    return (
+                      <button
+                        key={name}
+                        type="button"
+                        disabled={remoteDirLoading}
+                        onClick={() => void loadRemoteDirs(addProjectEnv, nextPath)}
+                        className={cn(
+                          'flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-muted disabled:opacity-50',
+                          isHidden ? 'text-muted-foreground' : 'text-foreground',
+                        )}
+                      >
+                        <Folder className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span className="truncate font-mono">{name}</span>
+                      </button>
+                    );
+                  })}
+                  {remoteDirLoading && remoteDirItems.length === 0 && (
+                    <div className="flex items-center gap-2 px-2.5 py-2 text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      <span>Loading folders…</span>
+                    </div>
+                  )}
+                  {!remoteDirLoading && remoteDirItems.length === 0 && !remoteDirError && (
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs text-muted-foreground">
+                      <span>
+                        {!remoteDirShowHidden && remoteDirHiddenCount > 0
+                          ? `No visible subdirectories (${remoteDirHiddenCount} hidden)`
+                          : 'No subdirectories'}
+                      </span>
+                      {!remoteDirShowHidden && remoteDirHiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRemoteDirShowHidden(true);
+                            void loadRemoteDirs(addProjectEnv, remoteDirCwd || addProjectPath || undefined, true);
+                          }}
+                          className="shrink-0 text-[11px] font-medium text-primary hover:underline"
+                        >
+                          Show hidden
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label htmlFor="add-project-path" className="text-xs font-medium text-foreground">
+                {addProjectEnv ? 'Remote folder path' : 'Folder path'}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  id="add-project-path"
+                  value={addProjectPath}
+                  disabled={addProjectSubmitting}
+                  onChange={(e) => setAddProjectPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleSubmitAddProject();
+                    }
+                  }}
+                  placeholder={addProjectEnv ? '/home/ubuntu/my-project' : '/path/to/repo'}
+                  className="h-8 font-mono text-xs"
+                />
+                {addProjectEnv && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-8 shrink-0 px-2.5 text-xs"
+                    disabled={remoteDirLoading || addProjectSubmitting}
+                    onClick={() => void loadRemoteDirs(addProjectEnv, addProjectPath || undefined)}
+                  >
+                    {remoteDirLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Open'}
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="add-project-name" className="text-xs font-medium text-foreground">
+                Name (optional)
+              </label>
+              <Input
+                id="add-project-name"
+                value={addProjectName}
+                disabled={addProjectSubmitting}
+                onChange={(e) => setAddProjectName(e.target.value)}
+                placeholder="Defaults to folder name"
+                className="h-8 text-xs"
+              />
+            </div>
+
+            {addProjectError && (
+              <p className="text-xs text-destructive">{addProjectError}</p>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={addProjectSubmitting}
+                onClick={() => setAddProjectOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                disabled={addProjectSubmitting || !addProjectPath.trim()}
+                onClick={() => void handleSubmitAddProject()}
+              >
+                {addProjectSubmitting ? 'Adding…' : 'Add project'}
+              </Button>
+            </div>
+          </div>
+        </Dialog>
+      )}
       </div>
       <SplashScreen ready={bootReady} onDone={handleSplashDone} />
     </>

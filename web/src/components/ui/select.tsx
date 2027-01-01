@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { cn } from '../../lib/utils';
@@ -7,6 +7,7 @@ export interface SelectOption {
   value: string;
   label: string;
   hint?: string;
+  icon?: ReactNode;
   disabled?: boolean;
 }
 
@@ -17,6 +18,7 @@ export interface SelectProps {
   placeholder?: string;
   label?: string;
   ariaLabel?: string;
+  leading?: ReactNode;
   side?: 'top' | 'bottom';
   align?: 'left' | 'right';
   size?: 'default' | 'sm' | 'xs';
@@ -48,6 +50,7 @@ export function Select({
   placeholder = 'Select…',
   label,
   ariaLabel,
+  leading,
   side = 'bottom',
   align = 'right',
   size = 'sm',
@@ -167,7 +170,10 @@ export function Select({
           className,
         )}
       >
-        <span className="truncate">{selected?.label ?? placeholder}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          {leading ?? selected?.icon}
+          <span className="truncate">{selected?.label ?? placeholder}</span>
+        </span>
         <ChevronDown
           className={cn(
             'size-3.5 shrink-0 text-muted-foreground transition-transform duration-150',
@@ -219,6 +225,7 @@ export function Select({
                       : 'text-popover-foreground hover:bg-accent/60',
                   )}
                 >
+                  {opt.icon}
                   <span className="truncate">{opt.label}</span>
                   <span className="ml-auto flex shrink-0 items-center gap-1.5">
                     {opt.hint && (

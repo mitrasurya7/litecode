@@ -12,7 +12,7 @@ import { Input, Kbd } from '../components/ui/input';
 import { Select } from '../components/ui/select';
 import { buildThemePrompt, sanitizeBgImageUrl, sanitizeCustomThemeCss, THEME_PRESETS, type LiteCodePrefs, type ThemeMode, type UIFont, type UIRadius } from '../lib/prefs';
 import { cn } from '../lib/utils';
-import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, PairedDevice, ProviderInfo, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, UsageOverview, UsagePeriod, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
+import type { ACPOption, ACPStatus, BrowserMCPDepsStatus, MCPKeyValue, MCPServer, MCPTransport, PairedDevice, ProviderInfo, RemoteHost, RemotePairingInfo, Skill, TTSModelId, TTSStatus, UpdateStatus, UsageOverview, UsagePeriod, VoiceLanguage, VoiceStatus, WorktreeStats } from '../types/api';
 
 export type SettingsSection = 'general' | 'remote' | 'voice' | 'skills' | 'mcp' | 'providers' | 'usage' | 'worktrees' | 'keybindings' | 'about';
 
@@ -1180,7 +1180,7 @@ function AboutSection({
     }
   };
 
-  const currentVersion = status?.current_version || '0.2.4';
+  const currentVersion = status?.current_version || '0.3.0';
 
   return (
     <div className="space-y-4 text-[13px]">
@@ -2611,6 +2611,304 @@ function RemotePairingSection() {
           </div>
         )}
       </div>
+
+      <RemoteSSHSection />
+    </div>
+  );
+}
+
+function RemoteSSHSection() {
+  const [hosts, setHosts] = useState<RemoteHost[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [testNote, setTestNote] = useState<Record<string, { ok: boolean; text: string }>>({});
+
+  const [name, setName] = useState('');
+  const [host, setHost] = useState('');
+  const [user, setUser] = useState('');
+  const [port, setPort] = useState('22');
+  const [remotePort, setRemotePort] = useState('27480');
+  const [identityFile, setIdentityFile] = useState('');
+
+  const load = async () => {
+    try {
+      const list = await api.listRemoteHosts();
+      setHosts(list);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load SSH hosts');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const handleAdd = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim() || !host.trim()) {
+      setError('Name and host are required.');
+      return;
+    }
+    setBusyId('create');
+    setError(null);
+    try {
+      const created = await api.createRemoteHost({
+        name: name.trim(),
+        host: host.trim(),
+        user: user.trim() || undefined,
+        port: Number(port) || 22,
+        remote_port: Number(remotePort) || 27480,
+        identity_file: identityFile.trim() || undefined,
+      });
+      setHosts((prev) => [created, ...prev]);
+      setName('');
+      setHost('');
+      setUser('');
+      setPort('22');
+      setRemotePort('27480');
+      setIdentityFile('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to add SSH host');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTest = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      const res = await api.testRemoteHost(id);
+      setTestNote((prev) => ({
+        ...prev,
+        [id]: res.ok
+          ? {
+              ok: true,
+              text: [
+                res.system ? `SSH OK · ${res.system}` : 'SSH OK',
+                res.binary_path ? `litecode: ${res.binary_path}` : 'litecode binary not found yet',
+              ].join(' · '),
+            }
+          : { ok: false, text: res.error || 'SSH test failed' },
+      }));
+    } catch (err) {
+      setTestNote((prev) => ({
+        ...prev,
+        [id]: { ok: false, text: err instanceof Error ? err.message : 'SSH test failed' },
+      }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleBootstrap = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      const res = await api.bootstrapRemoteHost(id);
+      setHosts((prev) => prev.map((h) => (h.id === id ? res.host : h)));
+      setTestNote((prev) => ({
+        ...prev,
+        [id]: { ok: true, text: `Remote server ready · ${res.status}` },
+      }));
+    } catch (err) {
+      setTestNote((prev) => ({
+        ...prev,
+        [id]: { ok: false, text: err instanceof Error ? err.message : 'Failed to start remote server' },
+      }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleConnect = async (id: string, currentlyConnected: boolean) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      if (currentlyConnected) {
+        await api.disconnectRemoteHost(id);
+        setHosts((prev) =>
+          prev.map((h) => (h.id === id ? { ...h, connected: false, active: false } : h)),
+        );
+        setTestNote((prev) => ({ ...prev, [id]: { ok: true, text: 'Disconnected' } }));
+      } else {
+        const res = await api.connectRemoteHost(id);
+        setHosts((prev) => prev.map((h) => (h.id === id ? res.host : { ...h, active: false })));
+        setTestNote((prev) => ({
+          ...prev,
+          [id]: { ok: true, text: `Connected via SSH tunnel (127.0.0.1:${res.local_port})` },
+        }));
+      }
+    } catch (err) {
+      setTestNote((prev) => ({
+        ...prev,
+        [id]: { ok: false, text: err instanceof Error ? err.message : 'Tunnel failed' },
+      }));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDelete = async (id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await api.deleteRemoteHost(id);
+      setHosts((prev) => prev.filter((h) => h.id !== id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete SSH host');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-3 rounded-lg border border-border bg-secondary/20 p-4">
+      <div>
+        <p className="text-[13px] font-medium">Remote SSH Environments</p>
+        <p className="text-xs text-muted-foreground">
+          Connect to a remote Linux/macOS host running LiteCode over SSH tunnel (T3-style).
+          Agents, git worktrees, and workspaces run directly on the remote host.
+          Tip: enable <code className="font-mono text-[11px]">ControlMaster</code> in{' '}
+          <code className="font-mono text-[11px]">~/.ssh/config</code> for instant reconnects.
+        </p>
+      </div>
+
+      {error && (
+        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={(e) => void handleAdd(e)} className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Label (e.g. Prod VPS)"
+          className="h-8 text-xs"
+        />
+        <Input
+          value={host}
+          onChange={(e) => setHost(e.target.value)}
+          placeholder="Host or ssh config alias"
+          className="h-8 text-xs"
+        />
+        <Input
+          value={user}
+          onChange={(e) => setUser(e.target.value)}
+          placeholder="User (optional)"
+          className="h-8 text-xs"
+        />
+        <Input
+          value={port}
+          onChange={(e) => setPort(e.target.value)}
+          placeholder="SSH port (22)"
+          className="h-8 text-xs"
+        />
+        <Input
+          value={remotePort}
+          onChange={(e) => setRemotePort(e.target.value)}
+          placeholder="Remote LiteCode port (27480)"
+          className="h-8 text-xs"
+        />
+        <Input
+          value={identityFile}
+          onChange={(e) => setIdentityFile(e.target.value)}
+          placeholder="Identity file (optional)"
+          className="h-8 text-xs"
+        />
+        <div className="sm:col-span-3">
+          <Button type="submit" size="sm" variant="outline" disabled={busyId === 'create'}>
+            {busyId === 'create' ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            Add SSH Environment
+          </Button>
+        </div>
+      </form>
+
+      {loading ? (
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <Loader2 className="size-3.5 animate-spin" /> Loading SSH environments...
+        </div>
+      ) : hosts.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No remote SSH environments configured yet.</p>
+      ) : (
+        <div className="divide-y divide-border rounded-md border border-border bg-background/60">
+          {hosts.map((item) => {
+            const note = testNote[item.id];
+            return (
+              <div key={item.id} className="space-y-1.5 px-3 py-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-medium">{item.name}</span>
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          'text-[10px]',
+                          item.connected
+                            ? 'border-emerald-500/40 text-emerald-500'
+                            : 'text-muted-foreground',
+                        )}
+                      >
+                        {item.connected ? 'Connected' : 'Disconnected'}
+                      </Badge>
+                    </div>
+                    <p className="truncate font-mono text-[11px] text-muted-foreground">
+                      {item.user ? `${item.user}@` : ''}
+                      {item.host}:{item.port} → 127.0.0.1:{item.remote_port}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleTest(item.id)}
+                    >
+                      Test
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleBootstrap(item.id)}
+                    >
+                      Start Server
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleToggleConnect(item.id, item.connected)}
+                    >
+                      {item.connected ? 'Disconnect' : 'Connect'}
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      className="hover:text-destructive"
+                      disabled={busyId === item.id}
+                      onClick={() => void handleDelete(item.id)}
+                      aria-label={`Delete ${item.name}`}
+                    >
+                      <Trash2 className="size-3" />
+                    </Button>
+                  </div>
+                </div>
+                {note && (
+                  <p className={cn('text-[11px]', note.ok ? 'text-emerald-500' : 'text-destructive')}>
+                    {note.text}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

@@ -104,6 +104,12 @@ func pruneWorktreeMetadata(ctx context.Context, repoPath string) {
 // RunWorktreeBootstrap reads optional <repoPath>/.litecode.json, validates all paths,
 // copies listed ignored files, symlinks listed directories, and runs postCreateCommand.
 func RunWorktreeBootstrap(ctx context.Context, repoPath, worktreePath string) error {
+	return RunWorktreeBootstrapWithOptions(ctx, repoPath, worktreePath, true)
+}
+
+// RunWorktreeBootstrapWithOptions is like RunWorktreeBootstrap, allowing callers
+// to disable postCreateCommand execution for untrusted repositories.
+func RunWorktreeBootstrapWithOptions(ctx context.Context, repoPath, worktreePath string, allowPostCreate bool) error {
 	cfgPath := filepath.Join(repoPath, ".litecode.json")
 	data, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -179,23 +185,25 @@ func RunWorktreeBootstrap(ctx context.Context, repoPath, worktreePath string) er
 		}
 	}
 
-	if cmdStr := strings.TrimSpace(cfg.PostCreateCommand); cmdStr != "" {
-		var cmd *exec.Cmd
-		if runtime.GOOS == "windows" {
-			cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
-		} else {
-			cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
-		}
-		cmd.Dir = worktreePath
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			msg := strings.TrimSpace(stderr.String())
-			if msg == "" {
-				msg = strings.TrimSpace(stdout.String())
+	if allowPostCreate {
+		if cmdStr := strings.TrimSpace(cfg.PostCreateCommand); cmdStr != "" {
+			var cmd *exec.Cmd
+			if runtime.GOOS == "windows" {
+				cmd = exec.CommandContext(ctx, "cmd", "/C", cmdStr)
+			} else {
+				cmd = exec.CommandContext(ctx, "sh", "-c", cmdStr)
 			}
-			return fmt.Errorf("postCreateCommand failed: %w (%s)", err, msg)
+			cmd.Dir = worktreePath
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				msg := strings.TrimSpace(stderr.String())
+				if msg == "" {
+					msg = strings.TrimSpace(stdout.String())
+				}
+				return fmt.Errorf("postCreateCommand failed: %w (%s)", err, msg)
+			}
 		}
 	}
 

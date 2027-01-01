@@ -263,19 +263,11 @@ func (p *ACPProcess) openaiRespondPermission(rawID json.RawMessage, optionID str
 	if p.pendingApprovals != nil && len(p.pendingApprovals) == 0 {
 		// keep map non-nil
 	}
-	for i := len(p.events) - 1; i >= 0; i-- {
-		if p.events[i].Type == "permission_request" &&
-			p.events[i].Status == "" &&
-			eventRawIDMatches(p.events[i].RawID, key) {
-			p.events[i].Status = "resolved"
-			if allowed {
-				p.events[i].Text = "Allowed"
-			} else {
-				p.events[i].Text = "Denied"
-			}
-			break
-		}
+	label := "Denied"
+	if allowed {
+		label = "Allowed"
 	}
+	p.markPermissionResolvedLocked(rawID, label)
 	p.mu.Unlock()
 
 	if !ok {
@@ -340,15 +332,7 @@ func (p *ACPProcess) openaiRequestPermission(ctx context.Context, title, detail 
 		p.mu.Lock()
 		delete(p.openaiPendingPerms, reqID)
 		delete(p.pendingApprovals, reqID)
-		for i := len(p.events) - 1; i >= 0; i-- {
-			if p.events[i].Type == "permission_request" &&
-				p.events[i].Status == "" &&
-				eventRawIDMatches(p.events[i].RawID, reqID) {
-				p.events[i].Status = "resolved"
-				p.events[i].Text = "Cancelled"
-				break
-			}
-		}
+		p.markPermissionResolvedLocked(rawID, "Cancelled")
 		p.mu.Unlock()
 		return false, ctx.Err()
 	}

@@ -520,3 +520,120 @@ func TestCompactSessionTurnEventsFallbackOnUserSubstring(t *testing.T) {
 		t.Fatalf("unexpected compacted text: %q", last["text"])
 	}
 }
+
+func TestSpawnProposalStatesCascadeDelete(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ws, err := store.CreateWorkspace(ctx, Workspace{ID: "ws-sp", Name: "repo", RepoPath: "/tmp/repo"})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	sess, err := store.CreateSession(ctx, Session{
+		ID:           "s-sp-1",
+		WorkspaceID:  ws.ID,
+		Title:        "t1",
+		BranchName:   "main",
+		WorktreePath: "/tmp/repo",
+		AgentCommand: "acp",
+		Status:       "idle",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if err := store.UpsertSpawnProposalState(ctx, sess.ID, "prop-1", SpawnProposalState{Status: "spawned", Count: 2}); err != nil {
+		t.Fatalf("UpsertSpawnProposalState spawned: %v", err)
+	}
+	if err := store.UpsertSpawnProposalState(ctx, sess.ID, "prop-2", SpawnProposalState{Status: "dismissed", Count: 0}); err != nil {
+		t.Fatalf("UpsertSpawnProposalState dismissed: %v", err)
+	}
+
+	// Update existing key
+	if err := store.UpsertSpawnProposalState(ctx, sess.ID, "prop-1", SpawnProposalState{Status: "spawned", Count: 3}); err != nil {
+		t.Fatalf("UpsertSpawnProposalState update: %v", err)
+	}
+
+	got, err := store.ListSpawnProposalStates(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListSpawnProposalStates: %v", err)
+	}
+	if len(got) != 2 || got["prop-1"].Count != 3 || got["prop-1"].Status != "spawned" || got["prop-2"].Status != "dismissed" {
+		t.Fatalf("unexpected states: %+v", got)
+	}
+
+	// Deleting the session must cascade-delete spawn_proposal_states rows
+	if err := store.DeleteSession(ctx, sess.ID); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	var remaining int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM spawn_proposal_states WHERE session_id = ?`, sess.ID).Scan(&remaining); err != nil {
+		t.Fatalf("count remaining: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 spawn_proposal_states after session delete, got %d", remaining)
+	}
+}
+
+func TestUpdateSessionPermissionStatus(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	ws, err := store.CreateWorkspace(ctx, Workspace{ID: "ws-perm", Name: "Perm", RepoPath: "/tmp/perm"})
+	if err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+	sess, err := store.CreateSession(ctx, Session{
+		ID:           "sess-perm",
+		WorkspaceID:  ws.ID,
+		Title:        "Perm Test",
+		BranchName:   "main",
+		WorktreePath: "/tmp/perm",
+		AgentCommand: "acp",
+		Status:       "idle",
+	})
+	if err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// Insert numeric and string raw_id permission_request events.
+	if err := store.AppendSessionEvent(ctx, sess.ID, `{"type":"permission_request","raw_id":7,"title":"Run cmd"}`); err != nil {
+		t.Fatalf("AppendSessionEvent 1: %v", err)
+	}
+	if err := store.AppendSessionEvent(ctx, sess.ID, `{"type":"permission_request","raw_id":"req-9","title":"Edit file"}`); err != nil {
+		t.Fatalf("AppendSessionEvent 2: %v", err)
+	}
+
+	if err := store.UpdateSessionPermissionStatus(ctx, sess.ID, []byte(`7`), "resolved", "Allowed"); err != nil {
+		t.Fatalf("UpdateSessionPermissionStatus numeric: %v", err)
+	}
+	if err := store.UpdateSessionPermissionStatus(ctx, sess.ID, []byte(`"req-9"`), "resolved", "Denied"); err != nil {
+		t.Fatalf("UpdateSessionPermissionStatus string: %v", err)
+	}
+	// Updating an already resolved request must be a no-op.
+	if err := store.UpdateSessionPermissionStatus(ctx, sess.ID, []byte(`7`), "resolved", "Denied"); err != nil {
+		t.Fatalf("UpdateSessionPermissionStatus repeat: %v", err)
+	}
+
+	events, err := store.ListSessionEvents(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("ListSessionEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(events))
+	}
+	if !strings.Contains(events[0], `"status":"resolved"`) || !strings.Contains(events[0], `"text":"Allowed"`) {
+		t.Fatalf("unexpected first event: %s", events[0])
+	}
+	if !strings.Contains(events[1], `"status":"resolved"`) || !strings.Contains(events[1], `"text":"Denied"`) {
+		t.Fatalf("unexpected second event: %s", events[1])
+	}
+}

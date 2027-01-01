@@ -3,7 +3,6 @@ import { Check, ChevronRight, ChevronUp, Plus, Search, SquareTerminal, Star } fr
 import antigravityIcon from '../assets/antigravity.png';
 import claudeIcon from '../assets/claude.png';
 import codexIcon from '../assets/codex.png';
-import ompIcon from '../assets/omp.png';
 import { fetchAppSettings, saveAppSetting } from '../lib/prefs';
 import { cn, usePopover } from '../lib/utils';
 import type { ACPOption, PermissionMode, ProviderInfo } from '../types/api';
@@ -190,7 +189,6 @@ export function detectProviderIdFromCommand(agentCommand: string): string {
   if (bin === 'codex') return 'codex';
   if (bin === 'claude') return 'claude';
   if (bin === 'opencode') return 'opencode';
-  if (bin === 'omp') return 'omp';
   return 'agy';
 }
 
@@ -264,7 +262,6 @@ export function providerIconSrc(mark?: string): string | undefined {
   if (!mark) return antigravityIcon;
   if (mark === 'Cl') return claudeIcon;
   if (mark === 'Cx') return codexIcon;
-  if (mark === 'Om') return ompIcon;
   return undefined;
 }
 
@@ -291,7 +288,6 @@ export function ProviderMark({
         className={cn(
           'size-3.5 shrink-0 select-none object-contain',
           mark === 'Cx' && 'dark:invert',
-          mark === 'Om' && 'rounded-[3px]',
           className,
         )}
       />
@@ -374,8 +370,7 @@ const RAIL_PROVIDER_ORDER: Record<string, number> = {
   claude: 1,
   opencode: 2,
   agy: 3,
-  omp: 4,
-  terminal: 5,
+  terminal: 4,
 };
 
 const FAVORITES_TAB = '__favorites__';
@@ -387,9 +382,9 @@ function isEffortLabel(label: string): boolean {
 function splitModelName(name: string): { base: string; variant: string } | null {
   const m = name.trim().match(/^(.+?)\s*\(([^()]+)\)$/);
   if (!m) return null;
-  // Don't treat provider names like "Antigravity (agy)" or "OMP (Oh My Pi)" or "Shell (sh)" as model variants.
+  // Don't treat provider names like "Antigravity (agy)" or "Shell (sh)" as model variants.
   const variantLower = m[2].trim().toLowerCase();
-  if (variantLower === 'agy' || variantLower === 'oh my pi' || variantLower === 'sh') {
+  if (variantLower === 'agy' || variantLower === 'sh') {
     return null;
   }
   return { base: m[1].trim(), variant: m[2].trim() };
@@ -403,7 +398,6 @@ function resolveBucketId(m: PickerModel, fallbackMark?: string): string {
   if (mk === 'Cx') return 'codex';
   if (mk === 'Cl') return 'claude';
   if (mk === 'Oc') return 'opencode';
-  if (mk === 'Om') return 'omp';
   return 'agy';
 }
 

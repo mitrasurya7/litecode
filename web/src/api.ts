@@ -13,6 +13,9 @@ import type {
   PairedDevice,
   MergeCheckResult,
   MCPServer,
+  RemoteHost,
+  RemoteHostRequest,
+  RemoteHostTestResult,
   RemotePairingInfo,
   ReportToParentResponse,
   Session,
@@ -31,6 +34,40 @@ import type {
   WorktreePruneResult,
   WorktreeStats,
 } from './types/api';
+
+let activeRemoteHostId: string | null = null;
+
+export function setApiRemoteHost(hostId: string | null): void {
+  activeRemoteHostId = hostId && hostId.trim() ? hostId.trim() : null;
+}
+
+export function getApiRemoteHost(): string | null {
+  return activeRemoteHostId;
+}
+
+function isLocalOnlyApiPath(path: string): boolean {
+  return (
+    path.startsWith('/api/auth/csrf') ||
+    path.startsWith('/api/remote/') ||
+    path.startsWith('/api/app/quit') ||
+    path.startsWith('/api/update/') ||
+    path.startsWith('/api/dialog/folder') ||
+    path.startsWith('/api/clipboard/') ||
+    path.startsWith('/api/voice/')
+  );
+}
+
+export function apiUrl(path: string): string {
+  if (!activeRemoteHostId || !path.startsWith('/api/') || isLocalOnlyApiPath(path)) {
+    return path;
+  }
+  return `/api/remote/hosts/${encodeURIComponent(activeRemoteHostId)}/proxy${path}`;
+}
+
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${apiUrl(path)}`;
+}
 
 let cachedCsrfToken: string | null = null;
 let csrfInflight: Promise<string | null> | null = null;
@@ -79,8 +116,9 @@ async function fetchWithCSRF(url: string, init?: RequestInit): Promise<Response>
     };
   };
 
+  const resolvedUrl = apiUrl(url);
   const token = mutating ? await getCsrfToken(false) : null;
-  const res = await fetch(url, buildInit(token));
+  const res = await fetch(resolvedUrl, buildInit(token));
   if (mutating && res.status === 403) {
     try {
       const body = (await res.clone().json()) as { error?: string };
@@ -88,7 +126,7 @@ async function fetchWithCSRF(url: string, init?: RequestInit): Promise<Response>
         cachedCsrfToken = null;
         const freshToken = await getCsrfToken(true);
         if (freshToken) {
-          return fetch(url, buildInit(freshToken));
+          return fetch(resolvedUrl, buildInit(freshToken));
         }
       }
     } catch {
@@ -155,6 +193,51 @@ export const api = {
     ),
   deletePairedDevice: (id: string) =>
     request<void>(`/api/remote/devices/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  listRemoteHosts: () => request<RemoteHost[]>('/api/remote/hosts'),
+  createRemoteHost: (data: RemoteHostRequest) =>
+    request<RemoteHost>('/api/remote/hosts', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  updateRemoteHost: (id: string, data: RemoteHostRequest) =>
+    request<RemoteHost>(`/api/remote/hosts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  deleteRemoteHost: (id: string) =>
+    request<void>(`/api/remote/hosts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  getActiveRemoteHost: () => request<{ host_id: string }>('/api/remote/hosts/active'),
+  setActiveRemoteHost: (hostId: string | null) =>
+    request<{ host_id: string }>('/api/remote/hosts/active', {
+      method: 'PUT',
+      body: JSON.stringify({ host_id: hostId ?? '' }),
+    }),
+  connectRemoteHost: (id: string) =>
+    request<{ connected: boolean; local_port: number; host: RemoteHost }>(
+      `/api/remote/hosts/${encodeURIComponent(id)}/connect`,
+      { method: 'POST' },
+    ),
+  disconnectRemoteHost: (id: string) =>
+    request<{ connected: boolean }>(
+      `/api/remote/hosts/${encodeURIComponent(id)}/disconnect`,
+      { method: 'POST' },
+    ),
+  bootstrapRemoteHost: (id: string) =>
+    request<{ ok: boolean; status: string; host: RemoteHost }>(
+      `/api/remote/hosts/${encodeURIComponent(id)}/bootstrap`,
+      { method: 'POST' },
+    ),
+  listRemoteDirs: (id: string, dirPath?: string, showHidden = false) => {
+    const params = new URLSearchParams();
+    if (dirPath && dirPath.trim()) params.set('path', dirPath.trim());
+    if (showHidden) params.set('hidden', '1');
+    const q = params.toString() ? `?${params.toString()}` : '';
+    return request<{ path: string; parent: string; dirs: string[]; hidden_count?: number }>(
+      `/api/remote/hosts/${encodeURIComponent(id)}/ls${q}`,
+    );
+  },
+  testRemoteHost: (id: string) =>
+    request<RemoteHostTestResult>(`/api/remote/hosts/${encodeURIComponent(id)}/test`, { method: 'POST' }),
   getACPStatus: () => request<ACPStatus>('/api/acp/status'),
   getACPModels: () =>
     request<{
@@ -546,6 +629,22 @@ export const api = {
     }),
   getSessionEvents: (id: string) =>
     request<ACPEvent[]>(`/api/sessions/${encodeURIComponent(id)}/events`),
+  getSpawnProposalStates: (id: string) =>
+    request<Record<string, import('./types/api').SpawnProposalState>>(
+      `/api/sessions/${encodeURIComponent(id)}/spawn-proposals`,
+    ),
+  setSpawnProposalState: (
+    id: string,
+    key: string,
+    state: import('./types/api').SpawnProposalState,
+  ) =>
+    request<import('./types/api').SpawnProposalState>(
+      `/api/sessions/${encodeURIComponent(id)}/spawn-proposals/${encodeURIComponent(key)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(state),
+      },
+    ),
   getSessionEventsPage: (
     id: string,
     opts?: { beforeId?: number; afterId?: number; limit?: number },
@@ -737,10 +836,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ url }),
     }),
-  liveBrowserStreamUrl: () => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    return `${proto}//${window.location.host}/api/browser/live/stream`;
-  },
+  liveBrowserStreamUrl: () => wsUrl('/api/browser/live/stream'),
   getVoiceStatus: () => request<VoiceStatus>('/api/voice/status'),
   downloadVoiceModel: (model: 'base' | 'small' | 'large-v3-turbo') =>
     request<VoiceStatus>('/api/voice/download-model', {

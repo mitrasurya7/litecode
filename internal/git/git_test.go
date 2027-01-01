@@ -501,4 +501,57 @@ func TestPruneOrphanWorktreesAndBootstrap(t *testing.T) {
 	if err := RunWorktreeBootstrap(ctx, repo, wtActive); err == nil {
 		t.Fatal("expected RunWorktreeBootstrap to reject ../ path traversal")
 	}
+
+	// Test RunWorktreeBootstrapWithOptions: allowPostCreate=false skips postCreateCommand.
+	skipCfg := `{
+		"copyIgnoredFiles": [".env.local"],
+		"postCreateCommand": "echo should-not-run > .skipped"
+	}`
+	if err := os.WriteFile(filepath.Join(repo, ".litecode.json"), []byte(skipCfg), 0o644); err != nil {
+		t.Fatalf("write skipCfg: %v", err)
+	}
+	if err := RunWorktreeBootstrapWithOptions(ctx, repo, wtActive, false); err != nil {
+		t.Fatalf("RunWorktreeBootstrapWithOptions(false): %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wtActive, ".skipped")); !os.IsNotExist(err) {
+		t.Fatalf("expected postCreateCommand to be skipped when allowPostCreate=false")
+	}
+
+	// Verify .litecode/ was added idempotently (exactly once) to .git/info/exclude.
+	excludeBytes, err := os.ReadFile(filepath.Join(repo, ".git", "info", "exclude"))
+	if err != nil {
+		t.Fatalf("read info/exclude: %v", err)
+	}
+	count := 0
+	for _, line := range strings.Split(string(excludeBytes), "\n") {
+		if strings.TrimSpace(line) == ".litecode/" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected .litecode/ once in info/exclude, got %d (%q)", count, string(excludeBytes))
+	}
+}
+
+func TestWorktreeAddFromValidationAndEmptyRepo(t *testing.T) {
+	ctx := context.Background()
+	emptyRepo := t.TempDir()
+	if _, err := run(ctx, emptyRepo, "init"); err != nil {
+		t.Fatalf("git init: %v", err)
+	}
+
+	wt := filepath.Join(emptyRepo, ".litecode", "worktrees", "s1")
+	if err := WorktreeAddFrom(ctx, emptyRepo, wt, "", ""); err == nil {
+		t.Fatal("expected empty branchName error")
+	}
+	if err := WorktreeAddFrom(ctx, emptyRepo, wt, "-evil", ""); err == nil {
+		t.Fatal("expected dash-prefixed branchName error")
+	}
+	if err := WorktreeAddFrom(ctx, emptyRepo, wt, "litecode/s1", "-evil"); err == nil {
+		t.Fatal("expected dash-prefixed baseRef error")
+	}
+	err := WorktreeAddFrom(ctx, emptyRepo, wt, "litecode/s1", "")
+	if err == nil || !strings.Contains(err.Error(), "no commits yet") {
+		t.Fatalf("expected friendly no-commits error, got %v", err)
+	}
 }

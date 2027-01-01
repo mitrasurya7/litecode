@@ -521,6 +521,38 @@ export interface RemotePairingInfo {
   qr_payload?: string;
 }
 
+export interface RemoteHost {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  user: string;
+  identity_file: string;
+  remote_port: number;
+  has_token: boolean;
+  connected: boolean;
+  active: boolean;
+  created_at: string;
+}
+
+export interface RemoteHostRequest {
+  name: string;
+  host: string;
+  port?: number;
+  user?: string;
+  identity_file?: string;
+  remote_port?: number;
+  remote_token?: string;
+}
+
+export interface RemoteHostTestResult {
+  ok: boolean;
+  system?: string;
+  binary_path?: string;
+  connected?: boolean;
+  error?: string;
+}
+
 export interface TTSStatus {
   piper_installed: boolean;
   piper_path?: string;
@@ -572,4 +604,9 @@ export interface WorktreePruneResult {
   pruned_completed: number;
   freed_bytes: number;
   errors?: string[];
+}
+
+export interface SpawnProposalState {
+  status: 'spawned' | 'dismissed';
+  count: number;
 }

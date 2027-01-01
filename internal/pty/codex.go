@@ -109,7 +109,7 @@ func (p *ACPProcess) codexHandshake(ephemeral bool) ([]ACPOption, []ACPOption, e
 	_, err := p.call("initialize", map[string]any{
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.2.4",
+			"version": "0.3.0",
 		},
 		"capabilities": map[string]any{
 			"experimentalApi": false,
@@ -803,21 +803,13 @@ func (p *ACPProcess) codexRespondPermission(rawID json.RawMessage, optionID stri
 		"result":  result,
 	})
 	if err == nil {
+		label := "Allowed"
+		if denied {
+			label = "Denied"
+		}
 		p.mu.Lock()
 		delete(p.pendingApprovals, key)
-		for i := len(p.events) - 1; i >= 0; i-- {
-			if p.events[i].Type == "permission_request" &&
-				strings.TrimSpace(string(p.events[i].RawID)) == key &&
-				p.events[i].Status == "" {
-				p.events[i].Status = "resolved"
-				if denied {
-					p.events[i].Text = "Denied"
-				} else {
-					p.events[i].Text = "Allowed"
-				}
-				break
-			}
-		}
+		p.markPermissionResolvedLocked(rawID, label)
 		p.mu.Unlock()
 	}
 	return err

@@ -173,7 +173,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	srv := New(store, pty.NewManager(), nil)
 
-	// /api/accounts exposes install_cmd for claude, codex, opencode, and omp (not agy).
+	// /api/accounts exposes install_cmd for claude, codex, and opencode (not agy).
 	req := newLocalRequest(http.MethodGet, "/api/accounts", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -190,7 +190,7 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	for _, a := range accRes.Accounts {
 		byID[a.ID] = a
 	}
-	for _, id := range []string{"claude", "codex", "opencode", "omp"} {
+	for _, id := range []string{"claude", "codex", "opencode"} {
 		if byID[id].InstallCmd == "" {
 			t.Fatalf("expected install_cmd for %s, got empty", id)
 		}
@@ -224,9 +224,6 @@ func TestProviderInstallMetadataAndValidation(t *testing.T) {
 	}
 	if provByID["opencode"].Kind != "acp" || provByID["opencode"].LaunchCmd != "opencode acp" || provByID["opencode"].Mark != "Oc" || provByID["opencode"].Category != "community" {
 		t.Fatalf("unexpected opencode provider info: %+v", provByID["opencode"])
-	}
-	if provByID["omp"].Kind != "acp" || provByID["omp"].LaunchCmd != "omp --mode=acp" || provByID["omp"].Category != "official" {
-		t.Fatalf("unexpected omp provider info: %+v", provByID["omp"])
 	}
 	if byID["agy"].Category != "official" || byID["codex"].Category != "official" || byID["claude"].Category != "official" || byID["opencode"].Category != "community" {
 		t.Fatalf("unexpected account categories: %+v", byID)
@@ -451,23 +448,6 @@ func TestProviderAuthDetectionIgnoresNoiseAndDetectsCredentials(t *testing.T) {
 		writeTestFile(t, filepath.Join(d2, ".local", "share", "opencode", "auth.json"), `{"anthropic":{"type":"api","key":"sk-1"}}`)
 		if !hasOpenCodeAuth(d2) {
 			t.Fatal("expected opencode authenticated with legacy auth.json")
-		}
-	})
-
-	t.Run("omp", func(t *testing.T) {
-		dir := t.TempDir()
-		writeTestFile(t, filepath.Join(dir, ".omp", "install-id"), "abc")
-		dbPath := filepath.Join(dir, ".omp", "agent", "agent.db")
-		execTestSQLite(t, dbPath,
-			`PRAGMA journal_mode=WAL;`,
-			`CREATE TABLE auth_credentials (id TEXT PRIMARY KEY);`,
-		)
-		if hasOMPAuth(dir) {
-			t.Fatal("omp with 0 auth_credentials rows should not be authenticated")
-		}
-		execTestSQLite(t, dbPath, `INSERT INTO auth_credentials (id) VALUES ('cred-1');`)
-		if !hasOMPAuth(dir) {
-			t.Fatal("expected omp authenticated with auth_credentials row")
 		}
 	})
 

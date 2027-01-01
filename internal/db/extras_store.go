@@ -297,7 +297,7 @@ func (s *Store) GetUsageOverview(ctx context.Context, period string, since *time
 		bucketFmt = "%Y-%m-%d"
 	}
 	seriesRows, err := s.db.QueryContext(ctx,
-		`SELECT strftime('`+bucketFmt+`', u.created_at) AS bucket,
+		`SELECT strftime('`+bucketFmt+`', u.created_at, 'localtime') AS bucket,
 		        COALESCE(SUM(u.total_tokens),0), COUNT(*)
 		 FROM session_usage u`+whereClause+`
 		 GROUP BY bucket ORDER BY bucket ASC`,

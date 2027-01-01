@@ -572,10 +572,6 @@ func isAgyCommand(fields []string) bool {
 	return len(fields) > 0 && filepath.Base(fields[0]) == "agy"
 }
 
-func isOMPCommand(fields []string) bool {
-	return len(fields) > 0 && filepath.Base(fields[0]) == "omp"
-}
-
 func isOpenCodeCommand(fields []string) bool {
 	return len(fields) > 0 && filepath.Base(fields[0]) == "opencode"
 }
@@ -601,10 +597,7 @@ func (m *ACPManager) buildExecCmd(workDir string, fields []string) *exec.Cmd {
 	cmd := exec.Command(bin, cmdArgs...)
 	cmd.Dir = workDir
 	setProcessGroup(cmd)
-	if isOMPCommand(fields) {
-		// omp authenticates via existing local credentials in ~/.omp, so preserve HOME.
-		cmd.Env = EnrichPATH(os.Environ())
-	} else if m.acpHome != "" {
+	if m.acpHome != "" {
 		scopeDir := m.acpHome
 		if isCodexCommand(fields) {
 			scopeDir = filepath.Join(filepath.Dir(m.acpHome), "accounts", "codex")
@@ -742,8 +735,6 @@ func (m *ACPManager) StartWithOptions(sessionID, workDir, command string, opts A
 				m.cacheProviderModels("claude", models)
 			} else if isOpenCodeCommand(fields) {
 				m.cacheProviderModels("opencode", models)
-			} else if isOMPCommand(fields) {
-				m.cacheProviderModels("omp", models)
 			}
 		}
 		if mdl := strings.TrimSpace(opts.InitialModel); mdl != "" {
@@ -1049,7 +1040,7 @@ func (p *ACPProcess) handshake() ([]ACPOption, []ACPOption, error) {
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]string{
 			"name":    "litecode",
-			"version": "0.2.4",
+			"version": "0.3.0",
 		},
 	}, 20*time.Second)
 	if err != nil {
@@ -1428,24 +1419,45 @@ func (p *ACPProcess) RespondPermission(rawID json.RawMessage, optionID string) e
 	})
 	if err == nil {
 		key := strings.TrimSpace(string(rawID))
+		lowerOpt := strings.ToLower(strings.TrimSpace(optionID))
+		label := "Allowed"
+		if optionID == "" {
+			label = "Cancelled"
+		} else if strings.Contains(lowerOpt, "deny") || strings.Contains(lowerOpt, "reject") || strings.Contains(lowerOpt, "cancel") || strings.Contains(lowerOpt, "decline") {
+			label = "Denied"
+		}
 		p.mu.Lock()
 		delete(p.pendingApprovals, key)
-		for i := len(p.events) - 1; i >= 0; i-- {
-			if p.events[i].Type == "permission_request" &&
-				strings.TrimSpace(string(p.events[i].RawID)) == key &&
-				p.events[i].Status == "" {
-				p.events[i].Status = "resolved"
-				if optionID == "" {
-					p.events[i].Text = "Denied"
-				} else {
-					p.events[i].Text = "Allowed"
-				}
-				break
-			}
-		}
+		p.markPermissionResolvedLocked(rawID, label)
 		p.mu.Unlock()
 	}
 	return err
+}
+
+func (p *ACPProcess) markPermissionResolvedLocked(rawID json.RawMessage, text string) {
+	key := strings.TrimSpace(string(rawID))
+	var s string
+	if json.Unmarshal(rawID, &s) == nil {
+		key = s
+	}
+	for i := len(p.events) - 1; i >= 0; i-- {
+		if p.events[i].Type == "permission_request" &&
+			p.events[i].Status == "" &&
+			eventRawIDMatches(p.events[i].RawID, key) {
+			p.events[i].Status = "resolved"
+			p.events[i].Text = text
+			break
+		}
+	}
+	if p.onPersist != nil && len(rawID) > 0 {
+		p.flushLocked()
+		p.onPersist(p.id, ACPEvent{
+			Type:   "permission_request",
+			RawID:  append(json.RawMessage(nil), rawID...),
+			Status: "resolved",
+			Text:   text,
+		})
+	}
 }
 
 func (p *ACPProcess) call(method string, params any, timeout time.Duration) (json.RawMessage, error) {
