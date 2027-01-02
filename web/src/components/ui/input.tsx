@@ -6,7 +6,7 @@ export function Input({ className, type = 'text', ...props }: InputHTMLAttribute
     <input
       type={type}
       className={cn(
-        'h-8 w-full min-w-0 rounded-md border border-input bg-transparent px-2.5 text-[13px] text-foreground shadow-xs transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50',
+        'h-8 w-full min-w-0 appearance-none rounded-md border border-input bg-transparent px-2.5 text-[13px] text-foreground shadow-xs transition-colors outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/30 disabled:opacity-50 [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none',
         className,
       )}
       {...props}
