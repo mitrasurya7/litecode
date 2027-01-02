@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Check, FolderGit2, GitFork, Loader2, Split, X } from 'lucide-react';
+import { AlertTriangle, Check, FolderGit2, GitFork, Loader2, Split, X } from 'lucide-react';
 import { Button } from './ui/button';
 import { cn } from '../lib/utils';
-import type { CreateSubagentRequest, SpawnProposalState } from '../types/api';
+import type { CreateSubagentRequest, Session, SpawnProposalState } from '../types/api';
 
 export interface SpawnProposalTask {
   repo: string;
@@ -74,8 +74,28 @@ export function hashSpawnProposal(tasks: SpawnProposalTask[]): string {
   return h.toString(36);
 }
 
+function findActiveDuplicate(
+  task: SpawnProposalTask,
+  existingSubagents?: Session[],
+): Session | undefined {
+  if (!existingSubagents || existingSubagents.length === 0) return undefined;
+  const normTitle = task.title.trim().toLowerCase();
+  if (!normTitle) return undefined;
+  const normRepo = task.repo.trim();
+  return existingSubagents.find((sub) => {
+    const isActive = sub.status === 'running' || Boolean(sub.is_working);
+    if (!isActive) return false;
+    return (
+      (sub.repo_subpath ?? '').trim() === normRepo &&
+      (sub.title ?? '').trim().toLowerCase() === normTitle
+    );
+  });
+}
+
 interface SpawnProposalCardProps {
   tasks: SpawnProposalTask[];
+  existingSubagents?: Session[];
+  onOpenSubagent?: (id: string) => void;
   initialState?: SpawnProposalState;
   onStateChange?: (state: SpawnProposalState) => void;
   onApprove: (requests: CreateSubagentRequest[]) => Promise<void>;
@@ -83,11 +103,17 @@ interface SpawnProposalCardProps {
 
 export function SpawnProposalCard({
   tasks,
+  existingSubagents,
+  onOpenSubagent,
   initialState,
   onStateChange,
   onApprove,
 }: SpawnProposalCardProps) {
-  const [selected, setSelected] = useState<Set<number>>(() => new Set(tasks.map((_, i) => i)));
+  const duplicates = tasks.map((t) => findActiveDuplicate(t, existingSubagents));
+  const [selected, setSelected] = useState<Set<number>>(
+    () => new Set(tasks.map((_, i) => i).filter((i) => !duplicates[i])),
+  );
+  const [explicitlyAllowed, setExplicitlyAllowed] = useState<Set<number>>(() => new Set());
   const [useWorktree, setUseWorktree] = useState(true);
   const [spawning, setSpawning] = useState(false);
   const [doneCount, setDoneCount] = useState<number | null>(
@@ -108,21 +134,39 @@ export function SpawnProposalCard({
   if (dismissed) return null;
 
   function toggleIndex(idx: number) {
+    const isDup = Boolean(duplicates[idx]);
+    const willCheck = !(selected.has(idx) && (!isDup || explicitlyAllowed.has(idx)));
     setSelected((prev) => {
       const next = new Set(prev);
-      if (next.has(idx)) next.delete(idx);
-      else next.add(idx);
+      if (willCheck) next.add(idx);
+      else next.delete(idx);
+      return next;
+    });
+    setExplicitlyAllowed((prev) => {
+      const next = new Set(prev);
+      if (isDup && willCheck) next.add(idx);
+      else next.delete(idx);
       return next;
     });
   }
 
+  const effectiveSelectedCount = tasks.filter(
+    (_, i) => selected.has(i) && (!duplicates[i] || explicitlyAllowed.has(i)),
+  ).length;
+
   async function handleApprove() {
-    const chosen = tasks.filter((_, i) => selected.has(i));
+    const chosen = tasks
+      .map((t, i) => ({
+        task: t,
+        isAllowedDuplicate: Boolean(duplicates[i]) && explicitlyAllowed.has(i),
+        idx: i,
+      }))
+      .filter(({ idx }) => selected.has(idx) && (!duplicates[idx] || explicitlyAllowed.has(idx)));
     if (chosen.length === 0 || spawning) return;
     setSpawning(true);
     setError(null);
     try {
-      const reqs: CreateSubagentRequest[] = chosen.map((t) => ({
+      const reqs: CreateSubagentRequest[] = chosen.map(({ task: t, isAllowedDuplicate }) => ({
         ...(t.repo ? { repo_subpath: t.repo } : {}),
         ...(t.agent_command ? { agent_command: t.agent_command } : {}),
         ...(t.model_id ? { model_id: t.model_id } : {}),
@@ -131,6 +175,7 @@ export function SpawnProposalCard({
         prompt: t.prompt,
         use_worktree: useWorktree,
         inherit_context: true,
+        ...(isAllowedDuplicate ? { allow_duplicate: true } : {}),
       }));
       await onApprove(reqs);
       onStateChange?.({ status: 'spawned', count: reqs.length });
@@ -169,15 +214,18 @@ export function SpawnProposalCard({
 
       <ul className="mt-2.5 space-y-1.5">
         {tasks.map((t, i) => {
-          const isChecked = selected.has(i);
+          const dup = duplicates[i];
+          const isChecked = selected.has(i) && (!dup || explicitlyAllowed.has(i));
           return (
             <li
               key={`${t.repo}-${i}`}
               className={cn(
                 'rounded-md border px-2.5 py-2 transition-colors',
-                isChecked
-                  ? 'border-border bg-background/70'
-                  : 'border-border/50 bg-background/30 opacity-60',
+                dup
+                  ? 'border-warning/40 bg-warning/5'
+                  : isChecked
+                    ? 'border-border bg-background/70'
+                    : 'border-border/50 bg-background/30 opacity-60',
               )}
             >
               <label className="flex cursor-pointer items-start gap-2">
@@ -202,6 +250,24 @@ export function SpawnProposalCard({
                     ) : null}
                     <span className="font-medium text-foreground">{t.title}</span>
                   </div>
+                  {dup && doneCount === null && (
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-warning">
+                      <AlertTriangle className="size-3 shrink-0" />
+                      <span>Active sub-agent already running ({dup.branch_name || dup.id}).</span>
+                      {onOpenSubagent && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            onOpenSubagent(dup.id);
+                          }}
+                          className="cursor-pointer underline hover:text-foreground"
+                        >
+                          Open existing
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <p className="mt-1 line-clamp-3 whitespace-pre-wrap text-[11.5px] text-muted-foreground">
                     {t.prompt}
                   </p>
@@ -223,7 +289,7 @@ export function SpawnProposalCard({
         <div className="mt-3 flex items-center gap-2">
           <Button
             size="sm"
-            disabled={spawning || selected.size === 0}
+            disabled={spawning || effectiveSelectedCount === 0}
             onClick={() => void handleApprove()}
           >
             {spawning ? (
@@ -231,7 +297,7 @@ export function SpawnProposalCard({
             ) : (
               <Check className="size-3.5" />
             )}
-            Approve &amp; Spawn ({selected.size})
+            Approve &amp; Spawn ({effectiveSelectedCount})
           </Button>
           <Button
             size="sm"

@@ -63,6 +63,7 @@ type Server struct {
 	restartMu       sync.RWMutex
 	restartFn       func()
 	worktreePruneMu sync.Mutex
+	subagentSpawnMu sync.Mutex
 	remoteTunnels   *remoteTunnelManager
 }
 
@@ -1059,7 +1060,7 @@ func sessionOriginRepo(wsPath string, sess db.Session) string {
 
 const litecodeBrowserInstruction = "Browser automation: When asked to open, inspect, click, fill, test, or interact with a web page, prefer the `litecode_browser` MCP tool over separate headless browser tools (like Playwright or Chrome DevTools MCP) so actions run visibly inside LiteCode's Live Browser panel with the animated cursor."
 
-const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_get_context` to inspect sub-agents and available providers, `litecode_spawn_subagent`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a plan for manual user approval—emit a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```\n\n" + litecodeBrowserInstruction
+const singleRepoSpawnInstruction = "Sub-agent delegation: When the user asks to delegate work to sub-agents or run parallel isolated tasks, do not call hidden internal sub-agent tools. You can either use the `litecode` MCP tools (such as `litecode_get_context` to inspect sub-agents and available providers, `litecode_spawn_subagent`, `litecode_cancel_subagent`, `litecode_resolve_permission`, `litecode_send_prompt`, `litecode_read_subagent`) to manage isolated child threads directly, or—when proposing a final plan for manual user approval—emit a fenced ```litecode-spawn block (do not repeat it in intermediate revisions, and check active sub-agents via `litecode_get_context` before spawning to avoid duplicates):\n```litecode-spawn\n{\"tasks\":[{\"title\":\"Short title\",\"role\":\"Optional role\",\"prompt\":\"Detailed task instructions\"}]}\n```\n\n" + litecodeBrowserInstruction
 
 func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpath, worktreePath string) string {
 	if git.ValidateRepo(ctx, ws.RepoPath) == nil {
@@ -1081,7 +1082,7 @@ func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpa
 			repoSubpath, worktreePath, ws.Name, ws.RepoPath)
 		if len(siblings) > 0 {
 			fmt.Fprintf(&b, "\nSibling repositories available for read-only reference: %s.", strings.Join(siblings, ", "))
-			b.WriteString("\nOnly edit files inside your current working directory. If changes are also needed in sibling repositories, explain your plan and propose isolated worktree sub-agents using a fenced ```litecode-spawn block:\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
+			b.WriteString("\nOnly edit files inside your current working directory. If changes are also needed in sibling repositories, explain your plan and propose isolated worktree sub-agents once the plan is final using a fenced ```litecode-spawn block (do not repeat it in intermediate drafts):\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
 		}
 	} else {
 		var list []string
@@ -1090,7 +1091,7 @@ func buildWorkspaceContextPrefix(ctx context.Context, ws db.Workspace, repoSubpa
 		}
 		fmt.Fprintf(&b, "Workspace context: %q (%s) is a multi-repo parent folder containing Git repositories: %s.",
 			ws.Name, ws.RepoPath, strings.Join(list, ", "))
-		b.WriteString("\nWhen asked to implement changes across one or more repositories, inspect the relevant code, explain your plan, and ask the user for approval by emitting a fenced ```litecode-spawn block so LiteCode can spawn isolated git worktree threads per repository:\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
+		b.WriteString("\nWhen asked to implement changes across one or more repositories, inspect the relevant code, explain your plan, and ask the user for approval once the plan is final by emitting a fenced ```litecode-spawn block so LiteCode can show an approval card to spawn isolated git worktree threads per repository (do not repeat it in intermediate drafts):\n```litecode-spawn\n{\"tasks\":[{\"repo\":\"<repo-name>\",\"title\":\"Short title\",\"prompt\":\"Detailed task instructions\"}]}\n```")
 	}
 	return b.String()
 }

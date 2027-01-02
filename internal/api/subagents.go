@@ -28,6 +28,7 @@ type createSubagentRequest struct {
 	PermissionMode string `json:"permission_mode"`
 	UseWorktree    *bool  `json:"use_worktree"`
 	InheritContext bool   `json:"inherit_context"`
+	AllowDuplicate bool   `json:"allow_duplicate,omitempty"`
 }
 
 type reportToParentRequest struct {
@@ -170,6 +171,29 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 		return db.Session{}, http.StatusBadRequest, err
 	}
 
+	// Serialize duplicate check + worktree creation + DB insert so concurrent
+	// identical spawn requests cannot both pass the active-duplicate check.
+	s.subagentSpawnMu.Lock()
+	unlockSpawn := true
+	defer func() {
+		if unlockSpawn {
+			s.subagentSpawnMu.Unlock()
+		}
+	}()
+
+	if !req.AllowDuplicate {
+		if dup, ok := s.findActiveDuplicateSubagent(ctx, parent.ID, repoSubpath, title); ok {
+			scope := repoSubpath
+			if scope == "" {
+				scope = "workspace root"
+			}
+			return db.Session{}, http.StatusConflict, fmt.Errorf(
+				"active sub-agent %q (%s) is already running for %s; reuse it, cancel/delete it (with delete=true to clean up its worktree and branch), or pass allow_duplicate=true",
+				dup.Title, dup.ID, scope,
+			)
+		}
+	}
+
 	// Sub-agents default to isolated worktrees on Git repos so parallel child tasks never collide,
 	// and share the target directory automatically on non-Git folders and research threads.
 	isResearch := ws.ID == db.ResearchWorkspaceID
@@ -223,6 +247,9 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 		cleanupWorktree()
 		return db.Session{}, http.StatusInternalServerError, err
 	}
+	// Session row is now committed with status="running"; release lock before starting the agent process.
+	s.subagentSpawnMu.Unlock()
+	unlockSpawn = false
 
 	ctxPrefix := s.buildSubagentContextPrefix(ctx, parent, role, req.InheritContext)
 	if !isResearch {
@@ -279,6 +306,35 @@ func (s *Server) createSubagent(ctx context.Context, parentID string, req create
 
 	s.resolveSessionBranch(ctx, &sess)
 	return sess, http.StatusCreated, nil
+}
+
+func (s *Server) findActiveDuplicateSubagent(ctx context.Context, parentID, repoSubpath, title string) (db.Session, bool) {
+	normTitle := strings.ToLower(strings.TrimSpace(title))
+	if normTitle == "" {
+		return db.Session{}, false
+	}
+	normRepo := strings.TrimSpace(repoSubpath)
+	children, err := s.store.ListChildSessions(ctx, parentID)
+	if err != nil {
+		return db.Session{}, false
+	}
+	workingACP := s.acpMgr.WorkingSessions()
+	for _, child := range children {
+		if strings.TrimSpace(child.RepoSubpath) != normRepo {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(child.Title)) != normTitle {
+			continue
+		}
+		isActive := child.Status == "running"
+		if pty.IsACPCommand(child.AgentCommand) {
+			isActive = isActive || workingACP[child.ID]
+		}
+		if isActive {
+			return child, true
+		}
+	}
+	return db.Session{}, false
 }
 
 func (s *Server) buildSubagentContextPrefix(ctx context.Context, parent db.Session, role string, inheritContext bool) string {

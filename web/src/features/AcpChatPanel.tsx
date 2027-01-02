@@ -1744,6 +1744,8 @@ export function AcpChatPanel({
                       <SpawnProposalCard
                         key={`${session.id}-${item.key}-spawn`}
                         tasks={spawnTasks}
+                        existingSubagents={subagents}
+                        onOpenSubagent={onOpenSubagent}
                         initialState={spawnStates[proposalKey]}
                         onStateChange={(state) => {
                           setSpawnStates((prev) => ({ ...prev, [proposalKey]: state }));

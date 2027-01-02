@@ -199,6 +199,7 @@ func litecodeMCPTools() []mcpToolDef {
 					"use_worktree":    map[string]any{"type": "boolean", "description": "Whether to isolate in a git worktree (defaults to true on git repos)."},
 					"permission_mode": map[string]any{"type": "string", "description": "Optional permission mode: 'approval-required', 'auto-accept-edits', 'auto', or 'full-access'."},
 					"inherit_context": map[string]any{"type": "boolean", "description": "Whether to include a summary of the parent conversation (defaults to true)."},
+					"allow_duplicate": map[string]any{"type": "boolean", "description": "Set to true to bypass the duplicate active sub-agent check (same repo and title)."},
 					"model_id":        map[string]any{"type": "string", "description": "Optional model ID override for the target provider."},
 					"agent_command":   map[string]any{"type": "string", "description": "Optional agent CLI command or provider ID override (use launch_cmd or id from litecode_get_context providers to delegate to another provider, e.g. 'agy acp --stdio', 'codex app-server --stdio', 'openai-api:<id>'). Defaults to parent provider."},
 				},
@@ -462,6 +463,7 @@ func (s *Server) execLiteCodeMCPTool(ctx context.Context, callerID, name string,
 		if v, ok := mcpBoolArg(args, "use_worktree"); ok {
 			useWorktree = &v
 		}
+		allowDuplicate, _ := mcpBoolArg(args, "allow_duplicate")
 		req := createSubagentRequest{
 			Title:          mcpStringArg(args, "title"),
 			Role:           mcpStringArg(args, "role"),
@@ -472,6 +474,7 @@ func (s *Server) execLiteCodeMCPTool(ctx context.Context, callerID, name string,
 			PermissionMode: mcpStringArg(args, "permission_mode"),
 			UseWorktree:    useWorktree,
 			InheritContext: inherit,
+			AllowDuplicate: allowDuplicate,
 		}
 		created, _, err := s.createSubagent(ctx, callerID, req)
 		if err != nil {

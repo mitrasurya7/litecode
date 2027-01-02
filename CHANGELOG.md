@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2027-01-02
+
+### Fixed
+
+- Added a backend duplicate guard (`409 Conflict` / MCP error) and concurrency lock (`subagentSpawnMu`) when spawning sub-agents for the same `(parent, repo_subpath, title)`, with explicit `allow_duplicate=true` override and `delete=true` cleanup hint.
+- Added active-duplicate warnings and explicit override gating in `SpawnProposalCard`, aligned active-state detection with the backend (`status === 'running' || is_working`), and prevented stale auto-checked items from bypassing `allow_duplicate`.
+- Clarified agent instructions so `litecode-spawn` is emitted only for final approved plans and `litecode_get_context` is checked before `litecode_spawn_subagent`.
+
 ## [0.3.1] - 2027-01-01
 
 ### Added
@@ -197,7 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Idle ACP process eviction, background polling while idle, duplicate replay notifications, and clipboard copy fallback.
 
-[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/mitrasurya7/litecode/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/mitrasurya7/litecode/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/mitrasurya7/litecode/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/mitrasurya7/litecode/compare/v0.2.4...v0.3.0
 [0.2.4]: https://github.com/mitrasurya7/litecode/compare/v0.2.3...v0.2.4

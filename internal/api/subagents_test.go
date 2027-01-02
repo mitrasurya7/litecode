@@ -290,3 +290,97 @@ func TestMultiRepoSubfolderWorktreeAndSubagentSpawn(t *testing.T) {
 	}
 	resp.Body.Close()
 }
+
+func TestSubagentDuplicateGuardAndOverride(t *testing.T) {
+	store, err := db.Open(":memory:")
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer store.Close()
+
+	ptyMgr := pty.NewManager()
+	defer ptyMgr.CloseAll()
+
+	srv := httptest.NewServer(New(store, ptyMgr, nil))
+	defer srv.Close()
+
+	repoDir := initRepo(t)
+	wsBody, _ := json.Marshal(map[string]string{"name": "dedup-demo", "repo_path": repoDir})
+	resp, err := http.Post(srv.URL+"/api/workspaces", "application/json", bytes.NewReader(wsBody))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/workspaces: status=%v err=%v", resp.StatusCode, err)
+	}
+	var ws db.Workspace
+	_ = json.NewDecoder(resp.Body).Decode(&ws)
+	resp.Body.Close()
+
+	parentReq, _ := json.Marshal(map[string]any{
+		"workspace_id":  ws.ID,
+		"title":         "Parent",
+		"agent_command": testSleepCmd(10),
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions", "application/json", bytes.NewReader(parentReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/sessions: status=%v err=%v", resp.StatusCode, err)
+	}
+	var parent db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&parent)
+	resp.Body.Close()
+
+	// 1. First sub-agent succeeds
+	subReq, _ := json.Marshal(map[string]any{
+		"title":         "Refactor auth",
+		"agent_command": testSleepCmd(10),
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(subReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /subagents #1: status=%v err=%v", resp.StatusCode, err)
+	}
+	var first db.Session
+	_ = json.NewDecoder(resp.Body).Decode(&first)
+	resp.Body.Close()
+
+	// 2. Duplicate active sub-agent (case-insensitive title, same repo) is rejected with 409 Conflict
+	dupReq, _ := json.Marshal(map[string]any{
+		"title":         "refactor auth",
+		"agent_command": testSleepCmd(10),
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(dupReq))
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for duplicate active sub-agent, got status=%v err=%v", resp.StatusCode, err)
+	}
+	var errBody map[string]string
+	_ = json.NewDecoder(resp.Body).Decode(&errBody)
+	resp.Body.Close()
+	if !strings.Contains(errBody["error"], first.ID) {
+		t.Fatalf("expected conflict error to reference existing id %s, got %q", first.ID, errBody["error"])
+	}
+
+	// 3. Different title succeeds
+	otherReq, _ := json.Marshal(map[string]any{
+		"title":         "Write tests",
+		"agent_command": testSleepCmd(10),
+		"use_worktree":  true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(otherReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /subagents different title: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	// 4. Explicit allow_duplicate=true bypasses the guard
+	forceReq, _ := json.Marshal(map[string]any{
+		"title":           "Refactor auth",
+		"agent_command":   testSleepCmd(10),
+		"use_worktree":    true,
+		"allow_duplicate": true,
+	})
+	resp, err = http.Post(srv.URL+"/api/sessions/"+parent.ID+"/subagents", "application/json", bytes.NewReader(forceReq))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /subagents allow_duplicate: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+}

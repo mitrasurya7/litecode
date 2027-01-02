@@ -165,6 +165,7 @@ export interface CreateSubagentRequest {
   permission_mode?: PermissionMode;
   use_worktree?: boolean;
   inherit_context?: boolean;
+  allow_duplicate?: boolean;
 }
 
 export interface ReportToParentResponse {
